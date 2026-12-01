@@ -53,6 +53,15 @@ typedef NS_ENUM(NSInteger, XeniaPromptListStyle) {
   XeniaPromptListStyleButtons,
 };
 
+// What a prompt plays a sound for (Settings > UI Sounds).
+typedef NS_ENUM(NSInteger, XeniaPromptSound) {
+  XeniaPromptSoundOpen = 0,
+  XeniaPromptSoundNavigate,
+  XeniaPromptSoundInput,
+  XeniaPromptSoundClose,
+  XeniaPromptSoundKeyboard,
+};
+
 // The controller button given to Shift, Caps or Symbols on the keyboard.
 typedef NS_ENUM(NSInteger, XeniaPromptControl) {
   XeniaPromptControlLT = 0,
@@ -108,6 +117,8 @@ XeniaPromptControl XeniaPromptControlFromString(const std::string& value,
 @property(nonatomic, assign) XeniaPromptControl shiftControl;
 @property(nonatomic, assign) XeniaPromptControl capsControl;
 @property(nonatomic, assign) XeniaPromptControl symbolsControl;
+// Called for each sound the prompt would make; nil plays nothing.
+@property(nonatomic, copy) void (^soundHandler)(XeniaPromptSound sound);
 // From the first show until the dismissal's animation ends.
 @property(nonatomic, readonly) BOOL active;
 
