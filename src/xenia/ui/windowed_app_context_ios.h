@@ -42,6 +42,15 @@ struct IOSProfileSummary {
   uint8_t signed_in_slot = 0xFF;
 };
 
+// A storage device offered by a game's device selector.
+struct IOSStorageDevice {
+  std::string name;
+  // xam DeviceType: 1 hard drive, 2 memory unit, 16 USB storage.
+  uint32_t device_type = 0;
+  uint64_t total_bytes = 0;
+  uint64_t free_bytes = 0;
+};
+
 class IOSWindowedAppContext final : public WindowedAppContext {
  public:
   IOSWindowedAppContext();
@@ -78,11 +87,23 @@ class IOSWindowedAppContext final : public WindowedAppContext {
   using ProfileServicesReadyCallback = std::function<void()>;
   using SignInUIPromptCallback = std::function<bool(uint32_t, uint32_t)>;
   using ControllerStateCallback = std::function<bool(uint32_t, hid::X_INPUT_STATE*)>;
+  // Title, text, buttons, default button, icon (XMBox_*ICON), selected out.
+  // Returning false shows the iOS alert instead.
   using MessageBoxPromptCallback =
       std::function<bool(const std::string&, const std::string&, const std::vector<std::string>&,
-                         uint32_t, uint32_t*)>;
-  using KeyboardPromptCallback = std::function<bool(const std::string&, const std::string&,
-                                                    const std::string&, std::string*, bool*)>;
+                         uint32_t, uint32_t, uint32_t*)>;
+  // Title, description, default text, maximum length in UTF-16 units (0: no
+  // limit), text out, cancelled out.
+  using KeyboardPromptCallback =
+      std::function<bool(const std::string&, const std::string&, const std::string&, uint32_t,
+                         std::string*, bool*)>;
+  // Devices, bytes the game needs, index of the picked device out (or
+  // kPromptCancelled). Returning false means not shown.
+  using DeviceSelectorPromptCallback =
+      std::function<bool(const std::vector<IOSStorageDevice>&, uint64_t, uint32_t*)>;
+
+  // The selected button or device when the player backs out with B.
+  static constexpr uint32_t kPromptCancelled = 0xFFFFFFFFu;
 
   void set_profiles_list_callback(ProfilesListCallback callback) {
     profiles_list_callback_ = std::move(callback);
@@ -182,20 +203,33 @@ class IOSWindowedAppContext final : public WindowedAppContext {
   void set_message_box_prompt_callback(MessageBoxPromptCallback callback) {
     message_box_prompt_callback_ = std::move(callback);
   }
+  // `selected_button_out` is kPromptCancelled when the player backs out.
   bool PromptMessageBoxUI(const std::string& title, const std::string& text,
                           const std::vector<std::string>& buttons, uint32_t default_button,
-                          uint32_t* selected_button_out) const;
+                          uint32_t* selected_button_out, uint32_t icon = 0) const;
+
+  void set_device_selector_prompt_callback(DeviceSelectorPromptCallback callback) {
+    device_selector_prompt_callback_ = std::move(callback);
+  }
+  bool PromptDeviceSelectorUI(const std::vector<IOSStorageDevice>& devices,
+                              uint64_t requested_bytes, uint32_t* selected_out) const {
+    if (!device_selector_prompt_callback_) {
+      return false;
+    }
+    return device_selector_prompt_callback_(devices, requested_bytes, selected_out);
+  }
 
   void set_keyboard_prompt_callback(KeyboardPromptCallback callback) {
     keyboard_prompt_callback_ = std::move(callback);
   }
   bool PromptKeyboardUI(const std::string& title, const std::string& description,
-                        const std::string& default_text, std::string* text_out,
-                        bool* cancelled_out) const {
+                        const std::string& default_text, uint32_t max_length,
+                        std::string* text_out, bool* cancelled_out) const {
     if (!keyboard_prompt_callback_) {
       return false;
     }
-    return keyboard_prompt_callback_(title, description, default_text, text_out, cancelled_out);
+    return keyboard_prompt_callback_(title, description, default_text, max_length, text_out,
+                                     cancelled_out);
   }
 
   // The app's own UI over a running game (the in-game menu, sheets): the game
@@ -251,6 +285,7 @@ class IOSWindowedAppContext final : public WindowedAppContext {
   ProfileServicesReadyCallback profile_services_ready_callback_;
   MessageBoxPromptCallback message_box_prompt_callback_;
   KeyboardPromptCallback keyboard_prompt_callback_;
+  DeviceSelectorPromptCallback device_selector_prompt_callback_;
   LayoutChangedCallback layout_changed_callback_;
   SystemUICallback system_ui_callback_;
   AchievementCallback achievement_callback_;

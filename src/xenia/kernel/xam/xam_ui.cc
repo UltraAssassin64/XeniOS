@@ -403,16 +403,22 @@ static dword_result_t XamShowMessageBoxUi(
     auto run = [ios_context, title_str = std::string(title),
                 text_str = std::string(text),
                 buttons_copy = std::vector<std::string>(buttons),
-                selected_active_button, result_ptr]() -> X_RESULT {
+                selected_active_button, result_ptr,
+                icon = uint32_t(flags) & 0xF]() -> X_RESULT {
       uint32_t selected_button = selected_active_button;
       if (!ios_context->PromptMessageBoxUI(title_str, text_str, buttons_copy,
                                            selected_active_button,
-                                           &selected_button)) {
+                                           &selected_button, icon)) {
         XELOGW(
             "iOS: failed to show native message box prompt, defaulting to "
             "button {}.",
             selected_active_button);
         selected_button = selected_active_button;
+      }
+      if (selected_button ==
+          xe::ui::IOSWindowedAppContext::kPromptCancelled) {
+        // Backed out with B, as on the console.
+        return X_ERROR_CANCELLED;
       }
       result_ptr->ButtonPressed = selected_button;
       return X_ERROR_SUCCESS;
@@ -564,8 +570,12 @@ dword_result_t XamShowKeyboardUI_entry(
                   buffer_length]() -> X_RESULT {
         std::string typed_text;
         bool cancelled = true;
+        // The buffer holds the text and its terminator.
+        const uint32_t max_length =
+            buffer_length > 1 ? uint32_t(buffer_length) - 1 : 0;
         if (!ios_context->PromptKeyboardUI(title_str, desc_str, def_text_str,
-                                           &typed_text, &cancelled)) {
+                                           max_length, &typed_text,
+                                           &cancelled)) {
           auto default_utf16 = xe::to_utf16(def_text_str);
           string_util::copy_and_swap_truncating(buffer, default_utf16,
                                                 buffer_length);
@@ -684,9 +694,42 @@ dword_result_t XamShowDeviceSelectorUI_entry(
             [device_id_ptr, devices,
              buttons = std::vector<std::string>(buttons),
              title = std::string(title), desc = std::string(desc),
-             ios_context]() -> X_RESULT {
+             ios_context, requested = uint64_t(total_requested)]() -> X_RESULT {
               if (devices.empty()) {
                 return X_ERROR_CANCELLED;
+              }
+              // The Xbox-style device menu, when it's on.
+              std::vector<xe::ui::IOSStorageDevice> ios_devices;
+              for (const DummyDeviceInfo* device_info : devices) {
+                xe::ui::IOSStorageDevice device;
+                switch (device_info->device_type) {
+                  case DeviceType::HDD:
+                    device.name = "Hard Drive";
+                    break;
+                  case DeviceType::MU:
+                    device.name = "Memory Unit";
+                    break;
+                  case DeviceType::USBMASS:
+                    device.name = "USB Storage Device";
+                    break;
+                  default:
+                    device.name = to_utf8(device_info->name);
+                    break;
+                }
+                device.device_type = uint32_t(device_info->device_type);
+                device.total_bytes = device_info->total_bytes;
+                device.free_bytes = device_info->free_bytes;
+                ios_devices.push_back(std::move(device));
+              }
+              uint32_t selected_device = 0;
+              if (ios_context->PromptDeviceSelectorUI(ios_devices, requested,
+                                                      &selected_device)) {
+                if (selected_device >= devices.size()) {
+                  return X_ERROR_CANCELLED;
+                }
+                *device_id_ptr = static_cast<uint32_t>(
+                    devices.at(selected_device)->device_id);
+                return X_ERROR_SUCCESS;
               }
               uint32_t selected_button = 0;
               if (!ios_context->PromptMessageBoxUI(title, desc, buttons, 0,

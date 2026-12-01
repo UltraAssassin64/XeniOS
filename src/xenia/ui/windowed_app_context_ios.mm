@@ -12,6 +12,8 @@
 #import <UIKit/UIKit.h>
 #import <dispatch/dispatch.h>
 
+#include "xenia/ui/console_prompts_ios.h"
+
 namespace xe {
 namespace ui {
 
@@ -22,9 +24,13 @@ IOSWindowedAppContext::~IOSWindowedAppContext() = default;
 bool IOSWindowedAppContext::PromptMessageBoxUI(const std::string& title, const std::string& text,
                                                const std::vector<std::string>& buttons,
                                                uint32_t default_button,
-                                               uint32_t* selected_button_out) const {
-  if (message_box_prompt_callback_) {
-    return message_box_prompt_callback_(title, text, buttons, default_button, selected_button_out);
+                                               uint32_t* selected_button_out,
+                                               uint32_t icon) const {
+  // The Xbox-style prompt when it's on; false means use the iOS alert.
+  if (message_box_prompt_callback_ &&
+      message_box_prompt_callback_(title, text, buttons, default_button, icon,
+                                   selected_button_out)) {
+    return true;
   }
   if ([NSThread isMainThread] || !view_controller_) {
     if (selected_button_out) {
@@ -87,6 +93,13 @@ bool IOSWindowedAppContext::PromptMessageBoxUI(const std::string& title, const s
     if (preferred_action) {
       alert.preferredAction = preferred_action;
     }
+    // B on a controller backs out: the game is told it was cancelled
+    // instead of waiting forever for a button.
+    XeniaSetAlertCancelHandler(alert, ^{
+      selected_button = kPromptCancelled;
+      shown = YES;
+      dispatch_semaphore_signal(sem);
+    });
     [presenter presentViewController:alert animated:YES completion:nil];
   });
 
