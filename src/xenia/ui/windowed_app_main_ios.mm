@@ -1595,14 +1595,35 @@ static void xe_play_achievement_sound() {
   if (cvars::achievement_sound_path.empty() || cvars::mute) {
     return;
   }
-  NSURL* url = [NSURL fileURLWithPath:ToNSString(cvars::achievement_sound_path.string())];
+  std::filesystem::path sound_path = cvars::achievement_sound_path;
+  std::error_code ec;
+  if (!std::filesystem::exists(sound_path, ec)) {
+    // The stored path is absolute, and the app's data container can move
+    // (reinstall, update); the copy is always kept in Documents, so look there.
+    const std::filesystem::path moved_path =
+        xe_get_ios_documents_path() / sound_path.filename();
+    if (!std::filesystem::exists(moved_path, ec)) {
+      XELOGW("Achievement sound file not found: {}", sound_path.string());
+      return;
+    }
+    sound_path = moved_path;
+  }
+  NSURL* url = [NSURL fileURLWithPath:ToNSString(sound_path.string())];
   if (!player || ![player.url isEqual:url]) {
     [player release];
-    player = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:nil];
+    NSError* error = nil;
+    player = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&error];
+    if (!player) {
+      XELOGE("Achievement sound could not be loaded: {}",
+             error ? std::string([error.localizedDescription UTF8String]) : std::string());
+      return;
+    }
     [player prepareToPlay];
   }
   player.currentTime = 0;
-  [player play];
+  if (![player play]) {
+    XELOGW("Achievement sound did not start playing");
+  }
 }
 
 static void xe_present_ok_alert(UIViewController* presenter, NSString* title, NSString* message) {
@@ -8650,7 +8671,10 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
     xe_present_ok_alert(self, @"Achievement Sound", @"The file could not be copied.");
     return;
   }
-  cvars::achievement_sound_path = destination;
+  // Through the config var, so the saved config keeps it: a plain assignment
+  // only sets the live value, which SaveConfig skips and the next config
+  // reload (relaunch, game launch) drops.
+  SetConfigVarString("achievement_sound_path", destination.string());
   config::SaveConfig();
   xe_play_achievement_sound();
   xe_present_ok_alert(
@@ -8686,7 +8710,7 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
         if (!cvars::achievement_sound_path.empty()) {
           std::error_code ec;
           std::filesystem::remove(cvars::achievement_sound_path, ec);
-          cvars::achievement_sound_path.clear();
+          SetConfigVarString("achievement_sound_path", "");
           config::SaveConfig();
         }
         xe_present_ok_alert(self, @"Achievement Sound", @"The pop-up shows without a sound.");
