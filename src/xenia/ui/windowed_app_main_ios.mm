@@ -59,6 +59,7 @@
 #include "xenia/hid/touch_input_driver_ios.h"
 #include "xenia/ui/apple_ui_flags.h"
 #include "xenia/ui/apple_ui_navigation.h"
+#include "xenia/ui/console_prompts_ios.h"
 #include "xenia/ui/shader_cache_paths_ios.h"
 #include "xenia/ui/surface_ios.h"
 #include "xenia/ui/windowed_app.h"
@@ -78,6 +79,8 @@ DEFINE_bool(ios_tap_to_open_menu, true,
             "in-game menu. The on-screen menu button and a controller's Home "
             "button open it either way.",
             "UI");
+// Config only (no Settings row): off closes a game's sign-in or text prompt
+// at once, whichever style of prompt is chosen.
 DEFINE_bool(ios_signin_prompt, true,
             "Show the Xbox sign-in prompt when a game asks for a profile. Off: "
             "the prompt closes at once with no one signed in.",
@@ -86,6 +89,25 @@ DEFINE_bool(ios_keyboard_prompt, true,
             "Show the on-screen keyboard prompt when a game asks for text. Off: "
             "the prompt is cancelled at once.",
             "UI");
+DEFINE_bool(ios_console_prompts, false,
+            "Draw a game's sign-in, text entry, storage device and message "
+            "prompts in the app, console style, navigable with a controller or "
+            "by touch, in place of the iOS alerts.",
+            "UI");
+DEFINE_string(ios_prompt_theme, "dark",
+              "Look of the console-style prompts: dark or light.", "UI");
+DEFINE_string(ios_prompt_shift_button, "LT",
+              "Controller button that shifts the console-style keyboard while "
+              "held: LT, RT, L3 or R3.",
+              "UI");
+DEFINE_string(ios_prompt_caps_button, "L3",
+              "Controller button that toggles Caps on the console-style "
+              "keyboard: LT, RT, L3 or R3.",
+              "UI");
+DEFINE_string(ios_prompt_symbols_button, "RT",
+              "Controller button that toggles Symbols on the console-style "
+              "keyboard: LT, RT, L3 or R3.",
+              "UI");
 DEFINE_path(achievement_sound_path, "",
             "Sound played with the achievement pop-up (chosen in Settings > "
             "Interface). Empty: no sound.",
@@ -3802,14 +3824,14 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "menu. The on-screen menu button and a controller's Home button open "
                  "it either way. Applies at once.",
                  true);
-  AddBoolSetting(interface.items, "ios_signin_prompt", "Xbox Sign-In Prompt",
-                 "Shows the profile picker when a game asks someone to sign in. Off: "
-                 "the request closes at once and no one is signed in. Applies at once.",
-                 true);
-  AddBoolSetting(interface.items, "ios_keyboard_prompt", "Keyboard Prompt",
-                 "Shows the text entry prompt when a game asks for text, such as a save "
-                 "name. Off: the prompt is cancelled at once. Applies at once.",
-                 true);
+  AddBoolSetting(interface.items, "ios_console_prompts", "Xbox-Style Prompts",
+                 "Shows a game's sign-in, keyboard, storage device and message prompts "
+                 "as console-style menus drawn in the app, navigable with a controller "
+                 "or by touch. Off: iOS alerts. Applies to the next prompt.",
+                 false);
+  AddStringChoiceSetting(interface.items, "ios_prompt_theme", "Prompt Theme",
+                         "The look of the Xbox-style prompts.", "dark",
+                         {{"Dark", "dark"}, {"Light", "light"}});
   AddBoolSetting(interface.items, "show_achievement_notification", "Achievement Pop-Up",
                  "Shows a banner at the top of the screen when an achievement unlocks. "
                  "Applies at once.",
@@ -3821,6 +3843,24 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
   AddActionSetting(interface.items, IOSConfigAction::kClearAchievementSound,
                    "Remove Achievement Sound", "The pop-up shows without a sound.");
   sections.push_back(std::move(interface));
+
+  // The Xbox-style keyboard's remappable buttons.
+  IOSConfigSection prompt_controls;
+  prompt_controls.title = "Prompt Controls";
+  prompt_controls.footer =
+      "Buttons for the Xbox-style keyboard. Shift works while held; Caps and Symbols "
+      "toggle. Pick a different button for each.";
+  const std::vector<std::pair<std::string, std::string>> prompt_buttons = {
+      {"LT", "LT"}, {"RT", "RT"}, {"L3", "L3"}, {"R3", "R3"}};
+  AddStringChoiceSetting(prompt_controls.items, "ios_prompt_shift_button", "Shift Button",
+                         "Capitals while held.", "LT", prompt_buttons);
+  AddStringChoiceSetting(prompt_controls.items, "ios_prompt_caps_button", "Caps Button",
+                         "Turns capitals on or off.", "L3", prompt_buttons);
+  AddStringChoiceSetting(prompt_controls.items, "ios_prompt_symbols_button", "Symbols Button",
+                         "Switches the keys to symbols and back.", "RT", prompt_buttons);
+  if (!prompt_controls.items.empty()) {
+    sections.push_back(std::move(prompt_controls));
+  }
 
   IOSConfigSection audio;
   audio.title = "Audio";
@@ -9598,6 +9638,24 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
                                  defaultText:(NSString*)default_text
                                   completion:(void (^)(BOOL cancelled,
                                                        NSString* text))completion;
+- (BOOL)consolePromptActive;
+- (void)presentConsoleSigninForUserIndex:(uint32_t)user_index
+                             usersNeeded:(uint32_t)users_needed
+                              completion:(void (^)(void))completion;
+- (void)presentConsoleKeyboardWithTitle:(NSString*)title
+                            description:(NSString*)description
+                            defaultText:(NSString*)default_text
+                              maxLength:(NSUInteger)max_length
+                             completion:(void (^)(BOOL cancelled, NSString* text))completion;
+- (void)presentConsoleMessageBoxWithTitle:(NSString*)title
+                                     text:(NSString*)text
+                                  buttons:(NSArray<NSString*>*)buttons
+                            defaultButton:(uint32_t)default_button
+                                     icon:(uint32_t)icon
+                               completion:(void (^)(uint32_t selected))completion;
+- (void)presentConsoleDeviceSelector:(const std::vector<xe::ui::IOSStorageDevice>&)devices
+                      requestedBytes:(uint64_t)requested_bytes
+                          completion:(void (^)(uint32_t selected))completion;
 - (void)setupInGameMenuOverlay;
 - (void)toggleInGameMenuTapped:(UITapGestureRecognizer*)recognizer;
 - (void)showAchievementNamed:(NSString*)name gamerscore:(uint32_t)gamerscore icon:(NSData*)icon;
@@ -9653,6 +9711,11 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   UISegmentedControl* touch_editor_scope_;
   NSLayoutConstraint* touch_editor_top_;
   NSLayoutConstraint* touch_editor_bottom_;
+  // Xbox-style prompts: the view (built on first use), the prompts waiting
+  // for it, and whether one is showing.
+  XeniaConsolePromptView* console_prompt_view_;
+  NSMutableArray* console_prompt_queue_;
+  BOOL console_prompt_running_;
 }
 
 - (void)setGameRunning:(BOOL)game_running {
@@ -10213,7 +10276,16 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
 
   if ([presented isKindOfClass:[UIAlertController class]]) {
     if (actions.back) {
-      [presented dismissViewControllerAnimated:YES completion:nil];
+      // A game's alert carries what Cancel does, since an action's handler
+      // can't be run from code: without it the game's thread waited forever.
+      XeniaAlertCancelBlock cancel = [[XeniaAlertCancelHandler(presented) retain] autorelease];
+      XeniaSetAlertCancelHandler(presented, nil);
+      [presented dismissViewControllerAnimated:YES
+                                    completion:^{
+                                      if (cancel) {
+                                        cancel();
+                                      }
+                                    }];
       return YES;
     }
     return NO;
@@ -10520,9 +10592,10 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   // The in-game menu or a sheet over the running game holds the game's input
   // like a XAM dialog, so the presses that navigate and close it don't reach
   // the game.
-  const BOOL system_ui =
-      self.gameRunning && self.launcherOverlay.hidden &&
-      (!self.inGameMenuOverlay.hidden || self.presentedViewController || self.touchPadView.editing);
+  const BOOL prompt_active = [self consolePromptActive];
+  const BOOL system_ui = self.gameRunning && self.launcherOverlay.hidden &&
+                         (!self.inGameMenuOverlay.hidden || self.presentedViewController ||
+                          self.touchPadView.editing || prompt_active);
   if (system_ui != system_ui_reported_ && self.appContext) {
     system_ui_reported_ = system_ui;
     self.appContext->SetSystemUIActive(system_ui);
@@ -10533,7 +10606,7 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   const BOOL hide_touch_pad =
       !self.touchPadView.editing &&
       (!self.gameRunning || !self.launcherOverlay.hidden || !self.inGameMenuOverlay.hidden ||
-       self.presentedViewController || controller_connected);
+       self.presentedViewController || controller_connected || prompt_active);
   if (self.touchPadView.hidden != hide_touch_pad) {
     self.touchPadView.hidden = hide_touch_pad;
     if (hide_touch_pad) {
@@ -10545,7 +10618,7 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   // changes with the thermal state only.
   const BOOL show_device_status = cvars::ios_device_status && self.gameRunning &&
                                   self.launcherOverlay.hidden && self.inGameMenuOverlay.hidden &&
-                                  !self.presentedViewController;
+                                  !self.presentedViewController && !prompt_active;
   if (show_device_status) {
     NSInteger thermal = static_cast<NSInteger>([NSProcessInfo processInfo].thermalState);
     if (thermal != device_status_thermal_) {
@@ -10576,6 +10649,36 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   }
   if (device_status_label_.hidden == show_device_status) {
     device_status_label_.hidden = !show_device_status;
+  }
+
+  // An Xbox-style prompt takes the controller, whether or not controller
+  // navigation of the app's menus is on.
+  if (prompt_active) {
+    if (!controller_connected) {
+      controller_navigation_mapper_.Reset();
+      return;
+    }
+    xe::hid::X_INPUT_STATE prompt_state = {};
+    bool has_prompt_state = false;
+    if (self.appContext) {
+      for (uint32_t user_index = 0; user_index < xe::XUserMaxUserCount; ++user_index) {
+        if (self.appContext->GetControllerState(user_index, &prompt_state)) {
+          has_prompt_state = true;
+          break;
+        }
+      }
+    }
+    if (!has_prompt_state) {
+      has_prompt_state = [self readNativeControllerState:&prompt_state];
+    }
+    if (!has_prompt_state) {
+      controller_navigation_mapper_.Reset();
+      return;
+    }
+    const xe::ui::apple::ControllerActionSet prompt_actions =
+        controller_navigation_mapper_.Update(prompt_state, GetNowMs());
+    [console_prompt_view_ handleControllerState:prompt_state actions:prompt_actions];
+    return;
   }
 
   const bool navigation_enabled = cvars::ui_controller_navigation;
@@ -11322,7 +11425,8 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   if (recognizer.state != UIGestureRecognizerStateRecognized) {
     return;
   }
-  if (self.launcherOverlay.hidden == NO || !self.gameRunning || self.presentedViewController) {
+  if (self.launcherOverlay.hidden == NO || !self.gameRunning || self.presentedViewController ||
+      [self consolePromptActive]) {
     return;
   }
   // A tap on an on-screen controller button is input for the game, not a
@@ -11374,7 +11478,7 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
 // The menu control on the touch pad.
 - (void)openInGameMenu {
   if (!self.gameRunning || !self.launcherOverlay.hidden || self.presentedViewController ||
-      !self.inGameMenuOverlay.hidden || self.touchPadView.editing) {
+      !self.inGameMenuOverlay.hidden || self.touchPadView.editing || [self consolePromptActive]) {
     return;
   }
   [self rebuildInGameFocusGraph];
@@ -11810,6 +11914,9 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
                                 }
                                 finish(signed_in);
                               }]];
+    XeniaSetAlertCancelHandler(create_alert, ^{
+      finish(NO);
+    });
 
     UIViewController* presenter = self;
     while (presenter.presentedViewController) {
@@ -11861,6 +11968,10 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
                                             finish(NO);
                                           }]];
 
+  XeniaSetAlertCancelHandler(sheet, ^{
+    finish(NO);
+  });
+
   UIPopoverPresentationController* popover = sheet.popoverPresentationController;
   if (popover) {
     popover.sourceView = self.view;
@@ -11909,12 +12020,402 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
                                               completion(NO, text);
                                             }
                                           }]];
+  XeniaSetAlertCancelHandler(alert, ^{
+    if (completion) {
+      completion(YES, @"");
+    }
+  });
 
   UIViewController* presenter = self;
   while (presenter.presentedViewController) {
     presenter = presenter.presentedViewController;
   }
   [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+// ---- Xbox-style prompts (Settings > Interface > Xbox-Style Prompts): the
+// game's sign-in, keyboard, storage device and message prompts drawn in the
+// app over the game. One prompt at a time; the rest wait in a queue.
+
+- (XeniaConsolePromptView*)consolePromptView {
+  if (!console_prompt_view_) {
+    console_prompt_view_ = [[XeniaConsolePromptView alloc] initWithFrame:self.view.bounds];
+    [self.view addSubview:console_prompt_view_];
+  }
+  std::string theme = cvars::ios_prompt_theme;
+  std::transform(theme.begin(), theme.end(), theme.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  console_prompt_view_.theme = theme == "light" ? XeniaPromptThemeLight : XeniaPromptThemeDark;
+  console_prompt_view_.shiftControl =
+      XeniaPromptControlFromString(cvars::ios_prompt_shift_button, XeniaPromptControlLT);
+  console_prompt_view_.capsControl =
+      XeniaPromptControlFromString(cvars::ios_prompt_caps_button, XeniaPromptControlL3);
+  console_prompt_view_.symbolsControl =
+      XeniaPromptControlFromString(cvars::ios_prompt_symbols_button, XeniaPromptControlRT);
+  return console_prompt_view_;
+}
+
+- (BOOL)consolePromptActive {
+  return console_prompt_view_ != nil && console_prompt_view_.active;
+}
+
+// Runs `start` now, or once the prompts queued before it have closed. `start`
+// shows the prompt and ends with endConsolePromptThen:.
+- (void)enqueueConsolePrompt:(void (^)(void))start {
+  if (!console_prompt_queue_) {
+    console_prompt_queue_ = [[NSMutableArray alloc] init];
+  }
+  [console_prompt_queue_ addObject:[[start copy] autorelease]];
+  [self startNextConsolePrompt];
+}
+
+- (void)startNextConsolePrompt {
+  if (console_prompt_running_ || console_prompt_queue_.count == 0) {
+    return;
+  }
+  // A sheet (Settings, the log) stays on top of the app's views, so the
+  // prompt waits for it to close; the game is held meanwhile.
+  if (self.presentedViewController) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                     [self startNextConsolePrompt];
+                   });
+    return;
+  }
+  void (^start)(void) = [[console_prompt_queue_.firstObject retain] autorelease];
+  [console_prompt_queue_ removeObjectAtIndex:0];
+  console_prompt_running_ = YES;
+  if (!self.inGameMenuOverlay.hidden) {
+    [self hideInGameMenuOverlay];
+  }
+  [self consolePromptView];
+  start();
+}
+
+// Closes the prompt, then runs `then` (which answers the game) and starts the
+// next queued prompt.
+- (void)endConsolePromptThen:(void (^)(void))then {
+  void (^after)(void) = [[then copy] autorelease];
+  void (^finish)(void) = ^{
+    console_prompt_running_ = NO;
+    if (after) {
+      after();
+    }
+    [self startNextConsolePrompt];
+  };
+  if (!console_prompt_view_) {
+    finish();
+    return;
+  }
+  [console_prompt_view_ dismissWithCompletion:finish];
+}
+
+// A short "Signing in" line, then the close.
+- (void)endConsolePromptBusy:(NSString*)message then:(void (^)(void))then {
+  void (^after)(void) = [[then copy] autorelease];
+  [console_prompt_view_ showBusy:message];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.45 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   [self endConsolePromptThen:after];
+                 });
+}
+
+static uint32_t XeniaProfileTileRGB(uint64_t xuid) {
+  static const uint32_t kTiles[] = {0x3E6FD8, 0xC9772E, 0x2E9E6B, 0x8E5CD9,
+                                    0xC94F6D, 0x2B8FB3, 0xA88A2B, 0x5E6B7D};
+  uint64_t hash = xuid * 0x9E3779B97F4A7C15ull;
+  return kTiles[(hash >> 59) % (sizeof(kTiles) / sizeof(kTiles[0]))];
+}
+
+static NSString* XeniaProfileInitials(NSString* gamertag) {
+  NSString* trimmed =
+      [gamertag stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+  if (trimmed.length == 0) {
+    return @"?";
+  }
+  NSArray<NSString*>* words = [trimmed componentsSeparatedByString:@" "];
+  NSMutableString* initials = [NSMutableString string];
+  for (NSString* word in words) {
+    if (word.length && initials.length < 2) {
+      [initials appendString:[word substringWithRange:[word rangeOfComposedCharacterSequenceAtIndex:0]]];
+    }
+  }
+  if (initials.length < 2 && trimmed.length > 1) {
+    NSRange first = [trimmed rangeOfComposedCharacterSequenceAtIndex:0];
+    if (NSMaxRange(first) < trimmed.length) {
+      [initials appendString:[trimmed substringWithRange:[trimmed rangeOfComposedCharacterSequenceAtIndex:
+                                                                     NSMaxRange(first)]]];
+    }
+  }
+  return [initials uppercaseString];
+}
+
+- (void)presentConsoleSigninForUserIndex:(uint32_t)user_index
+                             usersNeeded:(uint32_t)users_needed
+                              completion:(void (^)(void))completion {
+  void (^done)(void) = [[completion copy] autorelease];
+  [self enqueueConsolePrompt:^{
+    [self showConsoleSigninWithCompletion:done];
+  }];
+}
+
+- (void)showConsoleSigninWithCompletion:(void (^)(void))completion {
+  void (^done)(void) = [[completion copy] autorelease];
+  if (!self.appContext) {
+    [self endConsolePromptThen:done];
+    return;
+  }
+  const auto profiles = self.appContext->ListProfiles();
+  if (profiles.empty()) {
+    // Nothing to pick: straight to typing a gamertag.
+    [self showConsoleCreateProfileWithText:@"" message:nil completion:done];
+    return;
+  }
+
+  // Signing in replaces whoever is signed in and uses the first controller
+  // slot, so that is the player shown.
+  const NSInteger player_slot = 0;
+  XeniaPromptListSpec* spec = [[[XeniaPromptListSpec alloc] init] autorelease];
+  spec.title = @"Sign In";
+  spec.subtitle =
+      [NSString stringWithFormat:@"Choose a profile for Player %ld", long(player_slot + 1)];
+  spec.playerSlot = player_slot;
+  spec.selectLabel = @"Select";
+  spec.secondaryLabel = @"Create Profile";
+  spec.cancelLabel = @"Cancel";
+  NSMutableArray<XeniaPromptRow*>* rows = [NSMutableArray array];
+  std::vector<uint64_t> xuids;
+  NSInteger focus = -1;
+  for (const auto& profile : profiles) {
+    NSString* gamertag = ToNSString(profile.gamertag) ?: @"Profile";
+    NSString* subtitle = @"Local profile";
+    if (profile.signed_in) {
+      subtitle = [NSString stringWithFormat:@"Signed in as Player %u",
+                                            unsigned(profile.signed_in_slot) + 1];
+      // Start on whoever is signed in now.
+      if (focus < 0) {
+        focus = NSInteger(xuids.size());
+      }
+    }
+    XeniaPromptRow* row = [XeniaPromptRow rowWithTitle:gamertag subtitle:subtitle];
+    row.art = XeniaPromptArtInitials;
+    row.initials = XeniaProfileInitials(gamertag);
+    row.tileRGB = XeniaProfileTileRGB(profile.xuid);
+    row.actionLabel = @"Sign in";
+    [rows addObject:row];
+    xuids.push_back(profile.xuid);
+  }
+  XeniaPromptRow* create = [XeniaPromptRow rowWithTitle:@"Create New Profile"
+                                               subtitle:@"Type a gamertag on the keyboard"];
+  create.art = XeniaPromptArtCreate;
+  create.actionLabel = @"Create";
+  [rows addObject:create];
+  spec.rows = rows;
+  spec.focus = std::max<NSInteger>(focus, 0);
+
+  const NSInteger profile_count = NSInteger(xuids.size());
+  [[self consolePromptView] showList:spec
+      onSelect:^(NSInteger index) {
+        if (index >= profile_count) {
+          [self showConsoleCreateProfileWithText:@"" message:nil completion:done];
+          return;
+        }
+        if (!self.appContext || !self.appContext->SignInProfile(xuids[size_t(index)])) {
+          self.statusLabel.text = @"Failed to sign in with that profile.";
+          [self endConsolePromptThen:done];
+          return;
+        }
+        [self refreshSignedInProfileUI];
+        [self endConsolePromptBusy:@"Signing in…" then:done];
+      }
+      onSecondary:^{
+        [self showConsoleCreateProfileWithText:@"" message:nil completion:done];
+      }
+      onCancel:^{
+        [self endConsolePromptThen:done];
+      }];
+}
+
+- (void)showConsoleCreateProfileWithText:(NSString*)text
+                                 message:(NSString*)message
+                              completion:(void (^)(void))completion {
+  void (^done)(void) = [[completion copy] autorelease];
+  XeniaPromptKeyboardSpec* spec = [[[XeniaPromptKeyboardSpec alloc] init] autorelease];
+  spec.title = @"Create Profile";
+  spec.message = message ?: @"Type a gamertag, 1 to 15 characters.";
+  spec.text = text ?: @"";
+  spec.maxLength = 15;
+  [[self consolePromptView] showKeyboard:spec
+      onDone:^(NSString* typed) {
+        NSString* gamertag = [typed
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (gamertag.length == 0) {
+          [self showConsoleCreateProfileWithText:typed
+                                         message:@"Type at least one character."
+                                      completion:done];
+          return;
+        }
+        uint64_t xuid = self.appContext
+                            ? self.appContext->CreateProfile(std::string([gamertag UTF8String]))
+                            : 0;
+        if (!xuid) {
+          [self showConsoleCreateProfileWithText:typed
+                                         message:@"That gamertag can't be used. Try another: "
+                                                 @"letters, numbers and spaces."
+                                      completion:done];
+          return;
+        }
+        if (!self.appContext->SignInProfile(xuid)) {
+          self.statusLabel.text = @"Failed to sign in with the new profile.";
+          [self refreshSignedInProfileUI];
+          [self endConsolePromptThen:done];
+          return;
+        }
+        [self refreshSignedInProfileUI];
+        self.statusLabel.text = [NSString stringWithFormat:@"Signed in as %@.", gamertag];
+        [self endConsolePromptBusy:@"Signing in…" then:done];
+      }
+      onCancel:^{
+        // Back to the profiles, or out if there are none.
+        if (self.appContext && !self.appContext->ListProfiles().empty()) {
+          [self showConsoleSigninWithCompletion:done];
+        } else {
+          [self endConsolePromptThen:done];
+        }
+      }];
+}
+
+- (void)presentConsoleKeyboardWithTitle:(NSString*)title
+                            description:(NSString*)description
+                            defaultText:(NSString*)default_text
+                              maxLength:(NSUInteger)max_length
+                             completion:(void (^)(BOOL cancelled, NSString* text))completion {
+  void (^done)(BOOL, NSString*) = [[completion copy] autorelease];
+  XeniaPromptKeyboardSpec* spec = [[[XeniaPromptKeyboardSpec alloc] init] autorelease];
+  spec.title = title.length ? title : @"Enter Text";
+  spec.message = description;
+  spec.text = default_text ?: @"";
+  spec.maxLength = max_length;
+  [self enqueueConsolePrompt:^{
+    [[self consolePromptView] showKeyboard:spec
+        onDone:^(NSString* typed) {
+          NSString* result = [[typed copy] autorelease];
+          [self endConsolePromptThen:^{
+            done(NO, result);
+          }];
+        }
+        onCancel:^{
+          [self endConsolePromptThen:^{
+            done(YES, @"");
+          }];
+        }];
+  }];
+}
+
+- (void)presentConsoleMessageBoxWithTitle:(NSString*)title
+                                     text:(NSString*)text
+                                  buttons:(NSArray<NSString*>*)buttons
+                            defaultButton:(uint32_t)default_button
+                                     icon:(uint32_t)icon
+                               completion:(void (^)(uint32_t selected))completion {
+  void (^done)(uint32_t) = [[completion copy] autorelease];
+  XeniaPromptListSpec* spec = [[[XeniaPromptListSpec alloc] init] autorelease];
+  spec.title = title.length ? title : @"Message";
+  spec.body = text;
+  spec.style = XeniaPromptListStyleButtons;
+  switch (icon) {
+    case 1:
+      spec.icon = XeniaPromptIconError;
+      break;
+    case 2:
+      spec.icon = XeniaPromptIconWarning;
+      break;
+    case 3:
+      spec.icon = XeniaPromptIconInfo;
+      break;
+    default:
+      spec.icon = XeniaPromptIconNone;
+      break;
+  }
+  NSMutableArray<XeniaPromptRow*>* rows = [NSMutableArray array];
+  for (NSString* label in buttons) {
+    [rows addObject:[XeniaPromptRow rowWithTitle:(label.length ? label : @"OK") subtitle:nil]];
+  }
+  if (rows.count == 0) {
+    [rows addObject:[XeniaPromptRow rowWithTitle:@"OK" subtitle:nil]];
+  }
+  spec.rows = rows;
+  spec.focus = NSInteger(std::min<NSUInteger>(default_button, rows.count - 1));
+  spec.cancelLabel = @"Back";
+  [self enqueueConsolePrompt:^{
+    [[self consolePromptView] showList:spec
+        onSelect:^(NSInteger index) {
+          [self endConsolePromptThen:^{
+            done(uint32_t(index));
+          }];
+        }
+        onSecondary:nil
+        onCancel:^{
+          [self endConsolePromptThen:^{
+            done(xe::ui::IOSWindowedAppContext::kPromptCancelled);
+          }];
+        }];
+  }];
+}
+
+static NSString* XeniaByteCountString(uint64_t bytes) {
+  return [NSByteCountFormatter stringFromByteCount:static_cast<long long>(bytes)
+                                        countStyle:NSByteCountFormatterCountStyleFile];
+}
+
+- (void)presentConsoleDeviceSelector:(const std::vector<xe::ui::IOSStorageDevice>&)devices
+                      requestedBytes:(uint64_t)requested_bytes
+                          completion:(void (^)(uint32_t selected))completion {
+  void (^done)(uint32_t) = [[completion copy] autorelease];
+  XeniaPromptListSpec* spec = [[[XeniaPromptListSpec alloc] init] autorelease];
+  spec.title = @"Select a Storage Device";
+  if (requested_bytes) {
+    spec.subtitle = [NSString
+        stringWithFormat:@"This game needs %@ to save.", XeniaByteCountString(requested_bytes)];
+  }
+  NSMutableArray<XeniaPromptRow*>* rows = [NSMutableArray array];
+  NSInteger focus = -1;
+  for (const auto& device : devices) {
+    NSString* subtitle = device.total_bytes
+                             ? [NSString stringWithFormat:@"%@ free of %@",
+                                                          XeniaByteCountString(device.free_bytes),
+                                                          XeniaByteCountString(device.total_bytes)]
+                             : @"";
+    XeniaPromptRow* row = [XeniaPromptRow rowWithTitle:(ToNSString(device.name) ?: @"Storage")
+                                              subtitle:subtitle];
+    // xam DeviceType: 1 hard drive, 16 USB storage.
+    row.art = device.device_type == 16 ? XeniaPromptArtUSB : XeniaPromptArtHardDrive;
+    if (device.total_bytes) {
+      row.usage = CGFloat(1.0 - double(std::min(device.free_bytes, device.total_bytes)) /
+                                    double(device.total_bytes));
+    }
+    row.disabled = requested_bytes > device.free_bytes;
+    if (focus < 0 && !row.disabled) {
+      focus = NSInteger(rows.count);
+    }
+    [rows addObject:row];
+  }
+  spec.rows = rows;
+  spec.focus = std::max<NSInteger>(focus, 0);
+  [self enqueueConsolePrompt:^{
+    [[self consolePromptView] showList:spec
+        onSelect:^(NSInteger index) {
+          [self endConsolePromptThen:^{
+            done(uint32_t(index));
+          }];
+        }
+        onSecondary:nil
+        onCancel:^{
+          [self endConsolePromptThen:^{
+            done(xe::ui::IOSWindowedAppContext::kPromptCancelled);
+          }];
+        }];
+  }];
 }
 
 - (void)updateJITStatusIndicator {
@@ -13192,6 +13693,12 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
   self.gameRunning = NO;
   self.gameStopInProgress = NO;
   [self hideInGameMenuOverlay];
+  // A prompt the game left open closes, answered as cancelled. B on the
+  // keyboard for a new profile goes back to the profiles first, hence the
+  // repeat.
+  for (int i = 0; i < 3 && [self consolePromptActive]; ++i) {
+    [console_prompt_view_ cancelPrompt];
+  }
   self.launcherOverlay.hidden = NO;
   self.statusLabel.text = @"";
   [self refreshImportedGames];
@@ -13340,6 +13847,21 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
         if ([NSThread isMainThread]) {
           return false;
         }
+        if (cvars::ios_console_prompts) {
+          // Answered as shown whether or not someone signed in: backing out
+          // leaves the game signed out, as on the console.
+          dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+          dispatch_async(dispatch_get_main_queue(), ^{
+            [vc presentConsoleSigninForUserIndex:user_index
+                                     usersNeeded:users_needed
+                                      completion:^{
+                                        dispatch_semaphore_signal(sem);
+                                      }];
+          });
+          dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+          dispatch_release(sem);
+          return true;
+        }
         __block BOOL success = NO;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -13355,7 +13877,8 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
       });
   app_context_->set_keyboard_prompt_callback(
       [vc](const std::string& title, const std::string& description,
-           const std::string& default_text, std::string* text_out, bool* cancelled_out) {
+           const std::string& default_text, uint32_t max_length, std::string* text_out,
+           bool* cancelled_out) {
         // Off: answered as cancelled.
         if (!cvars::ios_keyboard_prompt) {
           if (cancelled_out) {
@@ -13376,16 +13899,38 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
         // Revelations: a crash here hung its save name prompt, build 9637).
         __block NSString* typed_text = nil;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        // Copied here (+1) and released on the main thread: this is a guest
+        // thread with no autorelease pool.
+        NSString* title_ns;
+        NSString* description_ns;
+        NSString* default_ns;
+        @autoreleasepool {
+          title_ns = [(ToNSString(title) ?: @"") copy];
+          description_ns = [(ToNSString(description) ?: @"") copy];
+          default_ns = [(ToNSString(default_text) ?: @"") copy];
+        }
+        const BOOL console = cvars::ios_console_prompts ? YES : NO;
         dispatch_async(dispatch_get_main_queue(), ^{
-          [vc presentSystemKeyboardPromptWithTitle:ToNSString(title)
-                                       description:ToNSString(description)
-                                       defaultText:ToNSString(default_text)
-                                        completion:^(BOOL prompt_cancelled,
-                                                     NSString* prompt_text) {
-                                          cancelled = prompt_cancelled;
-                                          typed_text = [(prompt_text ?: @"") copy];
-                                          dispatch_semaphore_signal(sem);
-                                        }];
+          void (^finish)(BOOL, NSString*) = ^(BOOL prompt_cancelled, NSString* prompt_text) {
+            cancelled = prompt_cancelled;
+            typed_text = [(prompt_text ?: @"") copy];
+            dispatch_semaphore_signal(sem);
+          };
+          if (console) {
+            [vc presentConsoleKeyboardWithTitle:title_ns
+                                    description:description_ns
+                                    defaultText:default_ns
+                                      maxLength:max_length
+                                     completion:finish];
+          } else {
+            [vc presentSystemKeyboardPromptWithTitle:title_ns
+                                         description:description_ns
+                                         defaultText:default_ns
+                                          completion:finish];
+          }
+          [title_ns release];
+          [description_ns release];
+          [default_ns release];
         });
         dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         if (text_out) {
@@ -13395,6 +13940,73 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
         [typed_text release];
         if (cancelled_out) {
           *cancelled_out = cancelled ? true : false;
+        }
+        return true;
+      });
+  // Xbox-style message boxes; false (the setting off) shows the iOS alert.
+  app_context_->set_message_box_prompt_callback(
+      [vc](const std::string& title, const std::string& text,
+           const std::vector<std::string>& buttons, uint32_t default_button, uint32_t icon,
+           uint32_t* selected_out) -> bool {
+        if (!cvars::ios_console_prompts || [NSThread isMainThread]) {
+          return false;
+        }
+        NSString* title_ns;
+        NSString* text_ns;
+        NSMutableArray<NSString*>* labels;
+        @autoreleasepool {
+          title_ns = [(ToNSString(title) ?: @"") copy];
+          text_ns = [(ToNSString(text) ?: @"") copy];
+          labels = [[NSMutableArray alloc] initWithCapacity:buttons.size()];
+          for (const auto& button : buttons) {
+            [labels addObject:(ToNSString(button) ?: @"")];
+          }
+        }
+        __block uint32_t selected = default_button;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [vc presentConsoleMessageBoxWithTitle:title_ns
+                                           text:text_ns
+                                        buttons:labels
+                                  defaultButton:default_button
+                                           icon:icon
+                                     completion:^(uint32_t picked) {
+                                       selected = picked;
+                                       dispatch_semaphore_signal(sem);
+                                     }];
+          [title_ns release];
+          [text_ns release];
+          [labels release];
+        });
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        dispatch_release(sem);
+        if (selected_out) {
+          *selected_out = selected;
+        }
+        return true;
+      });
+  // The Xbox-style storage device menu; false falls back to a message box.
+  app_context_->set_device_selector_prompt_callback(
+      [vc](const std::vector<xe::ui::IOSStorageDevice>& devices, uint64_t requested_bytes,
+           uint32_t* selected_out) -> bool {
+        if (!cvars::ios_console_prompts || [NSThread isMainThread] || devices.empty()) {
+          return false;
+        }
+        __block uint32_t selected = xe::ui::IOSWindowedAppContext::kPromptCancelled;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        const std::vector<xe::ui::IOSStorageDevice> devices_copy = devices;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [vc presentConsoleDeviceSelector:devices_copy
+                            requestedBytes:requested_bytes
+                                completion:^(uint32_t picked) {
+                                  selected = picked;
+                                  dispatch_semaphore_signal(sem);
+                                }];
+        });
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        dispatch_release(sem);
+        if (selected_out) {
+          *selected_out = selected;
         }
         return true;
       });
