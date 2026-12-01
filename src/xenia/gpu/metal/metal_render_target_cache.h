@@ -196,7 +196,8 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   // ResolveInfo::GetCopyEdramTileSpan to edram_buffer_.
   void DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used,
                          uint32_t dump_rows, uint32_t dump_pitch,
-                         MTL::CommandBuffer* command_buffer = nullptr);
+                         MTL::CommandBuffer* command_buffer = nullptr,
+                         MTL::ComputeCommandEncoder* open_encoder = nullptr);
 
   // Resolve (copy) render targets to shared memory
   bool Resolve(Memory& memory, uint32_t& written_address,

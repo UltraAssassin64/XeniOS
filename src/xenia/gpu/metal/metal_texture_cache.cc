@@ -99,6 +99,13 @@
 
 DEFINE_bool(metal_force_bc_decompress, false,
             "Force BC1/2/3/5/DXN decompression to RGBA8/RG8 (debug).", "GPU");
+DEFINE_bool(
+    metal_texture_load_batching, true,
+    "Load all textures a draw needs in one command buffer with one compute "
+    "pass and one blit pass, instead of a command buffer with two passes per "
+    "texture, where they go into a command buffer of their own (the draw's "
+    "render pass is open). Fewer GPU passes and command buffers per frame.",
+    "Metal");
 
 namespace xe {
 namespace gpu {
@@ -531,6 +538,65 @@ void MetalTextureCache::EndUploadCommandBufferBatch() {
   if (!has_work) {
     cmd->release();
     return;
+  }
+  cmd->addCompletedHandler(^(MTL::CommandBuffer* completed_cmd) {
+    completed_cmd->release();
+  });
+  cmd->commit();
+}
+
+void MetalTextureCache::EndTextureLoadGroup() {
+  MTL::CommandBuffer* cmd = load_group_command_buffer_;
+  if (!cmd) {
+    return;
+  }
+  load_group_command_buffer_ = nullptr;
+  ScopedAutoreleasePool autorelease_pool;
+  if (load_group_compute_encoder_) {
+    load_group_compute_encoder_->endEncoding();
+    load_group_compute_encoder_->release();
+    load_group_compute_encoder_ = nullptr;
+  }
+  std::vector<
+      std::function<bool(MTL::BlitCommandEncoder*, MTL::CommandBuffer*)>>
+      blits;
+  blits.swap(load_group_blits_);
+  std::vector<MTL::Buffer*> buffers;
+  buffers.swap(load_group_buffers_);
+  load_group_has_work_ = false;
+  if (!blits.empty()) {
+    MTL::BlitCommandEncoder* blit =
+        metal_gpu_pass_timer.BlitEncoder(cmd, "texture upload blit");
+    if (blit) {
+      for (auto& encode : blits) {
+        if (!encode(blit, cmd)) {
+          XELOGW(
+              "Metal texture load: no staging buffer for an unaligned upload");
+        }
+      }
+      blit->endEncoding();
+    } else {
+      XELOGE("Metal texture load: no blit encoder for {} batched textures",
+             blits.size());
+      // Each one drops its texture reference.
+      for (auto& encode : blits) {
+        encode(nullptr, cmd);
+      }
+    }
+  }
+  std::shared_ptr<UploadBufferPool> buffer_pool;
+  {
+    std::lock_guard<std::mutex> lock(upload_buffer_pool_mutex_);
+    buffer_pool = upload_buffer_pool_;
+  }
+  for (MTL::Buffer* buffer : buffers) {
+    if (buffer_pool) {
+      buffer_pool->ReleaseAfter(cmd, buffer);
+    } else {
+      cmd->addCompletedHandler(^(MTL::CommandBuffer*) {
+        buffer->release();
+      });
+    }
   }
   cmd->addCompletedHandler(^(MTL::CommandBuffer* completed_cmd) {
     completed_cmd->release();
@@ -1032,17 +1098,6 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
 
   const bool use_blit_upload = ShouldUploadViaBlit();
 
-  auto find_stored_level =
-      [&](bool is_base_storage,
-          uint32_t stored_level) -> const StoredLevelHostLayout* {
-    for (const StoredLevelHostLayout& layout : stored_levels) {
-      if (layout.is_base == is_base_storage && layout.level == stored_level) {
-        return &layout;
-      }
-    }
-    return nullptr;
-  };
-
   MTL::CommandBuffer* current_command_buffer =
       command_processor_ ? command_processor_->GetCurrentCommandBuffer()
                          : nullptr;
@@ -1076,8 +1131,23 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
   }
 
   ScopedAutoreleasePool autorelease_pool;
+  // Inside RequestTextures, loads that would each get a command buffer of
+  // their own share one, with one compute pass and one blit pass for all
+  // (metal_texture_load_batching).
+  const bool use_load_group =
+      cvars::metal_texture_load_batching && load_group_depth_ &&
+      use_blit_upload && !use_upload_batch && !use_current_command_buffer &&
+      !texture_resolution_scaled;
   MTL::CommandBuffer* cmd = nullptr;
-  if (use_upload_batch) {
+  if (use_load_group) {
+    if (!load_group_command_buffer_) {
+      load_group_command_buffer_ = queue->commandBuffer();
+      if (load_group_command_buffer_) {
+        load_group_command_buffer_->retain();
+      }
+    }
+    cmd = load_group_command_buffer_;
+  } else if (use_upload_batch) {
     cmd = upload_batch_command_buffer_;
   } else if (use_current_command_buffer) {
     cmd = current_command_buffer;
@@ -1091,7 +1161,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
   }
   bool command_buffer_has_work = false;
   auto handle_upload_failure = [&](bool abort_batch) {
-    if ((use_upload_batch || use_current_command_buffer) &&
+    if ((use_upload_batch || use_current_command_buffer || use_load_group) &&
         command_buffer_has_work) {
       release_buffer_after(cmd, constants_buffer, constants_buffer_size);
       release_buffer_after(cmd, dest_buffer, size_t(dest_buffer_size));
@@ -1108,8 +1178,21 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     }
   };
 
-  MTL::ComputeCommandEncoder* encoder =
-      metal_gpu_pass_timer.ComputeEncoder(cmd, "texture load");
+  MTL::ComputeCommandEncoder* encoder = nullptr;
+  if (use_load_group) {
+    if (!load_group_compute_encoder_) {
+      load_group_compute_encoder_ =
+          metal_gpu_pass_timer.ComputeEncoder(cmd, "texture load");
+      if (load_group_compute_encoder_) {
+        load_group_compute_encoder_->retain();
+      }
+    }
+    encoder = load_group_compute_encoder_;
+    // Dispatches already in the group count as work in its command buffer.
+    command_buffer_has_work = load_group_has_work_;
+  } else {
+    encoder = metal_gpu_pass_timer.ComputeEncoder(cmd, "texture load");
+  }
   if (!encoder) {
     handle_upload_failure(true);
     return false;
@@ -1233,133 +1316,185 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     }
   }
 
-  encoder->endEncoding();
+  if (!use_load_group) {
+    encoder->endEncoding();
+  } else if (command_buffer_has_work) {
+    load_group_has_work_ = true;
+  }
 
   MTL::Texture* mtl_texture = metal_texture->metal_texture();
   if (use_blit_upload) {
-    MTL::BlitCommandEncoder* blit =
-        metal_gpu_pass_timer.BlitEncoder(cmd, "texture upload blit");
-    if (!blit) {
-      handle_upload_failure(true);
-      return false;
-    }
-
-    uint32_t bytes_per_host_block = load_shader_info.bytes_per_host_block;
-    const uint32_t blit_alignment = 256;
-
-    for (uint32_t level = level_first; level <= level_last; ++level) {
-      uint32_t stored_level = std::min(level, level_packed);
-      bool is_base_storage =
-          stored_level == 0 && (level_packed != 0 || level == 0);
-      const StoredLevelHostLayout* stored_layout =
-          find_stored_level(is_base_storage, stored_level);
-      if (!stored_layout) {
-        continue;
+    // The copies from dest_buffer into the texture, encoded here, or at the
+    // end of the load group (EndTextureLoadGroup). Everything is captured by
+    // value; the texture is retained until then.
+    const uint32_t bytes_per_host_block = load_shader_info.bytes_per_host_block;
+    mtl_texture->retain();
+    auto encode_upload_blits = [=](MTL::BlitCommandEncoder* blit,
+                                   MTL::CommandBuffer* blit_cmd) -> bool {
+      if (!blit) {
+        // Not encoded after all: only drop the texture reference.
+        mtl_texture->release();
+        return false;
       }
-
-      uint32_t level_width_unscaled = std::max(width >> level, uint32_t(1));
-      uint32_t level_height_unscaled = std::max(height >> level, uint32_t(1));
-      uint32_t level_depth = std::max(depth >> level, uint32_t(1));
-      uint32_t level_width_scaled =
-          level_width_unscaled * texture_resolution_scale_x;
-      uint32_t level_height_scaled =
-          level_height_unscaled * texture_resolution_scale_y;
-
-      const uint32_t upload_width_texels = level_width_scaled;
-      const uint32_t upload_height_texels = level_height_scaled;
-
-      uint32_t packed_offset_blocks_x = 0;
-      uint32_t packed_offset_blocks_y = 0;
-      uint32_t packed_offset_z = 0;
-      if (level >= level_packed) {
-        texture_util::GetPackedMipOffset(
-            width, height, depth, key.format, level, packed_offset_blocks_x,
-            packed_offset_blocks_y, packed_offset_z);
-      }
-
-      uint32_t upload_blocks_x =
-          xe::round_up(upload_width_texels, host_block_width) /
-          host_block_width;
-      uint32_t upload_blocks_y =
-          xe::round_up(upload_height_texels, host_block_height) /
-          host_block_height;
-      uint32_t upload_row_bytes = upload_blocks_x * bytes_per_host_block;
-      uint32_t upload_row_count = upload_blocks_y;
-      uint32_t blit_row_pitch = xe::align(upload_row_bytes, blit_alignment);
-      size_t blit_bytes_per_image = size_t(blit_row_pitch) * upload_row_count;
-      size_t bytes_per_image =
-          size_t(stored_layout->row_pitch_bytes) * stored_layout->height_blocks;
-
-      for (uint32_t slice = 0; slice < array_size; ++slice) {
-        size_t source_offset_bytes = stored_layout->dest_offset_bytes +
-                                     slice * stored_layout->slice_size_bytes;
-        if (level >= level_packed) {
-          if (host_block_compressed) {
-            uint32_t packed_offset_blocks_x_scaled =
-                packed_offset_blocks_x * texture_resolution_scale_x;
-            uint32_t packed_offset_blocks_y_scaled =
-                packed_offset_blocks_y * texture_resolution_scale_y;
-            source_offset_bytes += packed_offset_z * bytes_per_image;
-            source_offset_bytes +=
-                packed_offset_blocks_y_scaled * stored_layout->row_pitch_bytes;
-            source_offset_bytes +=
-                packed_offset_blocks_x_scaled * bytes_per_block;
-          } else {
-            uint32_t packed_offset_texels_x =
-                packed_offset_blocks_x * block_width;
-            uint32_t packed_offset_texels_y =
-                packed_offset_blocks_y * block_height;
-            packed_offset_texels_x *= texture_resolution_scale_x;
-            packed_offset_texels_y *= texture_resolution_scale_y;
-            source_offset_bytes += packed_offset_z * bytes_per_image;
-            source_offset_bytes +=
-                packed_offset_texels_y * stored_layout->row_pitch_bytes;
-            source_offset_bytes +=
-                packed_offset_texels_x * bytes_per_host_block;
+      bool ok = true;
+      const uint32_t blit_alignment = 256;
+      auto find_level =
+          [&stored_levels](
+              bool is_base_storage,
+              uint32_t stored_level) -> const StoredLevelHostLayout* {
+        for (const StoredLevelHostLayout& layout : stored_levels) {
+          if (layout.is_base == is_base_storage &&
+              layout.level == stored_level) {
+            return &layout;
           }
         }
+        return nullptr;
+      };
 
-        bool requires_staging = (source_offset_bytes % blit_alignment) != 0;
-        if (requires_staging) {
-          size_t staging_size = blit_bytes_per_image * level_depth;
-          MTL::Buffer* staging_buffer = acquire_buffer(staging_size);
-          if (!staging_buffer) {
-            blit->endEncoding();
-            handle_upload_failure(true);
-            return false;
-          }
+      for (uint32_t level = level_first; level <= level_last; ++level) {
+        uint32_t stored_level = std::min(level, level_packed);
+        bool is_base_storage =
+            stored_level == 0 && (level_packed != 0 || level == 0);
+        const StoredLevelHostLayout* stored_layout =
+            find_level(is_base_storage, stored_level);
+        if (!stored_layout) {
+          continue;
+        }
 
-          for (uint32_t z = 0; z < level_depth; ++z) {
-            size_t src_z_offset =
-                source_offset_bytes + size_t(z) * bytes_per_image;
-            size_t dst_z_offset = size_t(z) * blit_bytes_per_image;
-            for (uint32_t y = 0; y < upload_row_count; ++y) {
-              size_t src_row_offset =
-                  src_z_offset + size_t(y) * stored_layout->row_pitch_bytes;
-              size_t dst_row_offset = dst_z_offset + size_t(y) * blit_row_pitch;
-              blit->copyFromBuffer(dest_buffer, src_row_offset, staging_buffer,
-                                   dst_row_offset, upload_row_bytes);
+        uint32_t level_width_unscaled = std::max(width >> level, uint32_t(1));
+        uint32_t level_height_unscaled = std::max(height >> level, uint32_t(1));
+        uint32_t level_depth = std::max(depth >> level, uint32_t(1));
+        uint32_t level_width_scaled =
+            level_width_unscaled * texture_resolution_scale_x;
+        uint32_t level_height_scaled =
+            level_height_unscaled * texture_resolution_scale_y;
+
+        const uint32_t upload_width_texels = level_width_scaled;
+        const uint32_t upload_height_texels = level_height_scaled;
+
+        uint32_t packed_offset_blocks_x = 0;
+        uint32_t packed_offset_blocks_y = 0;
+        uint32_t packed_offset_z = 0;
+        if (level >= level_packed) {
+          texture_util::GetPackedMipOffset(
+              width, height, depth, key.format, level, packed_offset_blocks_x,
+              packed_offset_blocks_y, packed_offset_z);
+        }
+
+        uint32_t upload_blocks_x =
+            xe::round_up(upload_width_texels, host_block_width) /
+            host_block_width;
+        uint32_t upload_blocks_y =
+            xe::round_up(upload_height_texels, host_block_height) /
+            host_block_height;
+        uint32_t upload_row_bytes = upload_blocks_x * bytes_per_host_block;
+        uint32_t upload_row_count = upload_blocks_y;
+        uint32_t blit_row_pitch = xe::align(upload_row_bytes, blit_alignment);
+        size_t blit_bytes_per_image = size_t(blit_row_pitch) * upload_row_count;
+        size_t bytes_per_image = size_t(stored_layout->row_pitch_bytes) *
+                                 stored_layout->height_blocks;
+
+        for (uint32_t slice = 0; slice < array_size; ++slice) {
+          size_t source_offset_bytes = stored_layout->dest_offset_bytes +
+                                       slice * stored_layout->slice_size_bytes;
+          if (level >= level_packed) {
+            if (host_block_compressed) {
+              uint32_t packed_offset_blocks_x_scaled =
+                  packed_offset_blocks_x * texture_resolution_scale_x;
+              uint32_t packed_offset_blocks_y_scaled =
+                  packed_offset_blocks_y * texture_resolution_scale_y;
+              source_offset_bytes += packed_offset_z * bytes_per_image;
+              source_offset_bytes += packed_offset_blocks_y_scaled *
+                                     stored_layout->row_pitch_bytes;
+              source_offset_bytes +=
+                  packed_offset_blocks_x_scaled * bytes_per_block;
+            } else {
+              uint32_t packed_offset_texels_x =
+                  packed_offset_blocks_x * block_width;
+              uint32_t packed_offset_texels_y =
+                  packed_offset_blocks_y * block_height;
+              packed_offset_texels_x *= texture_resolution_scale_x;
+              packed_offset_texels_y *= texture_resolution_scale_y;
+              source_offset_bytes += packed_offset_z * bytes_per_image;
+              source_offset_bytes +=
+                  packed_offset_texels_y * stored_layout->row_pitch_bytes;
+              source_offset_bytes +=
+                  packed_offset_texels_x * bytes_per_host_block;
             }
           }
 
-          blit->copyFromBuffer(
-              staging_buffer, 0, blit_row_pitch, blit_bytes_per_image,
-              MTL::Size::Make(upload_width_texels, upload_height_texels,
-                              level_depth),
-              mtl_texture, is_3d ? 0 : slice, level,
-              MTL::Origin::Make(0, 0, 0));
+          bool requires_staging = (source_offset_bytes % blit_alignment) != 0;
+          if (requires_staging) {
+            size_t staging_size = blit_bytes_per_image * level_depth;
+            MTL::Buffer* staging_buffer =
+                buffer_pool ? buffer_pool->Acquire(staging_size)
+                            : device->newBuffer(staging_size,
+                                                MTL::ResourceStorageModeShared);
+            if (!staging_buffer) {
+              ok = false;
+              continue;
+            }
 
-          release_buffer_after(cmd, staging_buffer, staging_size);
-        } else {
-          blit->copyFromBuffer(
-              dest_buffer, source_offset_bytes, stored_layout->row_pitch_bytes,
-              bytes_per_image,
-              MTL::Size::Make(upload_width_texels, upload_height_texels,
-                              level_depth),
-              mtl_texture, is_3d ? 0 : slice, level,
-              MTL::Origin::Make(0, 0, 0));
+            for (uint32_t z = 0; z < level_depth; ++z) {
+              size_t src_z_offset =
+                  source_offset_bytes + size_t(z) * bytes_per_image;
+              size_t dst_z_offset = size_t(z) * blit_bytes_per_image;
+              for (uint32_t y = 0; y < upload_row_count; ++y) {
+                size_t src_row_offset =
+                    src_z_offset + size_t(y) * stored_layout->row_pitch_bytes;
+                size_t dst_row_offset =
+                    dst_z_offset + size_t(y) * blit_row_pitch;
+                blit->copyFromBuffer(dest_buffer, src_row_offset,
+                                     staging_buffer, dst_row_offset,
+                                     upload_row_bytes);
+              }
+            }
+
+            blit->copyFromBuffer(
+                staging_buffer, 0, blit_row_pitch, blit_bytes_per_image,
+                MTL::Size::Make(upload_width_texels, upload_height_texels,
+                                level_depth),
+                mtl_texture, is_3d ? 0 : slice, level,
+                MTL::Origin::Make(0, 0, 0));
+
+            if (buffer_pool) {
+              buffer_pool->ReleaseAfter(blit_cmd, staging_buffer);
+            } else {
+              blit_cmd->addCompletedHandler(^(MTL::CommandBuffer*) {
+                staging_buffer->release();
+              });
+            }
+          } else {
+            blit->copyFromBuffer(
+                dest_buffer, source_offset_bytes,
+                stored_layout->row_pitch_bytes, bytes_per_image,
+                MTL::Size::Make(upload_width_texels, upload_height_texels,
+                                level_depth),
+                mtl_texture, is_3d ? 0 : slice, level,
+                MTL::Origin::Make(0, 0, 0));
+          }
         }
       }
+      mtl_texture->release();
+      return ok;
+    };
+
+    if (use_load_group) {
+      load_group_blits_.push_back(std::move(encode_upload_blits));
+      load_group_buffers_.push_back(constants_buffer);
+      load_group_buffers_.push_back(dest_buffer);
+      return true;
+    }
+
+    MTL::BlitCommandEncoder* blit =
+        metal_gpu_pass_timer.BlitEncoder(cmd, "texture upload blit");
+    if (!blit) {
+      encode_upload_blits(nullptr, cmd);
+      handle_upload_failure(true);
+      return false;
+    }
+    if (!encode_upload_blits(blit, cmd)) {
+      XELOGW("Metal texture load: no staging buffer for an unaligned upload");
     }
 
     blit->endEncoding();
@@ -1896,6 +2031,7 @@ void MetalTextureCache::InitializeNorm16Selection(MTL::Device* device) {
 void MetalTextureCache::Shutdown() {
   SCOPE_profile_cpu_f("gpu");
 
+  EndTextureLoadGroup();
   AbortUploadCommandBufferBatch(false);
 
   ClearCache();
@@ -2370,10 +2506,13 @@ void MetalTextureCache::RequestTextures(uint32_t used_texture_mask) {
   SCOPE_profile_cpu_f("gpu");
 
   BeginUploadCommandBufferBatch();
+  ++load_group_depth_;
 
   // Call base class implementation first
   TextureCache::RequestTextures(used_texture_mask);
 
+  --load_group_depth_;
+  EndTextureLoadGroup();
   EndUploadCommandBufferBatch();
 
   // Intentionally no Metal-specific per-fetch logging here - invalid fetch

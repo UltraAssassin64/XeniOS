@@ -12,6 +12,7 @@
 #include "xenia/gpu/metal/msl_bindings.h"
 
 #include <dispatch/dispatch.h>
+#include <pthread/qos.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -152,6 +153,14 @@ DEFINE_int32(
 // at a cutscene's end empty.
 UPDATE_from_int32(metal_async_compile_wait_ms, 2026, 11, 18, 21, 0);
 DEFINE_bool(
+    metal_async_compile_wait_started_only, true,
+    "With metal_async_compile_wait_ms, a draw waits only for a compile that "
+    "is already running or that a free compile thread can start at once. A "
+    "compile still queued behind others (a burst of new shaders) rarely "
+    "finishes within the wait, so the draw is skipped at once instead of "
+    "holding up the frame.",
+    "Metal");
+DEFINE_bool(
     metal_resolve_keep_command_buffer, false,
     "SPIRV-Cross path: keep the command buffer open after resolves, loading "
     "textures read from resolved memory into it between render passes, "
@@ -163,10 +172,19 @@ DEFINE_bool(
 DEFINE_int32(
     metal_pipeline_creation_threads, -1,
     "Number of threads used for SPIRV-Cross shader and render pipeline "
-    "compilation in the Metal backend. -1 to calculate automatically (75% of "
-    "logical CPU cores), a positive number to specify the number of threads "
-    "explicitly (up to the number of logical CPU cores), 0 to disable "
+    "compilation in the Metal backend. -1 to calculate automatically (a third "
+    "of the logical CPU cores, so 2 on a 6-core iPhone with 2 fast cores, "
+    "leaving those to the game), a positive number to specify the number of "
+    "threads explicitly (up to the number of logical CPU cores), 0 to disable "
     "multithreaded compilation.",
+    "Metal");
+DEFINE_bool(
+    metal_compile_threads_low_priority, true,
+    "Run the shader and pipeline compile threads at utility priority, so in "
+    "a burst of new shaders the game's own threads keep the fast cores (Metal "
+    "builds pipelines in a system service that takes the asking thread's "
+    "priority). Compiles take a little longer, so new objects may appear a "
+    "little later.",
     "Metal");
 
 namespace xe {
@@ -906,7 +924,9 @@ void MetalCommandProcessor::InitializeMslAsyncCompilation() {
 
   size_t thread_count = 0;
   if (cvars::metal_pipeline_creation_threads < 0) {
-    thread_count = std::max<uint32_t>(logical_processor_count * 3 / 4, 1);
+    // 3/4 of the cores until December 2026: 4 threads on a 6-core iPhone, which
+    // took the 2 fast cores from the game in compile bursts.
+    thread_count = std::max<uint32_t>(logical_processor_count / 3, 1);
   } else {
     thread_count =
         std::min<uint32_t>(uint32_t(cvars::metal_pipeline_creation_threads),
@@ -970,6 +990,7 @@ void MetalCommandProcessor::ShutdownMslAsyncCompilation() {
   msl_shader_compile_pending_.clear();
   msl_shader_compile_failed_.clear();
   msl_pipeline_compile_pending_.clear();
+  msl_pipeline_compile_running_.clear();
   msl_pipeline_compile_failed_.clear();
   msl_shader_compile_busy_ = 0;
   msl_shader_compile_shutdown_ = false;
@@ -995,7 +1016,8 @@ MetalCommandProcessor::GetMslShaderCompileStatus(
                                  : MslShaderCompileStatus::kNotQueued;
 }
 
-bool MetalCommandProcessor::WaitForMslCompileProgress() {
+bool MetalCommandProcessor::WaitForMslCompileProgress(
+    MslShader::MslTranslation* shader, uint64_t pipeline_key) {
   const int32_t wait_ms = cvars::metal_async_compile_wait_ms;
   if (wait_ms <= 0) {
     return false;
@@ -1009,6 +1031,25 @@ bool MetalCommandProcessor::WaitForMslCompileProgress() {
     std::unique_lock<std::mutex> lock(msl_shader_compile_mutex_);
     if (msl_shader_compile_shutdown_) {
       return false;
+    }
+    if (cvars::metal_async_compile_wait_started_only) {
+      bool started;
+      if (shader) {
+        auto pending_it = msl_shader_compile_pending_.find(shader);
+        started = pending_it != msl_shader_compile_pending_.end() &&
+                  pending_it->second == UINT64_MAX;
+      } else {
+        started = msl_pipeline_compile_running_.find(pipeline_key) !=
+                  msl_pipeline_compile_running_.end();
+      }
+      // A thread left idle picks the request up at once (it may not have yet
+      // right after it was queued).
+      if (!started &&
+          msl_shader_compile_busy_ >= msl_shader_compile_threads_.size()) {
+        metal_perf_counters.compile_waits_skipped.fetch_add(
+            1, std::memory_order_relaxed);
+        return false;
+      }
     }
     const uint64_t completions = msl_compile_completions_;
     msl_compile_done_cv_.wait_until(
@@ -1229,6 +1270,9 @@ MTL::RenderPipelineState* MetalCommandProcessor::CreateMslPipelineState(
 void MetalCommandProcessor::MslShaderCompileThread(size_t thread_index) {
   // Named as in XeniOS, so the thread CPU report shows them.
   xe::threading::set_name(fmt::format("Metal Shaders {}", thread_index));
+  if (cvars::metal_compile_threads_low_priority) {
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+  }
   while (true) {
     MslShaderCompileRequest shader_request;
     MslPipelineCompileRequest pipeline_request;
@@ -1247,6 +1291,7 @@ void MetalCommandProcessor::MslShaderCompileThread(size_t thread_index) {
         process_pipeline_request = true;
         pipeline_request = msl_pipeline_compile_queue_.top();
         msl_pipeline_compile_queue_.pop();
+        msl_pipeline_compile_running_.insert(pipeline_request.pipeline_key);
       } else {
         shader_request = msl_shader_compile_queue_.top();
         msl_shader_compile_queue_.pop();
@@ -1276,6 +1321,7 @@ void MetalCommandProcessor::MslShaderCompileThread(size_t thread_index) {
       {
         std::lock_guard<std::mutex> lock(msl_shader_compile_mutex_);
         msl_pipeline_compile_pending_.erase(pipeline_request.pipeline_key);
+        msl_pipeline_compile_running_.erase(pipeline_request.pipeline_key);
         if (compiled) {
           auto insert_result = msl_pipeline_cache_.emplace(
               pipeline_request.pipeline_key, pipeline);
@@ -3035,7 +3081,8 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         "over 33 ms, {} over 50 ms; GPU busy {:.0f} ms in {} command buffers "
         "({:.0f}% of the time); CPU blocked on GPU {} times, {:.1f} ms; "
         "shaders compiled {} ({:.0f} ms), pipelines created {} ({:.0f} ms); "
-        "draws waited for compiles {} times, {:.1f} ms; "
+        "draws waited for compiles {} times, {:.1f} ms (skipped the wait for "
+        "{} queued behind others); "
         "uploaded {:.1f} MB; memory footprint {} MB, available {} MB; "
         "thermal state {}",
         draw_stats_.frames,
@@ -3063,6 +3110,8 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         metal_perf_counters.compile_wait_us.exchange(
             0, std::memory_order_relaxed) /
             1000.0,
+        metal_perf_counters.compile_waits_skipped.exchange(
+            0, std::memory_order_relaxed),
         metal_perf_counters.upload_bytes.exchange(0,
                                                   std::memory_order_relaxed) /
             1048576.0,
@@ -4994,7 +5043,7 @@ bool MetalCommandProcessor::IssueDrawMsl(
   MslShaderCompileStatus vertex_compile_status =
       ensure_msl_translation_ready(vertex_translation, 1);
   while (vertex_compile_status == MslShaderCompileStatus::kPending &&
-         WaitForMslCompileProgress()) {
+         WaitForMslCompileProgress(vertex_translation, 0)) {
     vertex_compile_status = GetMslShaderCompileStatus(vertex_translation);
   }
   if (vertex_compile_status == MslShaderCompileStatus::kPending) {
@@ -5025,7 +5074,7 @@ bool MetalCommandProcessor::IssueDrawMsl(
     MslShaderCompileStatus pixel_compile_status =
         ensure_msl_translation_ready(pixel_translation, 2);
     while (pixel_compile_status == MslShaderCompileStatus::kPending &&
-           WaitForMslCompileProgress()) {
+           WaitForMslCompileProgress(pixel_translation, 0)) {
       pixel_compile_status = GetMslShaderCompileStatus(pixel_translation);
     }
     if (pixel_compile_status == MslShaderCompileStatus::kPending) {
@@ -5094,9 +5143,10 @@ bool MetalCommandProcessor::IssueDrawMsl(
       pipeline = GetOrCreateMslPipelineState(
           vertex_translation, pixel_translation, regs, use_spirv2air,
           &pipeline_compile_status);
-      while (!pipeline &&
-             pipeline_compile_status == MslPipelineCompileStatus::kPending &&
-             WaitForMslCompileProgress()) {
+      while (
+          !pipeline &&
+          pipeline_compile_status == MslPipelineCompileStatus::kPending &&
+          WaitForMslCompileProgress(nullptr, msl_last_pending_pipeline_key_)) {
         pipeline = GetOrCreateMslPipelineState(
             vertex_translation, pixel_translation, regs, use_spirv2air,
             &pipeline_compile_status);
@@ -11916,6 +11966,7 @@ MTL::RenderPipelineState* MetalCommandProcessor::GetOrCreateMslPipelineState(
     }
     if (msl_pipeline_compile_pending_.find(key) !=
         msl_pipeline_compile_pending_.end()) {
+      msl_last_pending_pipeline_key_ = key;
       if (compile_status_out) {
         *compile_status_out = MslPipelineCompileStatus::kPending;
       }
@@ -11962,6 +12013,7 @@ MTL::RenderPipelineState* MetalCommandProcessor::GetOrCreateMslPipelineState(
           msl_pipeline_compile_failed_.end()) {
         return nullptr;
       }
+      msl_last_pending_pipeline_key_ = key;
       if (compile_status_out) {
         *compile_status_out = MslPipelineCompileStatus::kPending;
       }

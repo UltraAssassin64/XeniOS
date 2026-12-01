@@ -636,6 +636,11 @@ class MetalCommandProcessor : public CommandProcessor {
       msl_shader_compile_pending_;
   std::unordered_set<MslShader::MslTranslation*> msl_shader_compile_failed_;
   std::unordered_set<uint64_t> msl_pipeline_compile_pending_;
+  // Pipelines a compile thread is building now (a subset of the pending ones).
+  std::unordered_set<uint64_t> msl_pipeline_compile_running_;
+  // The pipeline GetOrCreateMslPipelineState last found pending (command
+  // processor thread only), for WaitForMslCompileProgress.
+  uint64_t msl_last_pending_pipeline_key_ = 0;
   std::unordered_set<uint64_t> msl_pipeline_compile_failed_;
   std::mutex msl_shader_compile_mutex_;
   std::condition_variable msl_shader_compile_cv_;
@@ -655,7 +660,10 @@ class MetalCommandProcessor : public CommandProcessor {
   uint64_t msl_compile_wait_used_us_ = 0;
   // Waits up to the rest of this frame's metal_async_compile_wait_ms budget
   // for any compile to finish; false when there is no budget (left).
-  bool WaitForMslCompileProgress();
+  // With metal_async_compile_wait_started_only, no wait for a shader
+  // (shader set) or pipeline (pipeline_key) still queued behind others.
+  bool WaitForMslCompileProgress(MslShader::MslTranslation* shader,
+                                 uint64_t pipeline_key);
   std::atomic<int64_t> msl_shader_compile_failure_last_log_ns_{0};
   std::atomic<int64_t> msl_pipeline_compile_failure_last_log_ns_{0};
   std::atomic<int64_t> msl_pipeline_pending_last_log_ns_{0};
