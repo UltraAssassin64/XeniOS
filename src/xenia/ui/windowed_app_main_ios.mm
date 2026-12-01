@@ -600,6 +600,9 @@ struct IOSConfigItem {
   IOSConfigAction action = IOSConfigAction::kNone;
   std::vector<IOSConfigChoice> choices;
   std::vector<std::string> choice_string_values;
+  // kText rows with a fixed set of values: each choice's value as TOML text,
+  // indexed by the choice's value. Empty for open-ended values.
+  std::vector<std::string> text_choice_values;
 };
 
 struct IOSConfigSection {
@@ -1224,6 +1227,382 @@ void AddActionSetting(std::vector<IOSConfigItem>& items, IOSConfigAction action,
   items.push_back(std::move(item));
 }
 
+// A setting's value as TOML text, in a form that is the same for equal values:
+// 'a' and "a" are one string, 8 and 8.0 one number. Text that isn't TOML is an
+// unquoted string, as the save takes it.
+std::string TomlTextKey(const std::string& text) {
+  try {
+    toml::parse_result parsed = toml::parse("value = " + text);
+    if (const toml::node* node = parsed.get("value")) {
+      if (auto value = node->value_exact<std::string>()) {
+        return "s" + *value;
+      }
+      if (auto value = node->value_exact<bool>()) {
+        return *value ? "btrue" : "bfalse";
+      }
+      if (auto value = node->value<double>()) {
+        std::ostringstream number;
+        number << std::hexfloat << *value;
+        return "n" + number.str();
+      }
+    }
+  } catch (const toml::parse_error&) {
+  }
+  return "s" + TrimAscii(text);
+}
+
+// The values a setting shown as text can take, when there is a fixed set:
+// each choice's title and its value as TOML text (strings in single quotes and
+// numbers in decimal, as the config writes them). Open-ended settings (sizes,
+// counts, ranges, addresses, paths) have none and stay text.
+std::vector<std::pair<std::string, std::string>> TextSettingChoices(const std::string& key) {
+  using Choices = std::vector<std::pair<std::string, std::string>>;
+  // Numbered values, titled "<value>: <meaning>".
+  auto numbered = [](std::initializer_list<std::pair<int64_t, const char*>> values) {
+    Choices choices;
+    for (const auto& [value, meaning] : values) {
+      choices.emplace_back(std::to_string(value) + ": " + meaning, std::to_string(value));
+    }
+    return choices;
+  };
+  // Every sum of the bits 1, 2, 4, ... named in order.
+  auto bit_sums = [](std::initializer_list<const char*> bits, const char* none) {
+    const std::vector<const char*> names(bits);
+    Choices choices;
+    for (uint32_t sum = 0; sum < (1u << names.size()); ++sum) {
+      std::string meaning;
+      for (size_t bit = 0; bit < names.size(); ++bit) {
+        if (sum & (1u << bit)) {
+          meaning += (meaning.empty() ? "" : " + ") + std::string(names[bit]);
+        }
+      }
+      choices.emplace_back(std::to_string(sum) + ": " + (meaning.empty() ? none : meaning),
+                           std::to_string(sum));
+    }
+    return choices;
+  };
+  // A guest register number, or -1 for none.
+  auto gpr = [](const char* none) {
+    Choices choices = {{std::string("-1: ") + none, "-1"}};
+    for (int index = 0; index < 32; ++index) {
+      choices.emplace_back("r" + std::to_string(index), std::to_string(index));
+    }
+    return choices;
+  };
+
+  if (key == "apu") {
+    return {{"SDL", "'sdl'"}, {"None (no audio)", "'nop'"}};
+  }
+  if (key == "gpu") {
+    return {{"Metal", "'metal'"}};
+  }
+  if (key == "cpu") {
+    return {{"Any", "'any'"}, {"x64", "'x64'"}};
+  }
+  if (key == "metal_shader_compiler") {
+    return {{"MSL (SPIRV-Cross, compiled by Metal)", "'msl'"},
+            {"spirv2air (direct to AIR, MSL fallback)", "'spirv2air'"}};
+  }
+  if (key == "render_target_path") {
+    return {{"Performance", "'performance'"}, {"Accuracy", "'accuracy'"}};
+  }
+  if (key == "readback_resolve") {
+    return {{"Fast: previous frame, copy every frame", "'fast'"},
+            {"Some: previous frame, skip copy on cache hit", "'some'"},
+            {"Full: wait for the GPU (accurate, slow)", "'full'"},
+            {"None: no readback", "'none'"}};
+  }
+  if (key == "spirv_version_override") {
+    return {{"1.0", "'1.0'"}, {"1.3", "'1.3'"}, {"1.4", "'1.4'"},
+            {"1.5", "'1.5'"}, {"1.6", "'1.6'"}, {"Auto (1.5 if supported, else 1.0)", "'auto'"}};
+  }
+  if (key == "break_condition_op") {
+    return {{"Equal (eq)", "'eq'"},
+            {"Not equal (ne)", "'ne'"},
+            {"Signed less than (slt)", "'slt'"},
+            {"Signed less or equal (sle)", "'sle'"},
+            {"Signed greater than (sgt)", "'sgt'"},
+            {"Signed greater or equal (sge)", "'sge'"},
+            {"Unsigned less than (ult)", "'ult'"},
+            {"Unsigned less or equal (ule)", "'ule'"},
+            {"Unsigned greater than (ugt)", "'ugt'"},
+            {"Unsigned greater or equal (uge)", "'uge'"}};
+  }
+  if (key == "default_achievements_backend") {
+    return {{"GPD", "'GPD'"}};
+  }
+  if (key == "a64_extension_mask") {
+    return numbered({{-1, "Detect and use every feature"},
+                     {0, "ARMv8.0 only"},
+                     {1, "LSE atomics"},
+                     {2, "FPCR.FZ flushes denormal inputs"},
+                     {3, "LSE atomics + FPCR.FZ"}});
+  }
+  if (key == "cpu_trace_mask") {
+    return bit_sums({"Instructions", "Data", "Function calls"}, "Off");
+  }
+  if (key == "log_mask") {
+    return bit_sums({"Kernel", "APU", "CPU", "GPU"}, "Log every category");
+  }
+  if (key == "metal_spirv2air_options") {
+    return bit_sums({"Shared memory as a buffer binding", "Texture and sampler bindings",
+                     "Constant index pointer", "Precise math"},
+                    "None");
+  }
+  if (key == "metal_spirv2air_declaration_attributes") {
+    return numbered({{0, "As Apple's compiler writes them"},
+                     {1, "Without mustprogress"},
+                     {2, "Without mustprogress, willreturn, nofree, nosync"},
+                     {3, "None"}});
+  }
+  if (key == "pvr") {
+    return {{"0x710200 (Zephyr)", "7406080"},
+            {"0x710300 (Zephyr)", "7406336"},
+            {"0x710500 (Jasper)", "7406848"},
+            {"0x710700 (Default)", "7407360"},
+            {"0x710800 (Corona)", "7407616"}};
+  }
+  if (key == "priority_class") {
+    return numbered({{0, "Normal"}, {1, "Above normal"}, {2, "High"}});
+  }
+  if (key == "anisotropic_override") {
+    return numbered(
+        {{-1, "No override"}, {0, "Off"}, {1, "1x"}, {2, "2x"}, {3, "4x"}, {4, "8x"}, {5, "16x"}});
+  }
+  if (key == "internal_display_resolution") {
+    return numbered({{0, "640x480"},
+                     {1, "640x576"},
+                     {2, "720x480"},
+                     {3, "720x576"},
+                     {4, "800x600"},
+                     {5, "848x480"},
+                     {6, "1024x768"},
+                     {7, "1152x864"},
+                     {8, "1280x720 (Default)"},
+                     {9, "1280x768"},
+                     {10, "1280x960"},
+                     {11, "1280x1024"},
+                     {12, "1360x768"},
+                     {13, "1440x900"},
+                     {14, "1680x1050"},
+                     {15, "1920x540"},
+                     {16, "1920x1080"},
+                     {17, "Custom (internal_display_resolution_x/y)"}});
+  }
+  if (key == "draw_resolution_scale_x" || key == "draw_resolution_scale_y") {
+    return numbered({{1, "1x"}, {2, "2x"}, {3, "3x"}, {4, "4x"}, {5, "5x"}, {6, "6x"}, {7, "7x"}});
+  }
+  if (key == "metal_presenter_metalfx_scale_x" || key == "metal_presenter_metalfx_scale_y") {
+    return numbered({{0, "Fit window"}, {1, "1x"}, {2, "2x"}, {3, "3x"}, {4, "4x"}});
+  }
+  if (key == "metal_presenter_metalfx_color_processing") {
+    return numbered({{0, "Perceptual"}, {1, "Linear"}});
+  }
+  if (key == "metal_presenter_gamma_debug") {
+    return numbered({{0, "Off"}, {1, "Gradient"}, {2, "Copy"}, {3, "Ramp table"}, {4, "Ramp PWL"}});
+  }
+  if (key == "guest_scheduler_cpus") {
+    return numbered({{1, "All guest threads on one thread"},
+                     {2, "2 threads"},
+                     {3, "One per physical core"},
+                     {4, "4 threads"},
+                     {5, "5 threads"},
+                     {6, "One per guest CPU (Default)"}});
+  }
+  if (key == "license_mask") {
+    return numbered({{0, "No licenses"},
+                     {1, "First license (usually the full Arcade game)"},
+                     {-1, "All licenses (may cause problems)"}});
+  }
+  if (key == "avpack") {
+    return numbered({{0, "PAL-60 Component (SD)"},
+                     {2, "PAL-60 SCART"},
+                     {3, "480p Component (HD)"},
+                     {4, "HDMI+A"},
+                     {5, "PAL-60 Composite/S-Video"},
+                     {6, "VGA"},
+                     {7, "TV PAL-60"},
+                     {8, "HDMI (Default)"}});
+  }
+  if (key == "video_standard") {
+    return numbered({{1, "NTSC"}, {2, "NTSC-J"}, {3, "PAL"}});
+  }
+  if (key == "kernel_display_gamma_type") {
+    return numbered({{0, "Linear"},
+                     {1, "sRGB (CRT)"},
+                     {2, "BT.709 (HDTV)"},
+                     {3, "Power (kernel_display_gamma_power)"}});
+  }
+  if (key == "audio_flag") {
+    // An analog mode, a digital mode, and optionally low latency.
+    Choices choices;
+    const std::pair<uint32_t, const char*> analog[] = {{0x00000001, "Dolby Pro Logic"},
+                                                       {0x00000002, "Analog Mono"},
+                                                       {0x00000003, "Stereo Bypass"}};
+    const std::pair<uint32_t, const char*> digital[] = {{0x00000000, "Digital Stereo"},
+                                                        {0x00010000, "Dolby Digital"},
+                                                        {0x00030000, "Dolby Digital with WMA PRO"}};
+    for (const auto& [digital_flag, digital_name] : digital) {
+      for (const auto& [analog_flag, analog_name] : analog) {
+        for (const uint32_t latency_flag : {0x00000000u, 0x80000000u}) {
+          const uint32_t flags = digital_flag | analog_flag | latency_flag;
+          char hex[16];
+          std::snprintf(hex, sizeof(hex), "0x%08X", flags);
+          choices.emplace_back(std::string(hex) + ": " + analog_name + " + " + digital_name +
+                                   (latency_flag ? " + Low Latency" : ""),
+                               std::to_string(flags));
+        }
+      }
+    }
+    return choices;
+  }
+  if (key == "user_language") {
+    return numbered({{1, "English"},
+                     {2, "Japanese"},
+                     {3, "German"},
+                     {4, "French"},
+                     {5, "Spanish"},
+                     {6, "Italian"},
+                     {7, "Korean"},
+                     {8, "Chinese"},
+                     {9, "Portuguese"},
+                     {11, "Polish"},
+                     {12, "Russian"},
+                     {13, "Swedish"},
+                     {14, "Turkish"},
+                     {15, "Norwegian"},
+                     {16, "Dutch"},
+                     {17, "Chinese (17)"}});
+  }
+  if (key == "user_country") {
+    return numbered({{1, "United Arab Emirates (AE)"},
+                     {2, "Albania (AL)"},
+                     {3, "Armenia (AM)"},
+                     {4, "Argentina (AR)"},
+                     {5, "Austria (AT)"},
+                     {6, "Australia (AU)"},
+                     {7, "Azerbaijan (AZ)"},
+                     {8, "Belgium (BE)"},
+                     {9, "Bulgaria (BG)"},
+                     {10, "Bahrain (BH)"},
+                     {11, "Brunei (BN)"},
+                     {12, "Bolivia (BO)"},
+                     {13, "Brazil (BR)"},
+                     {14, "Belarus (BY)"},
+                     {15, "Belize (BZ)"},
+                     {16, "Canada (CA)"},
+                     {18, "Switzerland (CH)"},
+                     {19, "Chile (CL)"},
+                     {20, "China (CN)"},
+                     {21, "Colombia (CO)"},
+                     {22, "Costa Rica (CR)"},
+                     {23, "Czech Republic (CZ)"},
+                     {24, "Germany (DE)"},
+                     {25, "Denmark (DK)"},
+                     {26, "Dominican Republic (DO)"},
+                     {27, "Algeria (DZ)"},
+                     {28, "Ecuador (EC)"},
+                     {29, "Estonia (EE)"},
+                     {30, "Egypt (EG)"},
+                     {31, "Spain (ES)"},
+                     {32, "Finland (FI)"},
+                     {33, "Faroe Islands (FO)"},
+                     {34, "France (FR)"},
+                     {35, "United Kingdom (GB)"},
+                     {36, "Georgia (GE)"},
+                     {37, "Greece (GR)"},
+                     {38, "Guatemala (GT)"},
+                     {39, "Hong Kong (HK)"},
+                     {40, "Honduras (HN)"},
+                     {41, "Croatia (HR)"},
+                     {42, "Hungary (HU)"},
+                     {43, "Indonesia (ID)"},
+                     {44, "Ireland (IE)"},
+                     {45, "Israel (IL)"},
+                     {46, "India (IN)"},
+                     {47, "Iraq (IQ)"},
+                     {48, "Iran (IR)"},
+                     {49, "Iceland (IS)"},
+                     {50, "Italy (IT)"},
+                     {51, "Jamaica (JM)"},
+                     {52, "Jordan (JO)"},
+                     {53, "Japan (JP)"},
+                     {54, "Kenya (KE)"},
+                     {55, "Kyrgyzstan (KG)"},
+                     {56, "Korea (KR)"},
+                     {57, "Kuwait (KW)"},
+                     {58, "Kazakhstan (KZ)"},
+                     {59, "Lebanon (LB)"},
+                     {60, "Liechtenstein (LI)"},
+                     {61, "Lithuania (LT)"},
+                     {62, "Luxembourg (LU)"},
+                     {63, "Latvia (LV)"},
+                     {64, "Libya (LY)"},
+                     {65, "Morocco (MA)"},
+                     {66, "Monaco (MC)"},
+                     {67, "North Macedonia (MK)"},
+                     {68, "Mongolia (MN)"},
+                     {69, "Macau (MO)"},
+                     {70, "Maldives (MV)"},
+                     {71, "Mexico (MX)"},
+                     {72, "Malaysia (MY)"},
+                     {73, "Nicaragua (NI)"},
+                     {74, "Netherlands (NL)"},
+                     {75, "Norway (NO)"},
+                     {76, "New Zealand (NZ)"},
+                     {77, "Oman (OM)"},
+                     {78, "Panama (PA)"},
+                     {79, "Peru (PE)"},
+                     {80, "Philippines (PH)"},
+                     {81, "Pakistan (PK)"},
+                     {82, "Poland (PL)"},
+                     {83, "Puerto Rico (PR)"},
+                     {84, "Portugal (PT)"},
+                     {85, "Paraguay (PY)"},
+                     {86, "Qatar (QA)"},
+                     {87, "Romania (RO)"},
+                     {88, "Russia (RU)"},
+                     {89, "Saudi Arabia (SA)"},
+                     {90, "Sweden (SE)"},
+                     {91, "Singapore (SG)"},
+                     {92, "Slovenia (SI)"},
+                     {93, "Slovakia (SK)"},
+                     {95, "El Salvador (SV)"},
+                     {96, "Syria (SY)"},
+                     {97, "Thailand (TH)"},
+                     {98, "Tunisia (TN)"},
+                     {99, "Turkey (TR)"},
+                     {100, "Trinidad and Tobago (TT)"},
+                     {101, "Taiwan (TW)"},
+                     {102, "Ukraine (UA)"},
+                     {103, "United States (US)"},
+                     {104, "Uruguay (UY)"},
+                     {105, "Uzbekistan (UZ)"},
+                     {106, "Venezuela (VE)"},
+                     {107, "Vietnam (VN)"},
+                     {108, "Yemen (YE)"},
+                     {109, "South Africa (ZA)"}});
+  }
+  if (key == "log_lr_condition_gpr") {
+    return gpr("Log every hit");
+  }
+  if (key == "break_condition_gpr") {
+    return gpr("Always (no register compared)");
+  }
+  return {};
+}
+
+// The choice a text row's value is, or -1 if it is none of them.
+int64_t TextChoiceIndex(const IOSConfigItem& item) {
+  const std::string value_key = TomlTextKey(item.string_value);
+  for (size_t i = 0; i < item.text_choice_values.size(); ++i) {
+    if (TomlTextKey(item.text_choice_values[i]) == value_key) {
+      return static_cast<int64_t>(i);
+    }
+  }
+  return -1;
+}
+
 // Appends one section per config category containing every config variable
 // that the curated sections above do not already expose, so the whole config
 // file can be edited in the app. Bools become toggles and everything else is a
@@ -1259,6 +1638,11 @@ void AddAllConfigVarSettings(std::vector<IOSConfigSection>& sections) {
       item.control_type = IOSConfigControlType::kText;
       // Remember the loaded value so only edited rows are written back.
       item.choice_string_values.push_back(item.string_value);
+      // A fixed set of values is picked from a list instead of typed.
+      for (auto& [title, text] : TextSettingChoices(key)) {
+        item.choices.push_back({title, static_cast<int64_t>(item.text_choice_values.size())});
+        item.text_choice_values.push_back(text);
+      }
     }
     IOSConfigSection& section = by_category[var->category()];
     section.title = "All Options: " + var->category();
@@ -4081,7 +4465,8 @@ bool IOSConfigItemValuesDiffer(const IOSConfigItem& item, const IOSConfigItem& g
     case IOSConfigControlType::kChoiceString:
       return item.choice_value != global_item.choice_value;
     case IOSConfigControlType::kText:
-      return item.string_value != global_item.string_value;
+      // By value: the global config writes 'a' where a game's config has "a".
+      return TomlTextKey(item.string_value) != TomlTextKey(global_item.string_value);
     default:
       return false;
   }
@@ -8632,9 +9017,12 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
   } else {
-    std::string value_title = item->control_type == IOSConfigControlType::kText
-                                  ? item->string_value
-                                  : ChoiceTitleForItem(*item);
+    std::string value_title = ChoiceTitleForItem(*item);
+    if (item->control_type == IOSConfigControlType::kText) {
+      const int64_t text_choice = TextChoiceIndex(*item);
+      value_title = text_choice >= 0 ? item->choices[static_cast<size_t>(text_choice)].title
+                                     : item->string_value;
+    }
     std::string subtitle = item->subtitle;
     if (!value_title.empty()) {
       content.secondaryText = ToNSString(value_title + " · " + subtitle);
@@ -8775,6 +9163,37 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
       default:
         break;
     }
+    return;
+  }
+
+  // A text setting with a fixed set of values: picked from a list. A value
+  // set outside the list (in the config file) is listed first, so it stays.
+  if (item->control_type == IOSConfigControlType::kText && !item->text_choice_values.empty()) {
+    std::vector<IOSConfigChoice> text_choices = item->choices;
+    const int64_t text_choice = TextChoiceIndex(*item);
+    if (text_choice < 0) {
+      text_choices.insert(text_choices.begin(),
+                          IOSConfigChoice{"Current: " + item->string_value, -1});
+    }
+    XeniaChoiceListViewController* text_choice_vc = [[XeniaChoiceListViewController alloc]
+        initWithTitle:ToNSString(item->title)
+             subtitle:ToNSString(item->subtitle)
+              choices:text_choices
+        selectedValue:text_choice
+          onSelection:^(int64_t selected_value) {
+            if (selected_value < 0 ||
+                selected_value >= static_cast<int64_t>(item->text_choice_values.size()) ||
+                selected_value == TextChoiceIndex(*item)) {
+              return;
+            }
+            item->string_value = item->text_choice_values[static_cast<size_t>(selected_value)];
+            [self markPendingChanges];
+            [self.tableView reloadRowsAtIndexPaths:@[ indexPath ]
+                                  withRowAnimation:UITableViewRowAnimationNone];
+          }];
+    [self.navigationController pushViewController:text_choice_vc animated:YES];
+    [text_choice_vc release];
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
     return;
   }
 
@@ -9555,6 +9974,7 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
 @interface XeniaViewController : UIViewController <UIDocumentPickerDelegate,
                                                    UICollectionViewDataSource,
                                                    UICollectionViewDelegateFlowLayout,
+                                                   UIGestureRecognizerDelegate,
                                                    XeniaGameContentHost>
 @property(nonatomic, strong) XeniaMetalView* metalView;
 @property(nonatomic, strong) XeniaTouchPadView* touchPadView;
@@ -9734,6 +10154,9 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
               action:@selector(toggleInGameMenuTapped:)];
   tap.numberOfTapsRequired = 1;
   tap.cancelsTouchesInView = NO;
+  // Touches on the on-screen controller never reach it (see
+  // gestureRecognizer:shouldReceiveTouch:).
+  tap.delegate = self;
   [self.view addGestureRecognizer:tap];
   [self updateJITStatusIndicator];
   [self updateJITAvailabilityUI];
@@ -11386,6 +11809,17 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
                    animations:^{
                      self.inGameMenuOverlay.alpha = 1.0;
                    }];
+}
+
+// The tap that toggles the in-game menu ignores touches that land on the
+// on-screen controller: they are the game's input, and the menu control opens
+// the menu as it is pressed. Without this, lifting the finger from the menu
+// control counted as a tap after the menu had opened (the pad hides under the
+// menu, so the tap no longer looked like one on a control) and closed it again,
+// so the menu stayed only while the control was held.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer*)gestureRecognizer
+       shouldReceiveTouch:(UITouch*)touch {
+  return touch.view != self.touchPadView;
 }
 
 // ---- Touch layout editor: drag a control to move it; the bar sizes, hides
