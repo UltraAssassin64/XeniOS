@@ -3984,6 +3984,57 @@ Spider-Man debug run on build 9637 (log 12-58-05): cause found.
   before the service returns; here every I/O APC is a user APC.
 - In build 9640.
 
+## Threading, clock and kernel fixes from XeniOS (owner's go, 2026-12-01)
+
+Audit: https://claude.ai/artifact/SWZCL1bEMQpDtKPykXMke2 (compared with
+XeniOS `0761cac73`). The owner chose to ship the audit's builds A and B in one
+CI run. Each item names the upstream commit it follows.
+
+Build A (bug fixes):
+- Clock: QueryHostInterruptTime returns 100 ns units (`TicksTo`, a1c2b745b,
+  79aee12b4). It returned raw 24 MHz ticks, so the guest interrupt clock ran
+  2.4 times fast on iPhone. The guest system time base is gone (79feeb909).
+  Steady clock conversions saturate instead of overflowing (3494b56a0).
+- Timers: a due time in the past, including 0, fires at once (3cd22b4f4).
+- KeDelayExecutionThread: a positive interval is an absolute time
+  (391816907), and the interval pointer is always passed.
+- Suspend: count capped at 0x7F with STATUS_SUSPEND_COUNT_EXCEEDED; the host
+  thread is suspended only when the count leaves 0 (e5e9c2484).
+  KeResumeThread returns the previous count.
+- ExReleaseReadWriteLock wakes the writer (e1d024bac). User APCs are read
+  from the list entry, not 8 bytes before it (71ac79a03).
+- Alertable waits: when a user APC is pending, the objects are checked with
+  a 0 ms non-alertable wait first, so a signalled object wins (as 5404f19fd;
+  the code is this branch's, in xobject.cc's host-wait lambdas and
+  CooperativeWait).
+- TLS: slot n sits n+1 words below the KPCR TLS pointer and KTHREAD's
+  tls_address is that pointer (54386cbbd, 01ca7a5ba).
+- Event Set/Reset return the previous state; NtReleaseSemaphore writes the
+  previous count only on success; NtCreateTimer rejects types above 1.
+- Apple spinlock back-off: after 64 contended yields, sleep 20 us
+  (3c7f3c3ab).
+- NtOpenFile takes its sixth argument (f03a9fcfc). XMA: the context work
+  buffer address is stored and XMABlockWhileInUse waits on the decoder
+  (9906014ac, part of 56e9596f8).
+
+Build B (host side):
+- Global critical region on os_unfair_lock with owner tracking, and
+  `is_held_by_current_thread` (upstream mutex.h/.cc at `0761cac73`). The
+  global mutex stays a leaked heap object as before.
+- TimerQueue blocks on POSIX instead of spinning, with a 60 s idle wait
+  (bfa261b8c). The pinned disruptorplus (15aa24c) already has the
+  wait_until fix. The owner's Arkham City log (2026-12-01) showed this
+  thread at 13% of a core while loading.
+
+Skipped: 896b71158 (needs XFile PostIo), NtCancelTimer b7a263799 (new
+names). Later: threading_posix rewrite, guest scheduler, audio worker pacing,
+async file I/O, WAIT_REG_MEM interrupt wake. Occlusion strict mode is not
+ported (see the audit).
+
+Checks run here: clang `-fsyntax-only` on every changed .cc (Linux path, and
+the Apple path with stub os/lock.h, TargetConditionals.h and mach_time.h);
+clang-format 21 adds no new warnings.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

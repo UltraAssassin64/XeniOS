@@ -115,10 +115,12 @@ std::string XEvent::DescribeLastSignal() const {
           last_signal_ms_.load(std::memory_order_relaxed));
 }
 
+// Returns the signal state before the set, as KeSetEvent does.
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
   NoteSignal();
+  const int32_t old_signal_state = int32_t(event_->Query().state);
   event_->Set();
-  return 1;
+  return old_signal_state;
 }
 
 int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
@@ -127,9 +129,11 @@ int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
   return 1;
 }
 
+// Returns the signal state before the reset, as KeResetEvent does.
 int32_t XEvent::Reset() {
+  const int32_t old_signal_state = int32_t(event_->Query().state);
   event_->Reset();
-  return 1;
+  return old_signal_state;
 }
 void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
   auto [type, state] = event_->Query();

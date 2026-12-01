@@ -9,6 +9,8 @@
 
 #include "xenia/kernel/xtimer.h"
 
+#include <algorithm>
+
 #include "xenia/base/logging.h"
 #include "xenia/kernel/xthread.h"
 
@@ -55,8 +57,10 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
     auto after = xe::chrono::hundrednanoseconds(-due_time);
     due_tp = date::clock_cast<WinSystemClock>(XSystemClock::now() + after);
   } else {
-    due_tp = date::clock_cast<WinSystemClock>(
-        XSystemClock::from_file_time(due_time));
+    // A due time that has passed (0 means "now") fires at once.
+    auto due = XSystemClock::from_file_time(due_time);
+    due_tp =
+        date::clock_cast<WinSystemClock>(std::max(due, XSystemClock::now()));
   }
 
   // Stash routine for callback.

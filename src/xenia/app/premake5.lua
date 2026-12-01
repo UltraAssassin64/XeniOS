@@ -67,6 +67,7 @@ project("xenia-app")
     })
   filter("system:ios")
     files({
+      "../ui/console_prompts_ios.mm",
       "../ui/windowed_app_main_ios.mm",
       "xenia_main_ios.mm",
     })
