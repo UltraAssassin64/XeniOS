@@ -3801,6 +3801,40 @@ prompt off cancels.
   compare by value (TomlTextKey), so 'a' and "a" or 8 and 8.0 are equal for
   "Changed for this game".
 
+### Slowdowns under load: compile fixes and GPU batching (owner chose plan option A, 2026-12-01)
+
+Plan doc: https://claude.ai/artifact/6AD347vv8nVx5np8DoSc3Y (from the
+Arkham Asylum log of build 9707). Worst windows were first-run compile bursts
+(pipelines 250-460 ms each, draws waiting 600-800 ms per 120 frames, the
+render thread at 88-93% of a core, GPU busy down to 61-78%); steady play is
+GPU-bound with ~200 passes and 27 command buffers per frame. All new
+behaviour is behind a cvar, default on:
+- `metal_async_compile_wait_started_only`: the per-frame compile wait is
+  spent only on a compile already running, or one a free compile thread can
+  start at once. Pipelines running now are tracked in
+  `msl_pipeline_compile_running_`. The perf line now ends the compile-wait
+  part with "(skipped the wait for N queued behind others)".
+- `metal_compile_threads_low_priority`: compile threads at QOS_CLASS_UTILITY.
+  `metal_pipeline_creation_threads = -1` now means a third of the cores (2 on
+  a 6-core iPhone), not 3/4.
+- `metal_texture_load_batching`: inside RequestTextures, loads that went into
+  a command buffer of their own each (render encoder open) share one command
+  buffer, one compute encoder and one blit encoder (blits recorded as
+  closures, encoded in EndTextureLoadGroup). Not used with resolution
+  scaling, the upload batch or the current command buffer.
+- `metal_resolve_single_encoder`: a resolve's EDRAM dump goes into the
+  resolve's compute encoder ("edram dump + resolve" in the pass timing), with
+  a buffer memory barrier between. Only when Resolve gets a command buffer;
+  a path that returns before the copy still dumps on its own (PendingDump).
+- Shader cache root: the log of 9707 showed the container root (the
+  persistent one was not writable). Now a warning "Shader cache not kept
+  across reinstalls: <reason>" says why, and the entitlement lists
+  `/var/mobile/Library/XeniOS` without the trailing slash as well.
+To check in the next log: compile windows' frames over 50 ms, "texture load"
+and "texture upload blit" passes per frame (were 28 each), "edram dump" gone
+and "edram dump + resolve" ~26, command buffers per frame (were 27), and any
+flicker or missing textures.
+
 ### Per-game settings and copy/paste (owner's request, 2026-11-20)
 
 - Long-press a game > "Game Settings" (above Compatibility): the settings

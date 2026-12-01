@@ -3609,3 +3609,17 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   cuts, constant colour clears, DontCare loads under clear quads and
   skip_no_effect_draws. Rows are listed only for `stale_end`, `has_stencil`
   and `depth_clear_retargets`.
+- Slowdown fixes (December 2026, Arkham Asylum log of build 9707), own
+  names, not from an upstream: cvars `metal_async_compile_wait_started_only`,
+  `metal_compile_threads_low_priority`, `metal_texture_load_batching`,
+  `metal_resolve_single_encoder`; `msl_pipeline_compile_running_`,
+  `msl_last_pending_pipeline_key_`, `compile_waits_skipped`, the new
+  `WaitForMslCompileProgress` parameters `shader` and `pipeline_key`;
+  `EndTextureLoadGroup`, `load_group_depth_`, `load_group_command_buffer_`,
+  `load_group_compute_encoder_`, `load_group_has_work_`, `load_group_blits_`,
+  `load_group_buffers_`, `use_load_group`, `encode_upload_blits`,
+  `find_level`, `blit_cmd`, `ok`; `DumpRenderTargets`' `open_encoder`,
+  `PendingDump` (`cache`, `base`, `row_length_used`, `rows`, `pitch`,
+  `pending`, `Encode`), `dump_pending`, `dump_into_resolve_pass`;
+  `PersistentShaderCacheFailure(Storage)` and `IsWritableDirectory`'s
+  `failure`, `open_errno`.

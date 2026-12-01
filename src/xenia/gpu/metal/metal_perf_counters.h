@@ -39,6 +39,9 @@ struct MetalPerfCounters {
   // Draws waiting for a compile (metal_async_compile_wait_ms).
   std::atomic<uint64_t> compile_waits{0};
   std::atomic<uint64_t> compile_wait_us{0};
+  // Draws that skipped the wait as their compile was queued behind others
+  // (metal_async_compile_wait_started_only).
+  std::atomic<uint64_t> compile_waits_skipped{0};
   // Draws waiting for a free SPIRV-Cross uniform buffer, and command buffers
   // ended because none was free.
   std::atomic<uint64_t> uniform_waits{0};
