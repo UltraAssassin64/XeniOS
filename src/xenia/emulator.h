@@ -95,6 +95,15 @@ class Emulator {
   // Folder files safe to remove without significant side effects are stored in.
   const std::filesystem::path& cache_root() const { return cache_root_; }
 
+  // Folder the GPU's shader storage goes in (cache_root unless set; on iOS it
+  // can be outside the app's container so it survives reinstalling the app).
+  const std::filesystem::path& shader_cache_root() const {
+    return shader_cache_root_.empty() ? cache_root_ : shader_cache_root_;
+  }
+  void set_shader_cache_root(const std::filesystem::path& path) {
+    shader_cache_root_ = path;
+  }
+
   // Host path of the most recently launched title.
   const std::filesystem::path& last_launch_path() const {
     return last_launch_path_;
@@ -431,6 +440,7 @@ class Emulator {
   std::filesystem::path storage_root_;
   std::filesystem::path content_root_;
   std::filesystem::path cache_root_;
+  std::filesystem::path shader_cache_root_;
 
   std::string title_name_;
   std::string title_version_;

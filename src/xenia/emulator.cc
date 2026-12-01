@@ -2258,7 +2258,7 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
 #endif  // XE_PLATFORM_IOS
     on_shader_storage_initialization(true);
     graphics_system_->InitializeShaderStorage(
-        cache_root_, title_id_.value(), false,
+        shader_cache_root(), title_id_.value(), false,
         [this]() { on_shader_storage_initialization(false); });
   }
 

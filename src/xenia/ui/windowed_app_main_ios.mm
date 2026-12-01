@@ -59,6 +59,7 @@
 #include "xenia/hid/touch_input_driver_ios.h"
 #include "xenia/ui/apple_ui_flags.h"
 #include "xenia/ui/apple_ui_navigation.h"
+#include "xenia/ui/shader_cache_paths_ios.h"
 #include "xenia/ui/surface_ios.h"
 #include "xenia/ui/windowed_app.h"
 #include "xenia/ui/windowed_app_context_ios.h"
@@ -579,6 +580,7 @@ enum class IOSConfigAction {
   kViewRecentLog,
   kChooseAchievementSound,
   kClearAchievementSound,
+  kClearAllShaderCaches,
 };
 
 struct IOSConfigChoice {
@@ -1624,6 +1626,18 @@ static void xe_play_achievement_sound() {
   if (![player play]) {
     XELOGW("Achievement sound did not start playing");
   }
+}
+
+// Whether a game is running or stopping (XeniaViewController's gameRunning and
+// gameStopInProgress), for screens that must not delete files it uses.
+static bool g_xe_ios_game_running = false;
+static bool g_xe_ios_game_stopping = false;
+
+static bool xe_ios_game_active() { return g_xe_ios_game_running || g_xe_ios_game_stopping; }
+
+static NSString* xe_format_byte_count(uint64_t bytes) {
+  return [NSByteCountFormatter stringFromByteCount:static_cast<long long>(bytes)
+                                        countStyle:NSByteCountFormatterCountStyleFile];
 }
 
 static void xe_present_ok_alert(UIViewController* presenter, NSString* title, NSString* message) {
@@ -3666,6 +3680,15 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "Keeps translated shaders and pipelines on disk so later boots stutter "
                  "less. Disable only if you suspect cache corruption after an update.",
                  true);
+  AddActionSetting(performance.items, IOSConfigAction::kClearAllShaderCaches,
+                   "Clear All Shader Caches",
+                   xe::ui::ios::IsShaderCachePersistent()
+                       ? "Deletes every game's cached shaders. They are kept in "
+                         "/var/mobile/Library/XeniOS/Cache, so deleting or reinstalling XeniOS "
+                         "doesn't remove them. One game's: long-press it > Delete Shader Cache."
+                       : "Deletes every game's cached shaders (in XeniOS's own Library/Caches; "
+                         "this build can't keep them outside the app). One game's: long-press "
+                         "it > Delete Shader Cache.");
   AddBoolSetting(performance.items, "async_shader_compilation", "Async Shader Compilation",
                  "Compiles Metal shaders and pipelines in background threads to reduce "
                  "stutter. New effects may appear a moment late; turn this off if you "
@@ -8715,6 +8738,39 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
         }
         xe_present_ok_alert(self, @"Achievement Sound", @"The pop-up shows without a sound.");
       } break;
+      case IOSConfigAction::kClearAllShaderCaches: {
+        if (xe_ios_game_active()) {
+          xe_present_ok_alert(self, @"Clear All Shader Caches",
+                              @"Exit the game first: it is using the shader cache.");
+          break;
+        }
+        const uint64_t bytes = xe::ui::ios::AllShaderCachesSizeBytes();
+        UIAlertController* confirm = [UIAlertController
+            alertControllerWithTitle:@"Clear All Shader Caches?"
+                             message:[NSString
+                                         stringWithFormat:@"Deletes %@ of cached shaders for every "
+                                                          @"game. Each game compiles its shaders "
+                                                          @"again the next time it runs, with more "
+                                                          @"stutter at first.",
+                                                          xe_format_byte_count(bytes)]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                                    style:UIAlertActionStyleCancel
+                                                  handler:nil]];
+        [confirm addAction:[UIAlertAction
+                               actionWithTitle:@"Clear"
+                                         style:UIAlertActionStyleDestructive
+                                       handler:^(__unused UIAlertAction* action) {
+                                         const bool ok = xe::ui::ios::DeleteAllShaderCaches();
+                                         XELOGI("iOS: Cleared all shader caches ({} bytes){}",
+                                                bytes, ok ? "" : ", some files remain");
+                                         xe_present_ok_alert(
+                                             self, @"Shader Caches",
+                                             ok ? @"All shader caches were deleted."
+                                                : @"Some cached shaders couldn't be deleted.");
+                                       }]];
+        [self presentViewController:confirm animated:YES completion:nil];
+      } break;
       case IOSConfigAction::kNone:
       default:
         break;
@@ -9597,6 +9653,16 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   UISegmentedControl* touch_editor_scope_;
   NSLayoutConstraint* touch_editor_top_;
   NSLayoutConstraint* touch_editor_bottom_;
+}
+
+- (void)setGameRunning:(BOOL)game_running {
+  _gameRunning = game_running;
+  g_xe_ios_game_running = game_running;
+}
+
+- (void)setGameStopInProgress:(BOOL)game_stop_in_progress {
+  _gameStopInProgress = game_stop_in_progress;
+  g_xe_ios_game_stopping = game_stop_in_progress;
 }
 
 - (void)viewDidLoad {
@@ -12820,11 +12886,27 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
                      if (!can_copy_launch_url) {
                        copy_launch_url_action.attributes = UIMenuElementAttributesDisabled;
                      }
-                     return [UIMenu menuWithTitle:@""
-                                         children:@[
-                                           play_action, game_settings_action, compatibility_action,
-                                           content_action, copy_launch_url_action
-                                         ]];
+                     const uint32_t shader_title_id = game.title_id;
+                     UIAction* delete_shader_cache_action = [UIAction
+                         actionWithTitle:@"Delete Shader Cache"
+                                   image:[UIImage systemImageNamed:@"trash"]
+                              identifier:nil
+                                 handler:^(__unused UIAction* action) {
+                                   [self confirmDeleteShaderCacheForTitleId:shader_title_id
+                                                                      title:game_title];
+                                 }];
+                     if (shader_title_id == 0 || xe_ios_game_active() ||
+                         xe::ui::ios::TitleShaderCacheDirectories(shader_title_id).empty()) {
+                       delete_shader_cache_action.attributes = UIMenuElementAttributesDisabled;
+                     } else {
+                       delete_shader_cache_action.attributes = UIMenuElementAttributesDestructive;
+                     }
+                     return [UIMenu
+                         menuWithTitle:@""
+                              children:@[
+                                play_action, game_settings_action, compatibility_action,
+                                content_action, copy_launch_url_action, delete_shader_cache_action
+                              ]];
                    }];
 }
 
@@ -12913,6 +12995,44 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
   (void)sender;
   [self presentSettingsController:[[XeniaConfigViewController alloc]
                                       initWithStyle:UITableViewStyleInsetGrouped]];
+}
+
+// Long-press menu > Delete Shader Cache: asks, then deletes the title's
+// cached shaders.
+- (void)confirmDeleteShaderCacheForTitleId:(uint32_t)title_id title:(NSString*)title {
+  if (!title_id || xe_ios_game_active()) {
+    return;
+  }
+  const uint64_t bytes = xe::ui::ios::TitleShaderCacheSizeBytes(title_id);
+  UIAlertController* confirm = [UIAlertController
+      alertControllerWithTitle:@"Delete Shader Cache?"
+                       message:[NSString stringWithFormat:@"Deletes %@ of cached shaders for "
+                                                          @"%@. They are compiled again the "
+                                                          @"next time it runs, with more "
+                                                          @"stutter at first.",
+                                                          xe_format_byte_count(bytes),
+                                                          title.length ? title : @"this game"]
+                preferredStyle:UIAlertControllerStyleAlert];
+  [confirm addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+  [confirm
+      addAction:[UIAlertAction
+                    actionWithTitle:@"Delete"
+                              style:UIAlertActionStyleDestructive
+                            handler:^(__unused UIAlertAction* action) {
+                              if (xe_ios_game_active()) {
+                                return;
+                              }
+                              const bool ok = xe::ui::ios::DeleteTitleShaderCache(title_id);
+                              XELOGI("iOS: Deleted the shader cache of {:08X} ({} bytes){}",
+                                     title_id, bytes, ok ? "" : ", some files remain");
+                              if (!ok) {
+                                xe_present_ok_alert(self, @"Shader Cache",
+                                                    @"Some cached shaders couldn't be deleted.");
+                              }
+                            }]];
+  [self presentViewController:confirm animated:YES completion:nil];
 }
 
 // The settings of one game (long-press menu > Game Settings).

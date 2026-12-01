@@ -3641,6 +3641,37 @@ spirv2air (owner: start testing it, a fork may be needed for iOS 16):
   threads): GTA IV 829B2650, 8216D90C, 828C2D78, 82990EC0, 828C5AA8;
   Arkham City 82D4CD80, 82252268, 82CFD8F0.
 
+### Shader cache kept across reinstalls (owner's request, 2026-12-01)
+
+The shader storage (`shaders/metal/local/<GPU>/<title>/`: `msl_source`,
+`metallib`, `spirv2air_probe`) now goes to `/var/mobile/Library/XeniOS/Cache`
+when the app can write there, so deleting the app and installing a new build
+keeps it; otherwise it stays in `Library/Caches/xenia` as before. The CPU's
+`modules` info cache stays in the container. All of it is in
+`src/xenia/ui/shader_cache_paths_ios.h` (`ResolveShaderCacheRoot`, called from
+`xenia_main_ios.mm`, then `Emulator::set_shader_cache_root`). A cache left in
+the container by an older build is moved over once. The log says
+`iOS: Shader cache root: ... (kept when the app is deleted)` when it worked.
+- Access: the CI signs with `xenia_ios.entitlements` (sandboxed), which now has
+  `com.apple.security.exception.files.absolute-path.read-write` for
+  `/var/mobile/Library/XeniOS/`. If that exception is not honoured, the app
+  falls back to the container; the other route is the TrollStore file's
+  `com.apple.private.security.no-sandbox`.
+- Stale entries: cached files from older builds are now reused. Keys already
+  cover the translated SPIR-V, SPIRV-Cross options
+  (`kMslSourceCacheSchemaVersion`) and spirv2air `kVersion`; bump
+  `kShaderCacheFormatVersion` in that header for anything else (a
+  SPIRV-Cross update, say), which drops every cached shader once.
+- What it saves: with `metal_shader_compiler = msl`, only SPIRV-Cross (~5 ms
+  per shader). Metal's own compiled-shader cache is per binary, so a new
+  build still compiles every shader once (436 ms average after an install,
+  build 9574 notes). With spirv2air, the AIR libraries are reused. Keeping
+  Metal's back-end work across builds needs MTLBinaryArchive on the SPIR-V
+  path (still only in the MSC branch).
+- UI: long-press a game > Delete Shader Cache (with its size; disabled while
+  a game runs or when it has none); Settings > Performance > Clear All
+  Shader Caches.
+
 ### CPU sync to XeniOS 0761cac73 (2026-12-01, owner chose a full sync, option A for the names doc)
 
 - `src/xenia/cpu` (frontend, HIR, compiler passes, a64 backend, x64 backend,

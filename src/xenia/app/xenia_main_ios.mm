@@ -31,6 +31,7 @@
 #include "xenia/config.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/emulator.h"
+#include "xenia/ui/shader_cache_paths_ios.h"
 #include "xenia/ui/window.h"
 #include "xenia/ui/window_ios.h"
 #include "xenia/ui/windowed_app.h"
@@ -227,9 +228,18 @@ bool EmulatorAppIOS::OnInitialize() {
   std::filesystem::create_directories(cache_root);
   XELOGI("iOS: Cache root: {}", cache_root);
 
+  // Shaders go outside the app's container where the build may write there
+  // (TrollStore, no-sandbox), so they survive deleting and reinstalling the
+  // app. A cache_root set by the user is used as it is.
+  const std::filesystem::path shader_cache_root =
+      xe::ui::ios::ResolveShaderCacheRoot(cache_root, cvars::cache_root.empty());
+  XELOGI("iOS: Shader cache root: {}{}", shader_cache_root,
+         xe::ui::ios::IsShaderCachePersistent() ? " (kept when the app is deleted)" : "");
+
   // Create the emulator instance.
   emulator_ =
       std::make_unique<Emulator>("", storage_root, content_root, cache_root);
+  emulator_->set_shader_cache_root(shader_cache_root);
 
   // iOS title-to-title relaunch flow:
   // 1. XamLoaderLaunchTitle invokes this callback with relaunch parameters.

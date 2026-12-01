@@ -18,5 +18,12 @@
 
     <key>jb.pmap_cs_custom_trust</key>
     <string>PMAP_CS_APP_STORE</string>
+
+    <!-- Shader cache outside the app's container, so it survives deleting
+         and reinstalling the app (src/xenia/ui/shader_cache_paths_ios.h). -->
+    <key>com.apple.security.exception.files.absolute-path.read-write</key>
+    <array>
+        <string>/var/mobile/Library/XeniOS/</string>
+    </array>
 </dict>
 </plist>

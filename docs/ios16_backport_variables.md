@@ -1578,6 +1578,45 @@ further edits.
 | `ui_was_active_` | member of UIInputFilter | Whether UI was active at the last input call. | `src/xenia/kernel/xam/ui_input_filter.cc` | 49, 50 | 2 |
 | `ui_active` | parameter of OnUIState | Whether XAM UI is active now. | `src/xenia/kernel/xam/ui_input_filter.h` | 42 | 1 |
 | `ui_active` | parameter of OnUIState | Whether XAM UI is active now. | `src/xenia/kernel/xam/ui_input_filter.cc` | 47, 48, 54 | 3 |
+| `kShaderCacheFormatVersion` | constant (iOS) | Bump to drop every cached shader once when cached files change meaning. | `src/xenia/ui/shader_cache_paths_ios.h` | 40, 114, 119 | 3 |
+| `PersistentShaderCacheRoot` | function (iOS) | /var/mobile/Library/XeniOS/Cache, outside the app container. | `src/xenia/ui/shader_cache_paths_ios.h` | 42, 63, 144 | 3 |
+| `ActiveShaderCacheRootStorage` | function (iOS) | Holds the shader cache root in use. | `src/xenia/ui/shader_cache_paths_ios.h` | 48, 59, 162 | 3 |
+| `ContainerCacheRootStorage` | function (iOS) | Holds the app container cache folder. | `src/xenia/ui/shader_cache_paths_ios.h` | 53, 163, 174 | 3 |
+| `ActiveShaderCacheRoot` | function (iOS) | The shader cache root in use. | `src/xenia/ui/shader_cache_paths_ios.h` | 58, 63, 172, 253, 254 | 5 |
+| `IsShaderCachePersistent` | function (iOS) | Whether the cache is outside the container. | `src/xenia/ui/shader_cache_paths_ios.h` | 62 | 1 |
+| `IsShaderCachePersistent` | function (iOS) | Whether the cache is outside the container. | `src/xenia/app/xenia_main_ios.mm` | 237 | 1 |
+| `IsShaderCachePersistent` | function (iOS) | Whether the cache is outside the container. | `src/xenia/ui/windowed_app_main_ios.mm` | 3685 | 1 |
+| `IsWritableDirectory` | function (iOS) | Creates a folder and checks a file can be written in it. | `src/xenia/ui/shader_cache_paths_ios.h` | 66, 145 | 2 |
+| `DirectorySizeBytes` | function (iOS) | Total size of the files under a folder. | `src/xenia/ui/shader_cache_paths_ios.h` | 87, 215, 237 | 3 |
+| `ShaderCacheFormatMarkerPath` | function (iOS) | shaders/format_version under a root. | `src/xenia/ui/shader_cache_paths_ios.h` | 109, 118 | 2 |
+| `CheckShaderCacheFormat` | function (iOS) | Drops the cache written with another format version. | `src/xenia/ui/shader_cache_paths_ios.h` | 116, 161, 254 | 3 |
+| `ResolveShaderCacheRoot` | function (iOS) | Picks the shader cache root and moves a cache left in the container. | `src/xenia/ui/shader_cache_paths_ios.h` | 47, 141 | 2 |
+| `ResolveShaderCacheRoot` | function (iOS) | Picks the shader cache root and moves a cache left in the container. | `src/xenia/app/xenia_main_ios.mm` | 235 | 1 |
+| `ForEachShaderCacheRoot` | function (iOS) | Calls a function for the active and container roots. | `src/xenia/ui/shader_cache_paths_ios.h` | 170, 190, 236, 245 | 4 |
+| `TitleShaderCacheDirectories` | function (iOS) | One title's cache folders, one per GPU name. | `src/xenia/ui/shader_cache_paths_ios.h` | 185, 214, 224 | 3 |
+| `TitleShaderCacheDirectories` | function (iOS) | One title's cache folders, one per GPU name. | `src/xenia/ui/windowed_app_main_ios.mm` | 12899 | 1 |
+| `TitleShaderCacheSizeBytes` | function (iOS) | Size of one title's cached shaders. | `src/xenia/ui/shader_cache_paths_ios.h` | 211 | 1 |
+| `TitleShaderCacheSizeBytes` | function (iOS) | Size of one title's cached shaders. | `src/xenia/ui/windowed_app_main_ios.mm` | 13006 | 1 |
+| `DeleteTitleShaderCache` | function (iOS) | Deletes one title's cached shaders. | `src/xenia/ui/shader_cache_paths_ios.h` | 221 | 1 |
+| `DeleteTitleShaderCache` | function (iOS) | Deletes one title's cached shaders. | `src/xenia/ui/windowed_app_main_ios.mm` | 13027 | 1 |
+| `AllShaderCachesSizeBytes` | function (iOS) | Size of every cached shader. | `src/xenia/ui/shader_cache_paths_ios.h` | 234 | 1 |
+| `AllShaderCachesSizeBytes` | function (iOS) | Size of every cached shader. | `src/xenia/ui/windowed_app_main_ios.mm` | 8747 | 1 |
+| `DeleteAllShaderCaches` | function (iOS) | Deletes every cached shader. | `src/xenia/ui/shader_cache_paths_ios.h` | 243 | 1 |
+| `DeleteAllShaderCaches` | function (iOS) | Deletes every cached shader. | `src/xenia/ui/windowed_app_main_ios.mm` | 8764 | 1 |
+| `shader_cache_root_` | member of Emulator | Shader storage folder, cache_root_ when empty. | `src/xenia/emulator.h` | 101, 104, 443 | 3 |
+| `set_shader_cache_root` | method of Emulator | Setter. | `src/xenia/emulator.h` | 103 | 1 |
+| `set_shader_cache_root` | method of Emulator | Setter. | `src/xenia/app/xenia_main_ios.mm` | 242 | 1 |
+| `shader_cache_root` | method of Emulator / local in OnInitialize | Folder the GPU shader storage goes in. | `src/xenia/emulator.h` | 100 | 1 |
+| `shader_cache_root` | method of Emulator / local in OnInitialize | Folder the GPU shader storage goes in. | `src/xenia/emulator.cc` | 2261 | 1 |
+| `shader_cache_root` | method of Emulator / local in OnInitialize | Folder the GPU shader storage goes in. | `src/xenia/app/xenia_main_ios.mm` | 234, 236, 242 | 3 |
+| `kClearAllShaderCaches` | enumerator of IOSConfigAction | Settings > Performance > Clear All Shader Caches. | `src/xenia/ui/windowed_app_main_ios.mm` | 583, 3683, 8741 | 3 |
+| `g_xe_ios_game_running` | static (iOS) | Mirror of XeniaViewController.gameRunning. | `src/xenia/ui/windowed_app_main_ios.mm` | 1633, 1636, 9660 | 3 |
+| `g_xe_ios_game_stopping` | static (iOS) | Mirror of XeniaViewController.gameStopInProgress. | `src/xenia/ui/windowed_app_main_ios.mm` | 1634, 1636, 9665 | 3 |
+| `xe_ios_game_active` | function (iOS) | Whether a game runs or is stopping. | `src/xenia/ui/windowed_app_main_ios.mm` | 1636, 8742, 12898, 13003, 13024 | 5 |
+| `xe_format_byte_count` | function (iOS) | Byte count as text for the alerts. | `src/xenia/ui/windowed_app_main_ios.mm` | 1638, 8755, 13013 | 3 |
+| `confirmDeleteShaderCacheForTitleId` | method of XeniaViewController | Long-press > Delete Shader Cache confirmation. | `src/xenia/ui/windowed_app_main_ios.mm` | 12895, 13002 | 2 |
+| `delete_shader_cache_action` | local in the long-press menu | The Delete Shader Cache item. | `src/xenia/ui/windowed_app_main_ios.mm` | 12890, 12900, 12902, 12908 | 4 |
+| `shader_title_id` | local in the long-press menu | Title ID the item deletes for. | `src/xenia/ui/windowed_app_main_ios.mm` | 12889, 12895, 12898, 12899 | 4 |
 
 ## Files taken from upstream XeniOS (CPU sync, 2026-12-01)
 
@@ -3010,6 +3049,34 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
 | `ui_was_active_` | 3 |
 | `ui_active` | 4 |
 | `epilog_target` | 3 |
+| `kShaderCacheFormatVersion` | 3 |
+| `PersistentShaderCacheRoot` | 3 |
+| `ActiveShaderCacheRootStorage` | 3 |
+| `ContainerCacheRootStorage` | 3 |
+| `ActiveShaderCacheRoot` | 5 |
+| `IsShaderCachePersistent` | 3 |
+| `IsWritableDirectory` | 2 |
+| `DirectorySizeBytes` | 3 |
+| `ShaderCacheFormatMarkerPath` | 2 |
+| `CheckShaderCacheFormat` | 3 |
+| `ResolveShaderCacheRoot` | 3 |
+| `ForEachShaderCacheRoot` | 4 |
+| `TitleShaderCacheDirectories` | 4 |
+| `TitleShaderCacheSizeBytes` | 2 |
+| `DeleteTitleShaderCache` | 2 |
+| `AllShaderCachesSizeBytes` | 2 |
+| `DeleteAllShaderCaches` | 2 |
+| `shader_cache_root_` | 3 |
+| `set_shader_cache_root` | 2 |
+| `shader_cache_root` | 5 |
+| `kClearAllShaderCaches` | 3 |
+| `g_xe_ios_game_running` | 3 |
+| `g_xe_ios_game_stopping` | 3 |
+| `xe_ios_game_active` | 5 |
+| `xe_format_byte_count` | 3 |
+| `confirmDeleteShaderCacheForTitleId` | 2 |
+| `delete_shader_cache_action` | 4 |
+| `shader_title_id` | 4 |
 | Upstream files recorded per file (section above) | 255 |
 
 ## Checks
