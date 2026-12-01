@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -151,6 +152,9 @@ class MetalTextureCache : public TextureCache {
   void BeginUploadCommandBufferBatch();
   void EndUploadCommandBufferBatch();
   void AbortUploadCommandBufferBatch(bool commit_if_has_work = true);
+  // Encodes the batched texture uploads (metal_texture_load_batching) and
+  // commits their command buffer.
+  void EndTextureLoadGroup();
 
   // Format / load shader mapping for Metal texture loading.
   bool IsDecompressionNeededForKey(TextureKey key) const;
@@ -264,6 +268,17 @@ class MetalTextureCache : public TextureCache {
   MTL::CommandBuffer* upload_batch_command_buffer_ = nullptr;
   bool upload_batch_command_buffer_has_work_ = false;
   uint32_t upload_batch_depth_ = 0;
+  // metal_texture_load_batching: within RequestTextures, loads that would each
+  // get a command buffer of their own share this one, with one compute
+  // encoder kept open, and their blits encoded at the end.
+  uint32_t load_group_depth_ = 0;
+  MTL::CommandBuffer* load_group_command_buffer_ = nullptr;
+  MTL::ComputeCommandEncoder* load_group_compute_encoder_ = nullptr;
+  bool load_group_has_work_ = false;
+  std::vector<
+      std::function<bool(MTL::BlitCommandEncoder*, MTL::CommandBuffer*)>>
+      load_group_blits_;
+  std::vector<MTL::Buffer*> load_group_buffers_;
   std::unique_ptr<MetalHeapPool> texture_heap_pool_;
   bool supports_bc_texture_compression_ = false;
 

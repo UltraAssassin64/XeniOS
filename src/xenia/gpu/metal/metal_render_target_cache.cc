@@ -71,6 +71,11 @@ DEFINE_bool(
     "Use sample_id in Metal transfer shaders for MSAA (sample-rate shading)",
     "GPU");
 DECLARE_bool(metal_render_pass_area_from_scissor);
+DEFINE_bool(
+    metal_resolve_single_encoder, true,
+    "Encode a resolve's EDRAM dump and its copy to memory as one compute pass "
+    "instead of two (one GPU pass fewer per resolve).",
+    "Metal");
 
 DEFINE_int32(metal_memory_log_rate, 0,
              "Log Metal render target/pipeline/instance buffer sizes every N "
@@ -4168,7 +4173,8 @@ void MetalRenderTargetCache::StoreTiledData(MTL::CommandBuffer* command_buffer,
 
 void MetalRenderTargetCache::DumpRenderTargets(
     uint32_t dump_base, uint32_t dump_row_length_used, uint32_t dump_rows,
-    uint32_t dump_pitch, MTL::CommandBuffer* command_buffer) {
+    uint32_t dump_pitch, MTL::CommandBuffer* command_buffer,
+    MTL::ComputeCommandEncoder* open_encoder) {
   XELOGGPU(
       "MetalRenderTargetCache::DumpRenderTargets: base={} row_length_used={} "
       "rows={} pitch={}",
@@ -4221,7 +4227,7 @@ void MetalRenderTargetCache::DumpRenderTargets(
   ScopedAutoreleasePool autorelease_pool;
   bool owns_command_buffer = false;
   MTL::CommandBuffer* cmd = command_buffer;
-  if (!cmd) {
+  if (!cmd && !open_encoder) {
     cmd = queue->commandBuffer();
     if (!cmd) {
       XELOGE("MetalRenderTargetCache::DumpRenderTargets: no command buffer");
@@ -4230,8 +4236,11 @@ void MetalRenderTargetCache::DumpRenderTargets(
     owns_command_buffer = true;
   }
 
+  // With open_encoder (a resolve's own pass, metal_resolve_single_encoder),
+  // the dispatches go into it and it stays open.
   MTL::ComputeCommandEncoder* encoder =
-      metal_gpu_pass_timer.ComputeEncoder(cmd, "edram dump");
+      open_encoder ? open_encoder
+                   : metal_gpu_pass_timer.ComputeEncoder(cmd, "edram dump");
   if (!encoder) {
     XELOGE("MetalRenderTargetCache::DumpRenderTargets: no compute encoder");
     // cmd is autoreleased from commandBuffer() - do not release
@@ -4427,6 +4436,9 @@ void MetalRenderTargetCache::DumpRenderTargets(
     }
   }
 
+  if (open_encoder) {
+    return;
+  }
   encoder->endEncoding();
   if (owns_command_buffer) {
     cmd->commit();
@@ -4764,8 +4776,31 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
   // Match D3D12/Vulkan: dump host RT ownership into EDRAM, then resolve
   // from EDRAM to shared memory. Resolve-time blend fallback is not correct
   // because blending state is per-draw, not per-resolve.
-  DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch,
-                    command_buffer);
+  // metal_resolve_single_encoder: the dump goes into the resolve's own
+  // compute pass, encoded below; on any path that doesn't get there it is
+  // done on its own as before (dump_pending's destructor).
+  struct PendingDump {
+    MetalRenderTargetCache* cache;
+    uint32_t base, row_length_used, rows, pitch;
+    MTL::CommandBuffer* command_buffer;
+    bool pending;
+    void Encode(MTL::ComputeCommandEncoder* open_encoder) {
+      if (!pending) {
+        return;
+      }
+      pending = false;
+      cache->DumpRenderTargets(base, row_length_used, rows, pitch,
+                               command_buffer, open_encoder);
+    }
+    ~PendingDump() { Encode(nullptr); }
+  } dump_pending{this,      dump_base,  dump_row_length_used,
+                 dump_rows, dump_pitch, command_buffer,
+                 true};
+  const bool dump_into_resolve_pass =
+      ::cvars::metal_resolve_single_encoder && command_buffer && edram_buffer_;
+  if (!dump_into_resolve_pass) {
+    dump_pending.Encode(nullptr);
+  }
 
   uint32_t dest_base = resolve_info.copy_dest_base;
   uint32_t dest_local_start = resolve_info.copy_dest_extent_start - dest_base;
@@ -4954,7 +4989,14 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
         }
         if (cmd) {
           MTL::ComputeCommandEncoder* encoder =
-              metal_gpu_pass_timer.ComputeEncoder(cmd, "resolve");
+              metal_gpu_pass_timer.ComputeEncoder(
+                  cmd,
+                  dump_pending.pending ? "edram dump + resolve" : "resolve");
+          if (encoder && dump_pending.pending) {
+            dump_pending.Encode(encoder);
+            // The copy below reads what the dump wrote to edram_buffer_.
+            encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+          }
           if (!encoder) {
             XELOGE(
                 "MetalRenderTargetCache::Resolve: failed to get compute "

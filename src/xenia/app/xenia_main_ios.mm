@@ -238,6 +238,9 @@ bool EmulatorAppIOS::OnInitialize() {
   if (!xe::ui::ios::IsShaderCachePersistent()) {
     XELOGW("iOS: Shader cache stays in the app's container ({})",
            xe::ui::ios::PersistentShaderCacheError());
+  if (!xe::ui::ios::PersistentShaderCacheFailure().empty()) {
+    XELOGW("iOS: Shader cache not kept across reinstalls: {}",
+           xe::ui::ios::PersistentShaderCacheFailure());
   }
 
   // Create the emulator instance.

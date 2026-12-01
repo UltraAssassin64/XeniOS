@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -64,41 +65,49 @@ inline bool IsShaderCachePersistent() {
   return ActiveShaderCacheRoot() == PersistentShaderCacheRoot();
 }
 
-// Why the persistent root was not used, for the start-up log.
-inline std::string& PersistentShaderCacheErrorStorage() {
-  static std::string error;
-  return error;
+// Why the persistent root was not used (empty when it was, or when it was
+// not tried), for the start-up log.
+inline std::string& PersistentShaderCacheFailureStorage() {
+  static std::string reason;
+  return reason;
 }
 
-inline const std::string& PersistentShaderCacheError() {
-  return PersistentShaderCacheErrorStorage();
+inline const std::string& PersistentShaderCacheFailure() {
+  return PersistentShaderCacheFailureStorage();
 }
 
-// error, if not null, receives why the folder can't be written.
 inline bool IsWritableDirectory(const std::filesystem::path& dir,
-                                std::string* error = nullptr) {
+                                std::string* failure = nullptr) {
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
-  if (ec || !std::filesystem::is_directory(dir, ec)) {
-    if (error) {
-      *error = "creating " + dir.string() + ": " +
-               (ec ? ec.message() : std::string("not a folder"));
+  if (ec) {
+    if (failure) {
+      *failure = "creating " + dir.string() + ": " + ec.message();
+    }
+    return false;
+  }
+  if (!std::filesystem::is_directory(dir, ec)) {
+    if (failure) {
+      *failure = dir.string() + " is not a folder";
     }
     return false;
   }
   const std::filesystem::path probe = dir / ".xenios_write_test";
   bool ok = false;
+  int open_errno = 0;
   {
+    errno = 0;
     std::ofstream file(probe, std::ios::binary | std::ios::trunc);
+    open_errno = errno;
     if (file) {
       file << "ok";
       file.flush();
       ok = file.good();
     }
   }
-  if (!ok && error) {
-    *error = "writing " + probe.string() + ": " +
-             std::error_code(errno, std::generic_category()).message();
+  if (!ok && failure) {
+    *failure = "writing in " + dir.string() + ": " +
+               (open_errno ? std::strerror(open_errno) : "write failed");
   }
   std::filesystem::remove(probe, ec);
   return ok;
@@ -163,11 +172,9 @@ inline std::filesystem::path ResolveShaderCacheRoot(
     const std::filesystem::path& container_cache_root, bool allow_persistent) {
   std::filesystem::path root = container_cache_root;
   const std::filesystem::path persistent = PersistentShaderCacheRoot();
-  PersistentShaderCacheErrorStorage().clear();
-  if (!allow_persistent) {
-    PersistentShaderCacheErrorStorage() = "cache_root is set in the config";
-  } else if (IsWritableDirectory(persistent,
-                                 &PersistentShaderCacheErrorStorage())) {
+  PersistentShaderCacheFailureStorage().clear();
+  if (allow_persistent &&
+      IsWritableDirectory(persistent, &PersistentShaderCacheFailureStorage())) {
     root = persistent;
     std::error_code ec;
     const std::filesystem::path legacy = container_cache_root / "shaders";
