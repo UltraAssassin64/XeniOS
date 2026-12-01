@@ -48,6 +48,7 @@ project("xenia-app")
     "mspack",
     "snappy",
     "xxhash",
+    "zlib-ng",
   })
   externalincludedirs({
     project_root.."third_party/xbyak_aarch64",
@@ -68,6 +69,7 @@ project("xenia-app")
   filter("system:ios")
     files({
       "../ui/console_prompts_ios.mm",
+      "../ui/ui_sounds_ios.mm",
       "../ui/windowed_app_main_ios.mm",
       "xenia_main_ios.mm",
     })

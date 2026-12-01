@@ -60,6 +60,7 @@
 #include "xenia/ui/apple_ui_flags.h"
 #include "xenia/ui/apple_ui_navigation.h"
 #include "xenia/ui/console_prompts_ios.h"
+#include "xenia/ui/ui_sounds_ios.h"
 #include "xenia/ui/shader_cache_paths_ios.h"
 #include "xenia/ui/surface_ios.h"
 #include "xenia/ui/windowed_app.h"
@@ -93,6 +94,10 @@ DEFINE_bool(ios_console_prompts, false,
             "Draw a game's sign-in, text entry, storage device and message "
             "prompts in the app, console style, navigable with a controller or "
             "by touch, in place of the iOS alerts.",
+            "UI");
+DEFINE_bool(ios_prompt_sounds, true,
+            "Play the UI sounds (Documents/ui_sounds) in the Xbox-style "
+            "prompts.",
             "UI");
 DEFINE_string(ios_prompt_theme, "dark",
               "Look of the console-style prompts: dark or light.", "UI");
@@ -603,6 +608,13 @@ enum class IOSConfigAction {
   kChooseAchievementSound,
   kClearAchievementSound,
   kClearAllShaderCaches,
+  kImportUISoundPack,
+  kChooseUISoundOpen,
+  kChooseUISoundNavigate,
+  kChooseUISoundInput,
+  kChooseUISoundClose,
+  kChooseUISoundKeyboard,
+  kRemoveUISounds,
 };
 
 struct IOSConfigChoice {
@@ -3987,6 +3999,42 @@ bool BuildDiscoveredGameFromPath(const std::filesystem::path& path, IOSDiscovere
   return true;
 }
 
+// The UI Sounds row for a sound: "Choose Open Sound…" and so on.
+std::string UISoundRowTitle(xe::ui::ios::UISound sound) {
+  switch (sound) {
+    case xe::ui::ios::UISound::kOpen:
+      return "Open Sound…";
+    case xe::ui::ios::UISound::kNavigate:
+      return "Navigate Sound…";
+    case xe::ui::ios::UISound::kInput:
+      return "Input Sound…";
+    case xe::ui::ios::UISound::kClose:
+      return "Close Sound…";
+    case xe::ui::ios::UISound::kKeyboard:
+      return "Keyboard Sound…";
+    default:
+      return "Sound…";
+  }
+}
+
+// The sound a UI Sounds row picks, or kCount for other rows.
+xe::ui::ios::UISound UISoundForAction(IOSConfigAction action) {
+  switch (action) {
+    case IOSConfigAction::kChooseUISoundOpen:
+      return xe::ui::ios::UISound::kOpen;
+    case IOSConfigAction::kChooseUISoundNavigate:
+      return xe::ui::ios::UISound::kNavigate;
+    case IOSConfigAction::kChooseUISoundInput:
+      return xe::ui::ios::UISound::kInput;
+    case IOSConfigAction::kChooseUISoundClose:
+      return xe::ui::ios::UISound::kClose;
+    case IOSConfigAction::kChooseUISoundKeyboard:
+      return xe::ui::ios::UISound::kKeyboard;
+    default:
+      return xe::ui::ios::UISound::kCount;
+  }
+}
+
 std::vector<IOSConfigSection> BuildIOSConfigSections() {
   std::vector<IOSConfigSection> sections;
 
@@ -4208,14 +4256,6 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "menu. The on-screen menu button and a controller's Home button open "
                  "it either way. Applies at once.",
                  true);
-  AddBoolSetting(interface.items, "ios_console_prompts", "Xbox-Style Prompts",
-                 "Shows a game's sign-in, keyboard, storage device and message prompts "
-                 "as console-style menus drawn in the app, navigable with a controller "
-                 "or by touch. Off: iOS alerts. Applies to the next prompt.",
-                 false);
-  AddStringChoiceSetting(interface.items, "ios_prompt_theme", "Prompt Theme",
-                         "The look of the Xbox-style prompts.", "dark",
-                         {{"Dark", "dark"}, {"Light", "light"}});
   AddBoolSetting(interface.items, "show_achievement_notification", "Achievement Pop-Up",
                  "Shows a banner at the top of the screen when an achievement unlocks. "
                  "Applies at once.",
@@ -4228,22 +4268,64 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                    "Remove Achievement Sound", "The pop-up shows without a sound.");
   sections.push_back(std::move(interface));
 
-  // The Xbox-style keyboard's remappable buttons.
-  IOSConfigSection prompt_controls;
-  prompt_controls.title = "Prompt Controls";
-  prompt_controls.footer =
-      "Buttons for the Xbox-style keyboard. Shift works while held; Caps and Symbols "
-      "toggle. Pick a different button for each.";
+  // The Xbox-style prompts: the switch, their look and the keyboard's
+  // buttons.
+  IOSConfigSection ui;
+  ui.title = "UI";
+  ui.footer =
+      "Shift works while held; Caps and Symbols toggle. Pick a different button for each. "
+      "UI Sounds shows up here once Xbox-Style Prompts is on and saved.";
+  AddBoolSetting(ui.items, "ios_console_prompts", "Xbox-Style Prompts",
+                 "Shows a game's sign-in, keyboard, storage device and message prompts "
+                 "as console-style menus drawn in the app, navigable with a controller "
+                 "or by touch. Off: iOS alerts. Applies to the next prompt.",
+                 false);
+  AddStringChoiceSetting(ui.items, "ios_prompt_theme", "Theme",
+                         "The look of the Xbox-style prompts.", "dark",
+                         {{"Dark", "dark"}, {"Light", "light"}});
   const std::vector<std::pair<std::string, std::string>> prompt_buttons = {
       {"LT", "LT"}, {"RT", "RT"}, {"L3", "L3"}, {"R3", "R3"}};
-  AddStringChoiceSetting(prompt_controls.items, "ios_prompt_shift_button", "Shift Button",
+  AddStringChoiceSetting(ui.items, "ios_prompt_shift_button", "Keyboard Shift Button",
                          "Capitals while held.", "LT", prompt_buttons);
-  AddStringChoiceSetting(prompt_controls.items, "ios_prompt_caps_button", "Caps Button",
+  AddStringChoiceSetting(ui.items, "ios_prompt_caps_button", "Keyboard Caps Button",
                          "Turns capitals on or off.", "L3", prompt_buttons);
-  AddStringChoiceSetting(prompt_controls.items, "ios_prompt_symbols_button", "Symbols Button",
+  AddStringChoiceSetting(ui.items, "ios_prompt_symbols_button", "Keyboard Symbols Button",
                          "Switches the keys to symbols and back.", "RT", prompt_buttons);
-  if (!prompt_controls.items.empty()) {
-    sections.push_back(std::move(prompt_controls));
+  if (!ui.items.empty()) {
+    sections.push_back(std::move(ui));
+  }
+
+  // Their sounds, kept in Documents/ui_sounds.
+  if (cvars::ios_console_prompts) {
+    IOSConfigSection ui_sounds;
+    ui_sounds.title = "UI Sounds";
+    ui_sounds.footer =
+        "Kept in Files > XeniOS > ui_sounds as open, navigate, input, close and keyboard "
+        "(any audio type). Numbered copies such as keyboard_1 and keyboard_2 play in turn. "
+        "A sounds.toml in the folder can name the files instead, under [sounds], as a path "
+        "or a list of paths relative to the folder. A sound with no file is silent.";
+    AddBoolSetting(ui_sounds.items, "ios_prompt_sounds", "Prompt Sounds",
+                   "Plays the sounds below in the Xbox-style prompts. Muting audio mutes "
+                   "them too.",
+                   true);
+    AddActionSetting(ui_sounds.items, IOSConfigAction::kImportUISoundPack,
+                     "Import Sound Pack…",
+                     "A .zip or a folder laid out like ui_sounds. Replaces the sounds "
+                     "below.");
+    const std::pair<IOSConfigAction, xe::ui::ios::UISound> sound_rows[] = {
+        {IOSConfigAction::kChooseUISoundOpen, xe::ui::ios::UISound::kOpen},
+        {IOSConfigAction::kChooseUISoundNavigate, xe::ui::ios::UISound::kNavigate},
+        {IOSConfigAction::kChooseUISoundInput, xe::ui::ios::UISound::kInput},
+        {IOSConfigAction::kChooseUISoundClose, xe::ui::ios::UISound::kClose},
+        {IOSConfigAction::kChooseUISoundKeyboard, xe::ui::ios::UISound::kKeyboard},
+    };
+    for (const auto& row : sound_rows) {
+      AddActionSetting(ui_sounds.items, row.first, UISoundRowTitle(row.second),
+                       xe::ui::ios::DescribeUISound(row.second));
+    }
+    AddActionSetting(ui_sounds.items, IOSConfigAction::kRemoveUISounds, "Remove All UI Sounds",
+                     "Every prompt goes silent.");
+    sections.push_back(std::move(ui_sounds));
   }
 
   IOSConfigSection audio;
@@ -8572,6 +8654,9 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   uint32_t game_title_id_;
   NSString* game_title_;
   std::vector<IOSConfigSection> global_sections_;
+  // The row whose document picker is open: the achievement sound, a UI
+  // sound or a UI sound pack.
+  IOSConfigAction picker_action_;
 }
 
 - (instancetype)initWithGameTitleId:(uint32_t)title_id title:(NSString*)title {
@@ -9096,6 +9181,70 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   [self markPendingChanges];
 }
 
+// Shows the UI Sounds rows' current files after a change.
+- (void)refreshUISoundRows {
+  for (IOSConfigSection& section : sections_) {
+    for (IOSConfigItem& item : section.items) {
+      const xe::ui::ios::UISound sound = UISoundForAction(item.action);
+      if (sound != xe::ui::ios::UISound::kCount) {
+        item.subtitle = xe::ui::ios::DescribeUISound(sound);
+      }
+    }
+  }
+  [self.tableView reloadData];
+}
+
+- (void)presentPickerForAction:(IOSConfigAction)action types:(NSArray<UTType*>*)types {
+  picker_action_ = action;
+  // Folders can only be opened in place, not copied.
+  const BOOL in_place = action == IOSConfigAction::kImportUISoundPack;
+  UIDocumentPickerViewController* picker =
+      [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:!in_place];
+  picker.delegate = self;
+  picker.allowsMultipleSelection = NO;
+  picker.shouldShowFileExtensions = YES;
+  [self presentViewController:picker animated:YES completion:nil];
+  [picker release];
+}
+
+// A UI sound or a sound pack, copied into Documents/ui_sounds; a sound plays
+// once to try it.
+- (void)handlePickedUISoundURL:(NSURL*)url action:(IOSConfigAction)action {
+  const BOOL access_granted = [url startAccessingSecurityScopedResource];
+  const std::filesystem::path source([url.path UTF8String]);
+  std::string error;
+  if (action == IOSConfigAction::kImportUISoundPack) {
+    const int found = xe::ui::ios::ImportUISoundPack(source, &error);
+    if (access_granted) {
+      [url stopAccessingSecurityScopedResource];
+    }
+    [self refreshUISoundRows];
+    if (found > 0) {
+      xe::ui::ios::PlayUISound(xe::ui::ios::UISound::kOpen);
+      xe_present_ok_alert(
+          self, @"Sound Pack Imported",
+          [NSString stringWithFormat:@"%@ has %d of the 5 prompt sounds.%@",
+                                     url.lastPathComponent, found,
+                                     found < 5 ? @" The others are silent." : @""]);
+    } else {
+      xe_present_ok_alert(self, @"Sound Pack Not Imported",
+                          ToNSString(error.empty() ? "The pack has no sounds." : error));
+    }
+    return;
+  }
+  const xe::ui::ios::UISound sound = UISoundForAction(action);
+  const bool installed = xe::ui::ios::InstallUISound(sound, source, &error);
+  if (access_granted) {
+    [url stopAccessingSecurityScopedResource];
+  }
+  [self refreshUISoundRows];
+  if (!installed) {
+    xe_present_ok_alert(self, @"UI Sound", ToNSString("The file could not be copied: " + error));
+    return;
+  }
+  xe::ui::ios::PlayUISound(sound);
+}
+
 // The achievement sound: the picked file (a copy, as the picker gives) is kept
 // in Documents as achievement_sound.<extension>, and played once to try it.
 - (void)documentPicker:(UIDocumentPickerViewController* __unused)controller
@@ -9104,6 +9253,13 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
     return;
   }
   NSURL* url = urls[0];
+  const IOSConfigAction picker_action = picker_action_;
+  picker_action_ = IOSConfigAction::kNone;
+  if (picker_action == IOSConfigAction::kImportUISoundPack ||
+      UISoundForAction(picker_action) != xe::ui::ios::UISound::kCount) {
+    [self handlePickedUISoundURL:url action:picker_action];
+    return;
+  }
   const BOOL access_granted = [url startAccessingSecurityScopedResource];
   NSString* extension = url.pathExtension.length ? url.pathExtension.lowercaseString : @"m4a";
   const std::filesystem::path destination =
@@ -9148,14 +9304,22 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
         [self.navigationController pushViewController:log_vc animated:YES];
       } break;
       case IOSConfigAction::kChooseAchievementSound: {
-        UIDocumentPickerViewController* picker =
-            [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeAudio ]
-                                                                        asCopy:YES];
-        picker.delegate = self;
-        picker.allowsMultipleSelection = NO;
-        picker.shouldShowFileExtensions = YES;
-        [self presentViewController:picker animated:YES completion:nil];
-        [picker release];
+        [self presentPickerForAction:item->action types:@[ UTTypeAudio ]];
+      } break;
+      case IOSConfigAction::kImportUISoundPack: {
+        [self presentPickerForAction:item->action types:@[ UTTypeZIP, UTTypeFolder ]];
+      } break;
+      case IOSConfigAction::kChooseUISoundOpen:
+      case IOSConfigAction::kChooseUISoundNavigate:
+      case IOSConfigAction::kChooseUISoundInput:
+      case IOSConfigAction::kChooseUISoundClose:
+      case IOSConfigAction::kChooseUISoundKeyboard: {
+        [self presentPickerForAction:item->action types:@[ UTTypeAudio ]];
+      } break;
+      case IOSConfigAction::kRemoveUISounds: {
+        xe::ui::ios::RemoveAllUISounds();
+        [self refreshUISoundRows];
+        xe_present_ok_alert(self, @"UI Sounds", @"The prompts are silent now.");
       } break;
       case IOSConfigAction::kClearAchievementSound: {
         if (!cvars::achievement_sound_path.empty()) {
@@ -12474,6 +12638,27 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
 - (XeniaConsolePromptView*)consolePromptView {
   if (!console_prompt_view_) {
     console_prompt_view_ = [[XeniaConsolePromptView alloc] initWithFrame:self.view.bounds];
+    console_prompt_view_.soundHandler = ^(XeniaPromptSound sound) {
+      xe::ui::ios::UISound ui_sound = xe::ui::ios::UISound::kInput;
+      switch (sound) {
+        case XeniaPromptSoundOpen:
+          ui_sound = xe::ui::ios::UISound::kOpen;
+          break;
+        case XeniaPromptSoundNavigate:
+          ui_sound = xe::ui::ios::UISound::kNavigate;
+          break;
+        case XeniaPromptSoundInput:
+          ui_sound = xe::ui::ios::UISound::kInput;
+          break;
+        case XeniaPromptSoundClose:
+          ui_sound = xe::ui::ios::UISound::kClose;
+          break;
+        case XeniaPromptSoundKeyboard:
+          ui_sound = xe::ui::ios::UISound::kKeyboard;
+          break;
+      }
+      xe::ui::ios::PlayUISound(ui_sound);
+    };
     [self.view addSubview:console_prompt_view_];
   }
   std::string theme = cvars::ios_prompt_theme;
@@ -12519,6 +12704,10 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
   void (^start)(void) = [[console_prompt_queue_.firstObject retain] autorelease];
   [console_prompt_queue_ removeObjectAtIndex:0];
   console_prompt_running_ = YES;
+  // Sounds may have changed in the Files app since the last prompt.
+  if (cvars::ios_prompt_sounds) {
+    xe::ui::ios::ReloadUISounds();
+  }
   if (!self.inGameMenuOverlay.hidden) {
     [self hideInGameMenuOverlay];
   }

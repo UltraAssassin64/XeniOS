@@ -535,11 +535,19 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
   [on_cancel_ release];
   [on_done_ release];
   [on_keyboard_cancel_ release];
+  [_soundHandler release];
   [super dealloc];
 }
 
 - (BOOL)canBecomeFirstResponder {
   return active_;
+}
+
+- (void)playSound:(XeniaPromptSound)sound {
+  void (^handler)(XeniaPromptSound) = [[_soundHandler retain] autorelease];
+  if (handler) {
+    handler(sound);
+  }
 }
 
 - (PromptPalette)palette {
@@ -617,6 +625,7 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
   content.alpha = 0;
   input_locked_until_ = CACurrentMediaTime() + 0.3;
   if (opening) {
+    [self playSound:XeniaPromptSoundOpen];
     // Open: the panel grows from 84% while it fades in, then its contents
     // fade in once it has nearly settled.
     [old removeFromSuperview];
@@ -790,6 +799,7 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
     return;
   }
   dismissing_ = YES;
+  [self playSound:XeniaPromptSoundClose];
   [self endSystemTyping];
   [self resignFirstResponder];
   [self clearHandlers];
@@ -1229,6 +1239,7 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
   if (next != focus_ && next >= 0 && next < NSInteger(list_spec_.rows.count)) {
     focus_ = next;
     [self applyListFocus];
+    [self playSound:XeniaPromptSoundNavigate];
   }
 }
 
@@ -1238,6 +1249,7 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
     return;
   }
   void (^handler)(NSInteger) = [[on_select_ retain] autorelease];
+  [self playSound:XeniaPromptSoundInput];
   if (handler) {
     handler(focus_);
   }
@@ -1250,6 +1262,7 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
   } else {
     handler = [[on_cancel_ retain] autorelease];
   }
+  [self playSound:XeniaPromptSoundInput];
   if (handler) {
     handler();
   }
@@ -1263,6 +1276,7 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
 
 - (void)runSecondary {
   void (^handler)(void) = [[on_secondary_ retain] autorelease];
+  [self playSound:XeniaPromptSoundInput];
   if (handler) {
     handler();
   }
@@ -1692,6 +1706,7 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
   }
   [text_ insertString:text atIndex:cursor_];
   cursor_ += text.length;
+  [self playSound:XeniaPromptSoundKeyboard];
   if (shift_once_) {
     shift_once_ = NO;
     [self refreshKeys];
@@ -1706,15 +1721,20 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
   NSRange range = [text_ rangeOfComposedCharacterSequenceAtIndex:cursor_ - 1];
   [text_ deleteCharactersInRange:range];
   cursor_ = range.location;
+  [self playSound:XeniaPromptSoundKeyboard];
   [self refreshField];
 }
 
 - (void)moveCursor:(NSInteger)step {
+  const NSUInteger before = cursor_;
   if (step < 0 && cursor_ > 0) {
     cursor_ = [text_ rangeOfComposedCharacterSequenceAtIndex:cursor_ - 1].location;
   } else if (step > 0 && cursor_ < text_.length) {
     NSRange range = [text_ rangeOfComposedCharacterSequenceAtIndex:cursor_];
     cursor_ = NSMaxRange(range);
+  }
+  if (cursor_ != before) {
+    [self playSound:XeniaPromptSoundNavigate];
   }
   [self refreshField];
 }
@@ -1723,6 +1743,7 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
   [self endSystemTyping];
   void (^handler)(NSString*) = [[on_done_ retain] autorelease];
   NSString* text = [[text_ copy] autorelease];
+  [self playSound:XeniaPromptSoundInput];
   if (handler) {
     handler(text);
   }
@@ -1748,14 +1769,17 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
       // held.
       shift_once_ = !shift_once_;
       [self refreshKeys];
+      [self playSound:XeniaPromptSoundInput];
       break;
     case kKeyCaps:
       caps_ = !caps_;
       [self refreshKeys];
+      [self playSound:XeniaPromptSoundInput];
       break;
     case kKeySymbols:
       symbols_ = !symbols_;
       [self refreshKeys];
+      [self playSound:XeniaPromptSoundInput];
       break;
     case kKeyDone:
       [self finishTyping];
@@ -1767,6 +1791,7 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
       [self insertText:@" "];
       break;
     case kKeySystem:
+      [self playSound:XeniaPromptSoundInput];
       [self beginSystemTyping];
       break;
   }
@@ -1827,6 +1852,9 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
     if (nav_grid_[r][nav_col_] != current) {
       nav_row_ = r;
     }
+  }
+  if ([self focusedKey] != current) {
+    [self playSound:XeniaPromptSoundNavigate];
   }
   [self refreshKeys];
 }
@@ -1929,10 +1957,12 @@ static void XeLine(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat
   if (caps_edge) {
     caps_ = !caps_;
     [self refreshKeys];
+    [self playSound:XeniaPromptSoundInput];
   }
   if (symbols_edge) {
     symbols_ = !symbols_;
     [self refreshKeys];
+    [self playSound:XeniaPromptSoundInput];
   }
   if (actions.section_prev) {
     [self moveCursor:-1];
