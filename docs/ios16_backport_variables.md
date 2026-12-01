@@ -1617,6 +1617,38 @@ further edits.
 | `confirmDeleteShaderCacheForTitleId` | method of XeniaViewController | Long-press > Delete Shader Cache confirmation. | `src/xenia/ui/windowed_app_main_ios.mm` | 12895, 13002 | 2 |
 | `delete_shader_cache_action` | local in the long-press menu | The Delete Shader Cache item. | `src/xenia/ui/windowed_app_main_ios.mm` | 12890, 12900, 12902, 12908 | 4 |
 | `shader_title_id` | local in the long-press menu | Title ID the item deletes for. | `src/xenia/ui/windowed_app_main_ios.mm` | 12889, 12895, 12898, 12899 | 4 |
+| `text_choice_values` | member of IOSConfigItem | A text row's fixed values as TOML text, indexed by choice; empty for open-ended values. | `src/xenia/ui/windowed_app_main_ios.mm` | 605, 1598, 1599, 1643, 1644, 9171, 9185, 9189 | 8 |
+| `TomlTextKey` | function (iOS) | A setting's TOML text in a form that is equal for equal values ('a' and "a", 8 and 8.0). | `src/xenia/ui/windowed_app_main_ios.mm` | 1233, 1597, 1599, 4469 | 4 |
+| `TextSettingChoices` | function (iOS) | The fixed values (title, TOML text) of a setting shown in All Options, or none. | `src/xenia/ui/windowed_app_main_ios.mm` | 1258, 1642 | 2 |
+| `TextChoiceIndex` | function (iOS) | Which of a text row's fixed values it holds, or -1. | `src/xenia/ui/windowed_app_main_ios.mm` | 1596, 9022, 9173, 9186 | 4 |
+| `parsed` | local in TomlTextKey | The text parsed as "value = <text>"; same name as in ApplyIOSConfigSections. | `src/xenia/ui/windowed_app_main_ios.mm` | 1235, 1236 | 2 |
+| `node` | local in TomlTextKey | The parsed value. | `src/xenia/ui/windowed_app_main_ios.mm` | 1236, 1237, 1240, 1243 | 4 |
+| `value` | locals in TomlTextKey; structured binding in numbered | The value as a string, bool or number; a numbered choice's value. | `src/xenia/ui/windowed_app_main_ios.mm` | 1237, 1238, 1240, 1241, 1243, 1245, 1260, 1263, 1264 | 9 |
+| `number` | local in TomlTextKey | Exact (hexfloat) text of a number. | `src/xenia/ui/windowed_app_main_ios.mm` | 1244, 1245, 1246 | 3 |
+| `Choices` | type alias in TextSettingChoices | List of (title, TOML text). | `src/xenia/ui/windowed_app_main_ios.mm` | 1259, 1262, 1271, 1286, 1438 | 5 |
+| `numbered` | lambda in TextSettingChoices | Choices titled "<value>: <meaning>". | `src/xenia/ui/windowed_app_main_ios.mm` | 1261, 1335, 1353, 1366, 1369, 1373, 1393, 1396, 1399, 1402, 1405, 1413, 1418, 1428, 1431, 1460, 1478 | 17 |
+| `values` | lambda parameter of numbered | The values and their meanings. | `src/xenia/ui/windowed_app_main_ios.mm` | 1261, 1263 | 2 |
+| `meaning` | structured binding in numbered; local in bit_sums | What a value means. | `src/xenia/ui/windowed_app_main_ios.mm` | 1263, 1264, 1273, 1276, 1279 | 5 |
+| `choices` | locals in TextSettingChoices' lambdas and audio_flag branch | The list being built. | `src/xenia/ui/windowed_app_main_ios.mm` | 1262, 1264, 1266, 1271, 1279, 1282, 1286, 1288, 1290, 1438, 1451, 1457 | 12 |
+| `bit_sums` | lambda in TextSettingChoices | Every sum of named bits as a choice (bit masks). | `src/xenia/ui/windowed_app_main_ios.mm` | 1269, 1342, 1345, 1348 | 4 |
+| `bits` | lambda parameter of bit_sums | The bits' names, lowest first. | `src/xenia/ui/windowed_app_main_ios.mm` | 1269, 1270 | 2 |
+| `none` | lambda parameter of bit_sums and gpr | Title of 0 (bit_sums) or -1 (gpr). | `src/xenia/ui/windowed_app_main_ios.mm` | 1269, 1279, 1285, 1286 | 4 |
+| `names` | local in bit_sums | bits as a vector. | `src/xenia/ui/windowed_app_main_ios.mm` | 1270, 1272, 1274, 1276 | 4 |
+| `sum` | loop variable in bit_sums | The mask value. | `src/xenia/ui/windowed_app_main_ios.mm` | 1272, 1275, 1279, 1280 | 4 |
+| `bit` | loop variable in bit_sums | Bit number. | `src/xenia/ui/windowed_app_main_ios.mm` | 1274, 1275, 1276 | 3 |
+| `gpr` | lambda in TextSettingChoices | -1 and r0 to r31 as choices. | `src/xenia/ui/windowed_app_main_ios.mm` | 1285, 1587, 1590 | 3 |
+| `index` | loop variable in gpr | Register number. | `src/xenia/ui/windowed_app_main_ios.mm` | 1287, 1288 | 2 |
+| `analog`, `digital` | locals in the audio_flag branch | audio_flag's analog and digital modes. | `src/xenia/ui/windowed_app_main_ios.mm` | 1439, 1446; 1442, 1445 | 4 |
+| `digital_flag`, `digital_name`, `analog_flag`, `analog_name` | structured bindings in the audio_flag branch | One mode's flag and name. | `src/xenia/ui/windowed_app_main_ios.mm` | 1445, 1448, 1451; 1446, 1448, 1451 | 8 |
+| `latency_flag` | loop variable in the audio_flag branch | 0 or the Low Latency flag. | `src/xenia/ui/windowed_app_main_ios.mm` | 1447, 1448, 1452 | 3 |
+| `flags` | local in the audio_flag branch | The combined audio_flag value. | `src/xenia/ui/windowed_app_main_ios.mm` | 1448, 1450, 1453 | 3 |
+| `hex` | local in the audio_flag branch | flags as 0x%08X for the title. | `src/xenia/ui/windowed_app_main_ios.mm` | 1449, 1450, 1451 | 3 |
+| `value_key` | local in TextChoiceIndex | TomlTextKey of the row's value. | `src/xenia/ui/windowed_app_main_ios.mm` | 1597, 1599 | 2 |
+| `title`, `text` | structured bindings in AddAllConfigVarSettings | A fixed value's title and TOML text. | `src/xenia/ui/windowed_app_main_ios.mm` | 1642, 1643; 1642, 1644 | 4 |
+| `text_choice` | locals in cellForRowAtIndexPath and didSelectRowAtIndexPath | TextChoiceIndex of the row. | `src/xenia/ui/windowed_app_main_ios.mm` | 9022, 9023, 9173, 9174, 9182 | 5 |
+| `text_choices` | local in didSelectRowAtIndexPath | The list shown, with "Current: <value>" first when the value is none of the fixed ones. | `src/xenia/ui/windowed_app_main_ios.mm` | 9172, 9175, 9181 | 3 |
+| `text_choice_vc` | local in didSelectRowAtIndexPath | The list screen for a text row with fixed values. | `src/xenia/ui/windowed_app_main_ios.mm` | 9178, 9194, 9195 | 3 |
+| `gestureRecognizer:shouldReceiveTouch:` | UIGestureRecognizerDelegate method of XeniaViewController | The tap that toggles the in-game menu ignores touches on the on-screen controller, so releasing the menu control doesn't close the menu it opened. | `src/xenia/ui/windowed_app_main_ios.mm` | 10158, 11820 | 2 |
 | `probe` | local in the host-wait lambdas of XObject::Wait, WaitMultiple and CooperativeWait's callers | Result of the non-alertable 0 ms check made when a user APC is pending, so a signalled object satisfies the wait before the APC runs. | `src/xenia/kernel/xobject.cc` | 448, 450, 452, 462, 464, 466, 699, 701, 702, 704, 714, 716, 717, 719, 755, 757, 759, 769, 771, 773 | 20 |
 
 ## Files taken from upstream XeniOS (CPU sync, 2026-12-01)
@@ -3092,6 +3124,20 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
 | `confirmDeleteShaderCacheForTitleId` | 2 |
 | `delete_shader_cache_action` | 4 |
 | `shader_title_id` | 4 |
+| `text_choice_values` | 8 |
+| `TomlTextKey` | 4 |
+| `TextSettingChoices` | 2 |
+| `TextChoiceIndex` | 4 |
+| `Choices` | 5 |
+| `numbered` | 17 |
+| `bit_sums` | 4 |
+| `gpr` | 3 |
+| `value_key` | 2 |
+| `text_choice` | 5 |
+| `text_choices` | 3 |
+| `text_choice_vc` | 3 |
+| `gestureRecognizer:shouldReceiveTouch:` | 2 |
+| Locals of TomlTextKey, TextSettingChoices and the settings rows (rows above) | 81 |
 | `probe` | 153 (20 in `xobject.cc`; the rest are unrelated locals of that name in other files) |
 | Upstream files recorded per file (section above) | 255 |
 

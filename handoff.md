@@ -3773,6 +3773,34 @@ prompt off cancels.
 - Not built on device yet (UIKit can't be compiled here); first CI build
   will show compile errors if any.
 
+### Menu button tap and settings value lists (owner's request, 2026-12-01)
+
+- Touch pad ☰ control: the menu opened on touch-down, then the pad hid under
+  the menu, and lifting the finger reached the view's tap recognizer
+  (toggleInGameMenuTapped) as a tap off the pad, which closed the menu. So the
+  menu stayed only while the control was held. The recognizer now has
+  XeniaViewController as delegate and ignores touches whose view is the touch
+  pad (gestureRecognizer:shouldReceiveTouch:). A tap elsewhere still toggles
+  the menu as before.
+- Settings > All Options: a non-bool setting with a fixed set of values
+  (TextSettingChoices: apu, gpu, cpu, metal_shader_compiler,
+  render_target_path, readback_resolve, spirv_version_override,
+  break_condition_op, default_achievements_backend, a64_extension_mask,
+  cpu_trace_mask, log_mask, metal_spirv2air_options and
+  _declaration_attributes, pvr, priority_class, anisotropic_override,
+  internal_display_resolution, draw_resolution_scale_x/y,
+  metal_presenter_metalfx_scale_x/y, _color_processing, _gamma_debug,
+  guest_scheduler_cpus, license_mask, avpack, video_standard,
+  kernel_display_gamma_type, audio_flag, user_language, user_country,
+  log_lr_condition_gpr, break_condition_gpr) opens a list instead of the text
+  editor. The row stays kText: picking writes the value's TOML text into
+  string_value, so saving (global and per game) is unchanged. A value not in
+  the list (set in the config file) shows as "Current: <value>" at the top.
+  Open-ended values (sizes, counts, ranges such as 0-100, addresses, paths,
+  depth_bias_decal_clamp, metal_heap_min_bytes) stay typed. Text rows now
+  compare by value (TomlTextKey), so 'a' and "a" or 8 and 8.0 are equal for
+  "Changed for this game".
+
 ### Per-game settings and copy/paste (owner's request, 2026-11-20)
 
 - Long-press a game > "Game Settings" (above Compatibility): the settings
