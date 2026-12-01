@@ -131,7 +131,9 @@ bool ConstantPropagationPass::Run(HIRBuilder* builder, bool& result) {
           if (i->src1.value->IsConstant()) {
             auto function = processor_->LookupFunction(
                 uint32_t(i->src1.value->constant.i32));
-            if (!function) {
+            // A direct call reaches only guest code; anything else stays
+            // resolved at run time.
+            if (!function || !function->is_guest()) {
               break;
             }
             i->Replace(&OPCODE_CALL_info, i->flags);
@@ -153,7 +155,7 @@ bool ConstantPropagationPass::Run(HIRBuilder* builder, bool& result) {
                                                      // const indirect call true
             auto function = processor_->LookupFunction(
                 uint32_t(i->src2.value->constant.i32));
-            if (!function) {
+            if (!function || !function->is_guest()) {
               break;
             }
             // i->Replace(&OPCODE_CALL_TRUE_info, i->flags);
@@ -383,6 +385,33 @@ bool ConstantPropagationPass::Run(HIRBuilder* builder, bool& result) {
             } else {
               v->set_constant(uint8_t(0));
             }
+            i->UnlinkAndNOP();
+            result = true;
+          }
+          break;
+        case OPCODE_IS_UNORDERED:
+          if (i->src1.value->IsConstant() && i->src2.value->IsConstant()) {
+            const bool unordered =
+                i->src1.value->type == FLOAT32_TYPE
+                    ? std::isnan(i->src1.value->constant.f32) ||
+                          std::isnan(i->src2.value->constant.f32)
+                    : std::isnan(i->src1.value->constant.f64) ||
+                          std::isnan(i->src2.value->constant.f64);
+            v->set_constant(uint8_t(unordered ? 1 : 0));
+            i->UnlinkAndNOP();
+            result = true;
+          }
+          break;
+        case OPCODE_VECTOR_ALL_SET:
+        case OPCODE_VECTOR_NONE_SET:
+          if (i->src1.value->IsConstant()) {
+            const vec128_t& c = i->src1.value->constant.v128;
+            uint32_t all = c.u32[0] & c.u32[1] & c.u32[2] & c.u32[3];
+            uint32_t any = c.u32[0] | c.u32[1] | c.u32[2] | c.u32[3];
+            bool value = i->opcode->num == OPCODE_VECTOR_ALL_SET
+                             ? all == ~uint32_t(0)
+                             : any == 0;
+            v->set_constant(uint8_t(value ? 1 : 0));
             i->UnlinkAndNOP();
             result = true;
           }

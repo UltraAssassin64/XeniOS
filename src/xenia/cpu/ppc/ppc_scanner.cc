@@ -34,8 +34,25 @@ PPCScanner::PPCScanner(PPCFrontend* frontend) : frontend_(frontend) {}
 PPCScanner::~PPCScanner() {}
 
 bool PPCScanner::IsRestGprLr(uint32_t address) {
-  auto function = frontend_->processor()->QueryFunction(address);
-  return function && function->behavior() == Function::Behavior::kEpilogReturn;
+  // XexModule::FindSaveRest declares the __restgprlr_* functions, but they're
+  // only compiled with enable_early_precompilation (calls to them are inlined),
+  // so look for the declared symbol rather than a compiled function. Without
+  // this, a function ending in a branch to one runs on into the functions
+  // after it.
+  auto module = frontend_->processor()->LookupModule(address);
+
+  if (!module) {
+    return false;
+  }
+
+  auto symbol = module->LookupSymbol(address, false);
+
+  if (!symbol || symbol->type() != Symbol::Type::kFunction) {
+    return false;
+  }
+
+  return static_cast<Function*>(symbol)->behavior() ==
+         Function::Behavior::kEpilogReturn;
 }
 
 bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
@@ -46,7 +63,7 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
   // is before the expected end address then the function address range is
   // split up and the second half is treated as another function.
 
-  Memory* memory = frontend_->memory();
+  Module* module = function->module();
 
   LOGPPC("Analyzing function {:08X}...", function->address());
 
@@ -57,22 +74,36 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
   uint32_t start_address = static_cast<uint32_t>(function->address());
   uint32_t end_address = static_cast<uint32_t>(function->end_address());
   uint32_t address = start_address;
+  // Every exit leaves address somewhere different, so track what the walk took.
+  uint32_t last_address = 0;
   uint32_t furthest_target = start_address;
   size_t blocks_found = 0;
   bool in_block = false;
   bool starts_with_mfspr_lr = false;
   while (true) {
-    uint32_t code =
-        xe::load_and_swap<uint32_t>(memory->TranslateVirtual(address));
+    // Checked before the read, not after the step, so the bound holds even
+    // when it lands below the address the walk started from.
+    if (end_address && address > end_address) {
+      LOGPPC("Ran over function bounds! {:08X}-{:08X}", start_address,
+             end_address);
+      break;
+    }
+    // Dynamic code is backed by whatever the guest committed, so stop rather
+    // than read past it. The first page holds the function start.
+    if (!(address & 0xFFF) && !module->ContainsAddress(address)) {
+      LOGPPC("function end {:08X} (outside the module)", address);
+      break;
+    }
+    uint32_t code = xe::load_and_swap<uint32_t>(module->TranslateCode(address));
 
     // If we fetched 0 assume that we somehow hit one of the awesome
     // 'no really we meant to end after that bl' functions.
     if (!code) {
       LOGPPC("function end {:08X} (0x00000000 read)", address);
-      // Don't include the 0's.
-      address -= 4;
       break;
     }
+
+    last_address = address;
 
     auto opcode = LookupOpcode(code);
 
@@ -139,6 +170,11 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
         LOGPPC("bl {:08X} -> {:08X}", address, target);
         // Queue call target if needed.
         // GetOrInsertFunction(target);
+        if (furthest_target <= address &&
+            module->EndsBeforeCallReturn(address + 4)) {
+          LOGPPC("function end {:08X} (bl before another function)", address);
+          ends_fn = true;
+        }
       } else {
         LOGPPC("b {:08X} -> {:08X}", address, target);
 
@@ -254,23 +290,22 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
     }
 
     address += 4;
-    if (end_address && address > end_address) {
-      // Hmm....
-      LOGPPC("Ran over function bounds! {:08X}-{:08X}", start_address,
-             end_address);
-      break;
-    }
   }
 
-  if (end_address && address + 4 < end_address) {
+  if (!last_address) {
+    LOGPPC("function {:08X} has no instructions", start_address);
+    return false;
+  }
+
+  if (end_address && last_address < end_address) {
     // Ran under the expected value - since we probably got the initial bounds
     // from someplace valid (like method hints) this may indicate an error.
     // It's also possible that we guessed in hole-filling and there's another
     // function below this one.
     LOGPPC("Function ran under: {:08X}-{:08X} ended at {:08X}", start_address,
-           end_address, address + 4);
+           end_address, last_address);
   }
-  function->set_end_address(address);
+  function->set_end_address(last_address);
 
   // If there's spare bits at the end, split the function.
   // TODO(benvanik): splitting?
@@ -290,7 +325,7 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
 }
 
 std::vector<BlockInfo> PPCScanner::FindBlocks(GuestFunction* function) {
-  Memory* memory = frontend_->memory();
+  Module* module = function->module();
 
   std::map<uint32_t, BlockInfo> block_map;
 
@@ -299,8 +334,7 @@ std::vector<BlockInfo> PPCScanner::FindBlocks(GuestFunction* function) {
   bool in_block = false;
   uint32_t block_start = 0;
   for (uint32_t address = start_address; address <= end_address; address += 4) {
-    uint32_t code =
-        xe::load_and_swap<uint32_t>(memory->TranslateVirtual(address));
+    uint32_t code = xe::load_and_swap<uint32_t>(module->TranslateCode(address));
     if (!code) {
       continue;
     }

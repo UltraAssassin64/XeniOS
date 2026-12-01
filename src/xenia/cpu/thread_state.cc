@@ -16,6 +16,7 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/threading.h"
+#include "xenia/cpu/context_allocation.h"
 #include "xenia/cpu/processor.h"
 
 #include "xenia/xbox.h"
@@ -23,56 +24,34 @@ namespace xe {
 namespace cpu {
 
 thread_local ThreadState* thread_state_ = nullptr;
-std::atomic<bool> g_logged_context_fallback{false};
 
 static void* AllocateContext() {
-  size_t granularity = xe::memory::allocation_granularity();
-  size_t allocation_size = granularity + sizeof(ppc::PPCContext);
-  for (unsigned pos32 = 0x40; pos32 < 8192; ++pos32) {
-    /*
-        we want our register which points to the context to have 0xE0000000 in
-       the low 32 bits, for checking for whether we need the 4k offset, but also
-       if we allocate starting from the page before we allow backends to index
-       negatively to get to their own backend specific data, which makes full
-        use of int8 displacement
-
-
-        the downside is we waste most of one granula and probably a fair bit of
-       the one starting at 0xE0 by using a direct virtual memory allocation
-       instead of malloc
-    */
-    uintptr_t context_pre =
-        ((static_cast<uint64_t>(pos32) << 32) | 0xE0000000) - granularity;
-
-    void* p = memory::AllocFixed((void*)context_pre, allocation_size,
-                                 memory::AllocationType::kReserveCommit,
-                                 memory::PageAccess::kReadWrite);
-    if (p) {
-      return reinterpret_cast<char*>(p) +
-             granularity;  // now we have a ctx ptr with the e0 constant in low,
-                           // and one page allocated before it
+  // iOS may refuse the preferred high virtual addresses even while ordinary
+  // mappings remain available. A64 uses literal guest-address bounds, unlike
+  // backends that require the context's low bits to contain 0xE0000000.
+#if XE_PLATFORM_IOS && XE_ARCH_ARM64
+  constexpr bool allow_fallback = true;
+#else
+  constexpr bool allow_fallback = false;
+#endif
+  const auto allocation = detail::AllocateContext(
+      sizeof(ppc::PPCContext), memory::allocation_granularity(), allow_fallback,
+      [](void* base, size_t size) {
+        return memory::AllocFixed(base, size,
+                                  memory::AllocationType::kReserveCommit,
+                                  memory::PageAccess::kReadWrite);
+      });
+  if (!allocation.context) {
+    xe::FatalError("Unable to allocate PPC thread context memory.");
+  }
+  if (allocation.used_fallback) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+      XELOGW("PPC context: fixed-address reservations failed; using an "
+             "OS-chosen mapping at {:p}", allocation.context);
     }
   }
-
-  void* p = memory::AllocFixed(nullptr, allocation_size,
-                               memory::AllocationType::kReserveCommit,
-                               memory::PageAccess::kReadWrite);
-  if (p) {
-    auto* fallback_ctx = reinterpret_cast<char*>(p) + granularity;
-    bool expected = false;
-    if (g_logged_context_fallback.compare_exchange_strong(
-            expected, true, std::memory_order_relaxed)) {
-      XELOGW(
-          "AllocateContext: using fallback PPC context mapping at {:p} "
-          "(low32=0x{:08X})",
-          fallback_ctx,
-          static_cast<uint32_t>(reinterpret_cast<uintptr_t>(fallback_ctx)));
-    }
-    return fallback_ctx;
-  }
-
-  assert_always("giving up on allocating context, likely leaking contexts");
-  return nullptr;
+  return allocation.context;
 }
 
 static void FreeContext(void* ctx) {
@@ -106,10 +85,13 @@ ThreadState::ThreadState(Processor* processor, uint32_t thread_id,
   // Stash pointers to common structures that callbacks may need.
   context_->global_mutex = &xe::global_critical_region::mutex();
   context_->virtual_membase = memory_->virtual_membase();
+  context_->tlb_read = memory_->kernel_tlb();
+  context_->tlb_write = memory_->kernel_tlb();
   context_->physical_membase = memory_->physical_membase();
   context_->processor = processor_;
   context_->thread_state = this;
   context_->thread_id = thread_id_;
+  context_->trace_counts = processor->AcquireTraceCounts(thread_id_);
 
   // Set initial registers.
   context_->r[1] = stack_base;
@@ -139,6 +121,8 @@ ThreadState::~ThreadState() {
     thread_state_ = nullptr;
   }
   if (context_) {
+    processor_->ReleaseTraceCounts(context_->trace_counts);
+    context_->trace_counts = nullptr;
     processor_->backend()->DeinitializeBackendContext(context_);
     FreeContext(reinterpret_cast<void*>(context_));
   }

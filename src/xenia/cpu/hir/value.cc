@@ -16,7 +16,9 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/math.h"
+#include "xenia/cpu/cpu_flags.h"
 #include "xenia/cpu/hir/hir_builder.h"
+#include "xenia/cpu/ppc/ppc_estimates.h"
 namespace xe {
 namespace cpu {
 namespace hir {
@@ -230,13 +232,26 @@ void Value::Convert(TypeName target_type, RoundMode round_mode) {
           type = target_type;
           constant.f32 = (float)constant.f64;
           return;
+        // As fctiw and fctid: saturated, with a NaN giving the smallest value
         case INT32_TYPE:
           type = target_type;
-          constant.i32 = (int32_t)constant.f64;
+          if (std::isnan(constant.f64) || constant.f64 <= INT32_MIN) {
+            constant.i32 = INT32_MIN;
+          } else if (constant.f64 >= INT32_MAX) {
+            constant.i32 = INT32_MAX;
+          } else {
+            constant.i32 = (int32_t)constant.f64;
+          }
           return;
         case INT64_TYPE:
           type = target_type;
-          constant.i64 = (int64_t)constant.f64;
+          if (std::isnan(constant.f64) || constant.f64 <= -0x1p63) {
+            constant.i64 = INT64_MIN;
+          } else if (constant.f64 >= 0x1p63) {
+            constant.i64 = INT64_MAX;
+          } else {
+            constant.i64 = (int64_t)constant.f64;
+          }
           return;
         default:
           assert_unhandled_case(target_type);
@@ -625,11 +640,13 @@ void Value::Recip() {
       constant.f32 = 1.0f / constant.f32;
       break;
     case FLOAT64_TYPE:
-      constant.f64 = 1.0f / constant.f64;
+      // fres
+      constant.f64 = ppc::EstimateReciprocalSingle(constant.f64);
       break;
     case VEC128_TYPE:
+      // vrefp
       for (int i = 0; i < 4; i++) {
-        constant.v128.f32[i] = 1.0f / constant.v128.f32[i];
+        constant.v128.u32[i] = ppc::EstimateReciprocal(constant.v128.u32[i]);
       }
       break;
     default:
@@ -870,46 +887,19 @@ void Value::Permute(Value* src1, Value* src2, TypeName type) {
       perm.u8[i * 2] = v * 2;
       perm.u8[i * 2 + 1] = v * 2 + 1;
     }
-#if XE_ARCH_AMD64
-    auto lod = [](const vec128_t& v) {
-      return _mm_loadu_si128((const __m128i*)&v);
-    };
-    auto sto = [](vec128_t& v, __m128i x) {
-      return _mm_storeu_si128((__m128i*)&v, x);
-    };
-
-    __m128i xmm1 = lod(src1->constant.v128);
-    __m128i xmm2 = lod(src2->constant.v128);
-    xmm1 = _mm_shuffle_epi8(xmm1, lod(perm));
-    xmm2 = _mm_shuffle_epi8(xmm2, lod(perm));
-    uint8_t mask = 0;
-    for (int i = 0; i < 8; i++) {
-      if (perm_ctrl.i16[i] == 0) {
-        mask |= 1 << (7 - i);
+    // Shuffle bytes: for each byte in perm, select from src
+    // (equivalent to _mm_shuffle_epi8)
+    auto shuffle_bytes = [](const vec128_t& src, const vec128_t& idx,
+                            vec128_t& out) {
+      for (int i = 0; i < 16; i++) {
+        uint8_t sel = idx.u8[i];
+        out.u8[i] = (sel & 0x80) ? 0 : src.u8[sel & 0xF];
       }
-    }
-
-    vec128_t unp_mask = vec128b(0);
-    for (int i = 0; i < 8; i++) {
-      if (mask & (1 << i)) {
-        unp_mask.u16[i] = 0xFFFF;
-      }
-    }
-
-    sto(constant.v128, _mm_blendv_epi8(xmm1, xmm2, lod(unp_mask)));
-#else
-    auto shuffle_bytes = [](const vec128_t& src,
-                            const vec128_t& control) -> vec128_t {
-      vec128_t out = vec128b(0);
-      for (int i = 0; i < 16; ++i) {
-        uint8_t idx = control.u8[i];
-        out.u8[i] = src.u8[idx & 0x0F];
-      }
-      return out;
     };
 
-    vec128_t xmm1 = shuffle_bytes(src1->constant.v128, perm);
-    vec128_t xmm2 = shuffle_bytes(src2->constant.v128, perm);
+    vec128_t shuf1, shuf2;
+    shuffle_bytes(src1->constant.v128, perm, shuf1);
+    shuffle_bytes(src2->constant.v128, perm, shuf2);
 
     uint8_t mask = 0;
     for (int i = 0; i < 8; i++) {
@@ -918,17 +908,15 @@ void Value::Permute(Value* src1, Value* src2, TypeName type) {
       }
     }
 
-    vec128_t unp_mask = vec128b(0);
+    // Blend the same way the backends do: vpblendw takes its *second* source
+    // where the mask bit is set, so a set bit selects shuf2.
     for (int i = 0; i < 8; i++) {
       if (mask & (1 << i)) {
-        unp_mask.u16[i] = 0xFFFF;
+        constant.v128.u16[i] = shuf2.u16[i];
+      } else {
+        constant.v128.u16[i] = shuf1.u16[i];
       }
     }
-
-    for (int i = 0; i < 16; ++i) {
-      constant.v128.u8[i] = (unp_mask.u8[i] & 0x80) ? xmm2.u8[i] : xmm1.u8[i];
-    }
-#endif
 
   } else {
     assert_unhandled_case(type);
@@ -1825,6 +1813,100 @@ hir::Instr* Value::GetDefSkipAssigns() {
     return def->GetDestDefSkipAssigns();
   } else {
     return nullptr;
+  }
+}
+// Answers no once it has looked at budget values, which bounds the walk where
+// values are shared.
+static bool IsNeverWideNan(const Value* value, int& budget) {
+  if (value->type != FLOAT64_TYPE || --budget < 0) {
+    return false;
+  }
+  if (value->IsConstant()) {
+    const uint64_t bits = value->constant.u64;
+    return (bits & 0x7FFFFFFFFFFFFFFFull) <= 0x7FF0000000000000ull ||
+           !(bits & 0x1FFFFFFFull);
+  }
+  if (value->flags & VALUE_NEVER_WIDE_NAN) {
+    return true;
+  }
+  const Instr* def = const_cast<Value*>(value)->GetDefSkipAssigns();
+  if (!def) {
+    return false;
+  }
+  auto never = [&budget](const Value* operand) {
+    return IsNeverWideNan(operand, budget);
+  };
+  switch (def->GetOpcodeNum()) {
+    case OPCODE_UNPACK_SINGLE:
+      return true;
+    case OPCODE_CONVERT:
+      return def->src1.value->type != FLOAT64_TYPE;
+    case OPCODE_TO_SINGLE:
+      // Under --no_round_to_single the x64 TO_SINGLE is an identity.
+      return (!(def->flags & TO_SINGLE_KEEP_NAN) &&
+              !cvars::no_round_to_single) ||
+             never(def->src1.value);
+    case OPCODE_NEG:
+    case OPCODE_ABS:
+    case OPCODE_SQRT:
+    case OPCODE_RECIP:
+      return never(def->src1.value);
+    case OPCODE_ADD:
+    case OPCODE_SUB:
+    case OPCODE_MUL:
+    case OPCODE_DIV:
+      return never(def->src1.value) && never(def->src2.value);
+    case OPCODE_MUL_ADD:
+    case OPCODE_MUL_SUB:
+      return never(def->src1.value) && never(def->src2.value) &&
+             never(def->src3.value);
+    case OPCODE_SELECT:
+      return never(def->src2.value) && never(def->src3.value);
+    default:
+      return false;
+  }
+}
+bool Value::IsNeverWideNan() const {
+  int budget = 64;
+  return xe::cpu::hir::IsNeverWideNan(this, budget);
+}
+bool Value::IsInSingleRange(int depth) const {
+  if (type != FLOAT64_TYPE) {
+    return false;
+  }
+  if (IsConstant()) {
+    const uint64_t magnitude = constant.u64 & 0x7FFFFFFFFFFFFFFFull;
+    return !magnitude ||
+           (magnitude >= 0x36A0000000000000ull &&
+            magnitude < 0x47F0000000000000ull) ||
+           magnitude >= 0x7FF0000000000000ull;
+  }
+  if (flags & VALUE_IN_SINGLE_RANGE) {
+    return true;
+  }
+  const Instr* def_instr = const_cast<Value*>(this)->GetDefSkipAssigns();
+  if (!def_instr || depth <= 0) {
+    return false;
+  }
+  auto in_range = [depth](const Value* value) {
+    return value && value->IsInSingleRange(depth - 1);
+  };
+  switch (def_instr->GetOpcodeNum()) {
+    case OPCODE_TO_SINGLE:
+      // Under --no_round_to_single the x64 TO_SINGLE is an identity.
+      return !cvars::no_round_to_single;
+    case OPCODE_UNPACK_SINGLE:
+      return true;
+    case OPCODE_CONVERT:
+      return def_instr->src1.value &&
+             def_instr->src1.value->type == FLOAT32_TYPE;
+    case OPCODE_SELECT:
+      return in_range(def_instr->src2.value) && in_range(def_instr->src3.value);
+    case OPCODE_NEG:
+    case OPCODE_ABS:
+      return in_range(def_instr->src1.value);
+    default:
+      return false;
   }
 }
 hir::Instr* Value::GetDefTunnelMovs(unsigned int* tunnel_flags) {

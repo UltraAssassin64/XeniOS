@@ -13,6 +13,7 @@
 
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/threading.h"
 #include "xenia/cpu/backend/a64/a64_backend.h"
@@ -29,6 +30,11 @@
 DECLARE_bool(emit_mmio_aware_stores_for_recorded_exception_addresses);
 DECLARE_bool(emit_inline_mmio_checks);
 DECLARE_bool(release_core_in_spin_waits);
+
+DEFINE_bool(inline_loadclock, false,
+            "Directly read cached guest clock without calling the LoadClock "
+            "method (it gets repeatedly updated by calls from other threads)",
+            "CPU");
 
 namespace xe {
 namespace cpu {
@@ -57,15 +63,19 @@ static bool IsPossibleMMIOInstruction(A64Emitter& e, const hir::Instr* i) {
 // ============================================================================
 // OPCODE_DELAY_EXECUTION
 // ============================================================================
-// db16cyc (or r31,r31,r31) is a hint the host does not honour (yield is a
-// no-op on Apple cores), so a guest spin-wait built on it holds a host core for
-// as long as it waits, taken from the thread it waits for (Spider-Man: Edge of
-// Time polls the GPU ring buffer this way, one core at 99%). As in XeniOS
-// 9ae719d98, the kDb16cycReleaseAfter-th of consecutive delays less than
-// kDb16cycGapNs apart releases the core for kSpinWaitReleaseNs.
+// A spin loop releases the core for kSpinWaitReleaseNs:
+// - a db16cyc loop on its kDb16cycReleaseAfter-th consecutive delay, delays
+//   more than kDb16cycGapNs apart restarting the count;
+// - a loop SpinWaitInjectionPass tagged after kSpinWaitReleaseAfter
+//   iterations that averaged under kSpinWaitMaxIterationNs each, then every
+//   kSpinWaitReleaseAgainAfter iterations for as long as it keeps spinning
+//   that fast.
 static constexpr uint64_t kSpinWaitReleaseNs = 60000;
 static constexpr uint32_t kDb16cycReleaseAfter = 2;
 static constexpr uint64_t kDb16cycGapNs = 1000;
+static constexpr uint32_t kSpinWaitReleaseAfter = 100000;
+static constexpr uint32_t kSpinWaitReleaseAgainAfter = 64;
+static constexpr uint64_t kSpinWaitMaxIterationNs = 1000;
 
 // The generated code reads CNTVCT_EL0, which counts at CNTFRQ_EL0.
 static uint64_t SpinWaitTimerFrequency() {
@@ -74,16 +84,70 @@ static uint64_t SpinWaitTimerFrequency() {
 }
 
 static void SpinWaitRelease(void* raw_context) {
+  if (backend::spin_wait_release_handler) {
+    backend::spin_wait_release_handler(raw_context, kSpinWaitReleaseNs);
+    return;
+  }
   xe::threading::NanoSleep(int64_t(kSpinWaitReleaseNs));
+}
+
+// The iteration count is shared by every tagged loop on the thread, so a trip
+// from another loop than the last restarts it.
+static void InjectedSpinWaitTrip(void* raw_context, uint64_t loop_address) {
+  auto* context = reinterpret_cast<ppc::PPCContext*>(raw_context);
+  auto* bctx = static_cast<A64Backend*>(context->processor->backend())
+                   ->BackendContextForGuestContext(raw_context);
+  uint64_t now = Clock::host_tick_count_raw();
+  const uint32_t loop = uint32_t(loop_address);
+  if (loop != bctx->spin_wait_loop) {
+    bctx->spin_wait_loop = loop;
+    bctx->spin_wait_released = 0;
+    bctx->spin_wait_iterations = 0;
+    bctx->spin_wait_start_tick = now;
+    return;
+  }
+  const uint64_t iterations = bctx->spin_wait_released
+                                  ? kSpinWaitReleaseAgainAfter
+                                  : kSpinWaitReleaseAfter;
+  const uint64_t budget_ticks = iterations * kSpinWaitMaxIterationNs *
+                                SpinWaitTimerFrequency() / 1000000000ull;
+  if (now - bctx->spin_wait_start_tick <= budget_ticks) {
+    if (!bctx->spin_wait_released) {
+      XELOGD("SpinWait: releasing the core from guest loop {:08X}", loop);
+    }
+    SpinWaitRelease(raw_context);
+    bctx->spin_wait_released = 1;
+    bctx->spin_wait_iterations =
+        kSpinWaitReleaseAfter - kSpinWaitReleaseAgainAfter;
+    now = Clock::host_tick_count_raw();
+  } else {
+    bctx->spin_wait_released = 0;
+    bctx->spin_wait_iterations = 0;
+  }
+  bctx->spin_wait_start_tick = now;
 }
 
 struct DELAY_EXECUTION
     : Sequence<DELAY_EXECUTION, I<OPCODE_DELAY_EXECUTION, VoidOp>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    if (i.instr->flags & hir::DELAY_EXECUTION_INJECTED) {
+      EmitInjectedSpinCheck(e, i);
+      return;
+    }
+    // db16cyc throttles a guest spin loop. yield is the literal translation
+    // but NOPs on Cortex-X/A7xx, so the sled cost nothing; isb is the usual
+    // stand-in - a pipeline flush with no guest-observable effect. Coalesce
+    // consecutive barriers so a long sled stays one instruction.
+    constexpr uint32_t kIsbSy = 0xD5033FDFu;
+    if (e.getSize() >= sizeof(uint32_t) &&
+        *reinterpret_cast<const uint32_t*>(e.getCurr() - sizeof(uint32_t)) ==
+            kIsbSy) {
+      return;
+    }
     if (cvars::release_core_in_spin_waits) {
       EmitDb16cycCount(e);
     }
-    e.yield();
+    e.isb(Xbyak_aarch64::SY);
   }
 
   // Counts consecutive delays, releasing the core on the
@@ -118,6 +182,29 @@ struct DELAY_EXECUTION
     e.str(e.w16, ptr(e.GetBackendCtxReg(), count_offset));
     e.L(done);
   }
+
+  // Counts iterations of a loop SpinWaitInjectionPass tagged, with the loop's
+  // guest address in src1.offset.
+  static void EmitInjectedSpinCheck(A64Emitter& e, const EmitArgType& i) {
+    const int32_t iterations_offset =
+        static_cast<int32_t>(offsetof(A64BackendContext, spin_wait_iterations));
+    const uint32_t loop_address = uint32_t(i.instr->src1.offset);
+    auto& done = e.NewCachedLabel();
+    auto& trip = e.AddToTail(
+        [loop_address, &done](A64Emitter& e, Xbyak_aarch64::Label&) {
+          // x1 passes through the thunk as the helper's second argument.
+          e.mov(e.w1, uint64_t(loop_address));
+          e.CallNativeSafe(reinterpret_cast<void*>(InjectedSpinWaitTrip));
+          e.b(done);
+        });
+    e.ldr(e.w16, ptr(e.GetBackendCtxReg(), iterations_offset));
+    e.add(e.w16, e.w16, 1);
+    e.str(e.w16, ptr(e.GetBackendCtxReg(), iterations_offset));
+    e.mov(e.w17, uint64_t(kSpinWaitReleaseAfter));
+    e.cmp(e.w16, e.w17);
+    e.b(HS, trip);
+    e.L(done);
+  }
 };
 EMITTER_OPCODE_TABLE(OPCODE_DELAY_EXECUTION, DELAY_EXECUTION);
 
@@ -131,6 +218,16 @@ struct MEMORY_BARRIER
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MEMORY_BARRIER, MEMORY_BARRIER);
+
+// ============================================================================
+// OPCODE_LOAD_BARRIER
+// ============================================================================
+struct LOAD_BARRIER : Sequence<LOAD_BARRIER, I<OPCODE_LOAD_BARRIER, VoidOp>> {
+  static void Emit(A64Emitter& e, const EmitArgType& i) {
+    e.dmb(Xbyak_aarch64::ISHLD);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_LOAD_BARRIER, LOAD_BARRIER);
 
 // ============================================================================
 // OPCODE_CACHE_CONTROL
@@ -154,8 +251,7 @@ struct CACHE_CONTROL
       default:
         return;
     }
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x0, e.GetMembaseReg(), addr);
+    ComputeGuestHostAddress(e, e.x0, i.src1, 1, false);
     size_t cache_line_size = i.src2.value;
     if (is_clflush) {
       // dc civac, x0
@@ -187,7 +283,11 @@ static void MMIOAwareStore(void* _ctx, unsigned int guestaddr, T value) {
   if (swap) {
     value = xe::byte_swap(value);
   }
-  if (guestaddr >= 0xE0000000) {
+  // Mirrors PhysicalHeap::Initialize: the 0xE0000000 alias only carries the
+  // 4 KB host offset when the host allocation granularity is coarser than a
+  // guest page and the view had to be mapped without it.
+  if (guestaddr >= 0xE0000000 &&
+      xe::memory::allocation_granularity() > 0x1000) {
     guestaddr += 0x1000;
   }
   auto ctx = reinterpret_cast<ppc::PPCContext*>(_ctx);
@@ -203,7 +303,11 @@ static void MMIOAwareStore(void* _ctx, unsigned int guestaddr, T value) {
 template <typename T, bool swap>
 static T MMIOAwareLoad(void* _ctx, unsigned int guestaddr) {
   T value;
-  if (guestaddr >= 0xE0000000) {
+  // Mirrors PhysicalHeap::Initialize: the 0xE0000000 alias only carries the
+  // 4 KB host offset when the host allocation granularity is coarser than a
+  // guest page and the view had to be mapped without it.
+  if (guestaddr >= 0xE0000000 &&
+      xe::memory::allocation_granularity() > 0x1000) {
     guestaddr += 0x1000;
   }
   auto ctx = reinterpret_cast<ppc::PPCContext*>(_ctx);
@@ -214,9 +318,325 @@ static T MMIOAwareLoad(void* _ctx, unsigned int guestaddr) {
       value = xe::byte_swap(value);
     }
   } else {
+    // Handlers return what a byte-swapping load reads so a load without the
+    // swap reverses it, matching the exception path.
     value = gaddr->read(nullptr, gaddr->callback_context, guestaddr);
+    if (!swap) {
+      value = xe::byte_swap(value);
+    }
   }
   return value;
+}
+
+// MMIO is the top 4 MiB of guest space: top ten address bits 0111111111.
+static void EmitMmioRangeTest(A64Emitter& e,
+                              Xbyak_aarch64::Label& normal_access) {
+  e.lsr(e.w0, e.w17, 22);
+  e.cmp(e.w0, 0x1FFu);
+  e.b_near(Xbyak_aarch64::NE, normal_access);
+}
+
+struct GuestAddress {
+  const I64Op& base;
+  const I64Op* displacement;  // nullptr for the plain forms.
+};
+
+template <typename Fn>
+static void EmitAccess(A64Emitter& e, const GuestAddress& addr, uint32_t size,
+                       bool is_write, Fn&& emit_access) {
+  if (addr.displacement) {
+    EmitGuestMemAccessOffset(e, addr.base, *addr.displacement, size, is_write,
+                             emit_access);
+  } else {
+    EmitGuestMemAccess(e, addr.base, size, is_write, emit_access);
+  }
+}
+
+static XReg ComputeTraceAddress(A64Emitter& e, const GuestAddress& addr) {
+  return addr.displacement
+             ? ComputeMemoryAddressOffset(e, addr.base, *addr.displacement)
+             : ComputeMemoryAddress(e, addr.base);
+}
+
+template <typename Op>
+static void MoveToW(A64Emitter& e, const WReg& dst, const Op& op) {
+  if (op.is_constant) {
+    e.mov(dst, static_cast<uint64_t>(static_cast<uint32_t>(op.constant())));
+  } else {
+    e.mov(dst, WReg(op.reg().getIdx()));
+  }
+}
+
+// dst = the 32-bit guest address. A constant displacement goes through w0.
+static void MoveGuestAddressToW(A64Emitter& e, const WReg& dst,
+                                const GuestAddress& addr) {
+  MoveToW(e, dst, addr.base);
+  if (!addr.displacement) {
+    return;
+  }
+  const I64Op& displacement = *addr.displacement;
+  if (displacement.is_constant) {
+    const uint32_t imm = static_cast<uint32_t>(displacement.constant());
+    if (imm != 0) {
+      e.mov(e.w0, static_cast<uint64_t>(imm));
+      e.add(dst, dst, e.w0);
+    }
+  } else {
+    e.add(dst, dst, WReg(displacement.reg().getIdx()));
+  }
+}
+
+static void* MmioAwareLoad32(const hir::Instr* instr) {
+  return (instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP)
+             ? (void*)&MMIOAwareLoad<uint32_t, true>
+             : (void*)&MMIOAwareLoad<uint32_t, false>;
+}
+static void* MmioAwareStore32(const hir::Instr* instr) {
+  return (instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP)
+             ? (void*)&MMIOAwareStore<uint32_t, true>
+             : (void*)&MMIOAwareStore<uint32_t, false>;
+}
+
+template <typename MmioFn, typename AccessFn>
+static void EmitInlineMmioCheck(A64Emitter& e, MmioFn&& emit_mmio,
+                                AccessFn&& emit_access) {
+  auto& normal_access = e.NewCachedLabel();
+  auto& done = e.NewCachedLabel();
+  EmitMmioRangeTest(e, normal_access);
+  emit_mmio();
+  e.b(done);
+  e.L(normal_access);
+  emit_access();
+  e.L(done);
+}
+
+template <typename T, typename SrcOp, typename ScratchReg, typename ConstantFn,
+          typename SwapFn, typename StoreFn>
+static void EmitStoreScalar(A64Emitter& e, const hir::Instr* instr,
+                            const SrcOp& src, const ScratchReg& scratch,
+                            ConstantFn&& constant_bits,
+                            SwapFn&& swap_into_scratch, StoreFn&& store) {
+  const bool swap = (instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) != 0;
+  if (src.is_constant) {
+    const T value = constant_bits();
+    e.mov(scratch, static_cast<uint64_t>(swap ? xe::byte_swap(value) : value));
+    store(scratch);
+  } else if (swap) {
+    swap_into_scratch();
+    store(scratch);
+  } else {
+    store(src);
+  }
+}
+
+// ============================================================================
+// Load and store bodies shared by the plain and the *_OFFSET sequences
+// ============================================================================
+static void EmitLoadI8(A64Emitter& e, const WReg& dest,
+                       const GuestAddress& addr) {
+  EmitAccess(e, addr, 1, false, [&](const auto& adr) { e.ldrb(dest, adr); });
+  if (IsTracingData()) {
+    auto trace_addr = ComputeTraceAddress(e, addr);
+    e.mov(e.w2, dest);
+    e.mov(e.w1, WReg(trace_addr.getIdx()));
+    e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI8));
+  }
+}
+
+static void EmitLoadI16(A64Emitter& e, const hir::Instr* instr,
+                        const WReg& dest, const GuestAddress& addr) {
+  EmitAccess(e, addr, 2, false, [&](const auto& adr) { e.ldrh(dest, adr); });
+  if (instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
+    e.rev16(dest, dest);
+  }
+  if (IsTracingData()) {
+    auto trace_addr = ComputeTraceAddress(e, addr);
+    e.mov(e.w2, dest);
+    e.mov(e.w1, WReg(trace_addr.getIdx()));
+    e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI16));
+  }
+}
+
+static void EmitLoadI32(A64Emitter& e, const hir::Instr* instr,
+                        const WReg& dest, const GuestAddress& addr) {
+  void* mmio_fn = MmioAwareLoad32(instr);
+  if (IsPossibleMMIOInstruction(e, instr)) {
+    MoveGuestAddressToW(e, e.w1, addr);
+    e.CallNativeSafe(mmio_fn);
+    e.mov(dest, e.w0);
+    return;
+  }
+  auto load = [&] {
+    EmitAccess(e, addr, 4, false, [&](const auto& adr) { e.ldr(dest, adr); });
+    if (instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
+      e.rev(dest, dest);
+    }
+  };
+  if (cvars::emit_inline_mmio_checks && !IsTracingData()) {
+    MoveGuestAddressToW(e, e.w17, addr);
+    EmitInlineMmioCheck(
+        e,
+        [&] {
+          e.mov(e.w1, e.w17);
+          e.CallNativeSafe(mmio_fn);
+          e.mov(dest, e.w0);
+        },
+        load);
+  } else {
+    load();
+    if (IsTracingData()) {
+      auto trace_addr = ComputeTraceAddress(e, addr);
+      e.mov(e.w2, dest);
+      e.mov(e.w1, WReg(trace_addr.getIdx()));
+      e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI32));
+    }
+  }
+}
+
+static void EmitLoadI64(A64Emitter& e, const hir::Instr* instr,
+                        const XReg& dest, const GuestAddress& addr) {
+  EmitAccess(e, addr, 8, false, [&](const auto& adr) { e.ldr(dest, adr); });
+  if (instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
+    e.rev(dest, dest);
+  }
+  if (IsTracingData()) {
+    auto trace_addr = ComputeTraceAddress(e, addr);
+    e.mov(e.x2, dest);
+    e.mov(e.w1, WReg(trace_addr.getIdx()));
+    e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI64));
+  }
+}
+
+static void EmitStoreI8(A64Emitter& e, const GuestAddress& addr,
+                        const I8Op& value) {
+  EmitAccess(e, addr, 1, true, [&](const auto& adr) {
+    if (value.is_constant) {
+      e.mov(e.w17, static_cast<uint64_t>(value.constant() & 0xFF));
+      e.strb(e.w17, adr);
+    } else {
+      e.strb(value, adr);
+    }
+  });
+  if (IsTracingData()) {
+    auto trace_addr = ComputeTraceAddress(e, addr);
+    e.ldrb(e.w2, ptr(e.GetMembaseReg(), trace_addr));
+    e.mov(e.w1, WReg(trace_addr.getIdx()));
+    e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI8));
+  }
+}
+
+static void EmitStoreI16(A64Emitter& e, const hir::Instr* instr,
+                         const GuestAddress& addr, const I16Op& value) {
+  EmitAccess(e, addr, 2, true, [&](const auto& adr) {
+    EmitStoreScalar<uint16_t>(
+        e, instr, value, e.w17,
+        [&] { return static_cast<uint16_t>(value.constant()); },
+        [&] { e.rev16(e.w17, value); },
+        [&](const auto& reg) { e.strh(reg, adr); });
+  });
+  if (IsTracingData()) {
+    auto trace_addr = ComputeTraceAddress(e, addr);
+    e.ldrh(e.w2, ptr(e.GetMembaseReg(), trace_addr));
+    e.mov(e.w1, WReg(trace_addr.getIdx()));
+    e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI16));
+  }
+}
+
+static void EmitStoreI32(A64Emitter& e, const hir::Instr* instr,
+                         const GuestAddress& addr, const I32Op& value) {
+  void* mmio_fn = MmioAwareStore32(instr);
+  if (IsPossibleMMIOInstruction(e, instr)) {
+    MoveGuestAddressToW(e, e.w1, addr);
+    MoveToW(e, e.w2, value);
+    e.CallNativeSafe(mmio_fn);
+    return;
+  }
+  auto store = [&] {
+    EmitAccess(e, addr, 4, true, [&](const auto& adr) {
+      EmitStoreScalar<uint32_t>(
+          e, instr, value, e.w17,
+          [&] { return static_cast<uint32_t>(value.constant()); },
+          [&] { e.rev(e.w17, value); },
+          [&](const auto& reg) { e.str(reg, adr); });
+    });
+  };
+  if (cvars::emit_inline_mmio_checks && !IsTracingData()) {
+    MoveGuestAddressToW(e, e.w17, addr);
+    EmitInlineMmioCheck(
+        e,
+        [&] {
+          // The value goes to w2 before w1 in case it lives in w1.
+          MoveToW(e, e.w2, value);
+          e.mov(e.w1, e.w17);
+          e.CallNativeSafe(mmio_fn);
+        },
+        store);
+  } else {
+    store();
+    if (IsTracingData()) {
+      auto trace_addr = ComputeTraceAddress(e, addr);
+      e.ldr(e.w2, ptr(e.GetMembaseReg(), trace_addr));
+      e.mov(e.w1, WReg(trace_addr.getIdx()));
+      e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI32));
+    }
+  }
+}
+
+static void EmitStoreI64(A64Emitter& e, const hir::Instr* instr,
+                         const GuestAddress& addr, const I64Op& value) {
+  EmitAccess(e, addr, 8, true, [&](const auto& adr) {
+    EmitStoreScalar<uint64_t>(
+        e, instr, value, e.x17,
+        [&] { return static_cast<uint64_t>(value.constant()); },
+        [&] { e.rev(e.x17, value); },
+        [&](const auto& reg) { e.str(reg, adr); });
+  });
+  if (IsTracingData()) {
+    auto trace_addr = ComputeTraceAddress(e, addr);
+    e.ldr(e.x2, ptr(e.GetMembaseReg(), trace_addr));
+    e.mov(e.w1, WReg(trace_addr.getIdx()));
+    e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI64));
+  }
+}
+
+static void EmitStoreF32(A64Emitter& e, const hir::Instr* instr,
+                         const GuestAddress& addr, const F32Op& value) {
+  EmitAccess(e, addr, 4, true, [&](const auto& adr) {
+    EmitStoreScalar<uint32_t>(
+        e, instr, value, e.w17,
+        [&] { return static_cast<uint32_t>(value.value->constant.i32); },
+        [&] {
+          e.fmov(e.w17, value);
+          e.rev(e.w17, e.w17);
+        },
+        [&](const auto& reg) { e.str(reg, adr); });
+  });
+  if (IsTracingData()) {
+    auto trace_addr = ComputeTraceAddress(e, addr);
+    e.ldr(e.s0, ptr(e.GetMembaseReg(), trace_addr));
+    e.mov(e.w1, WReg(trace_addr.getIdx()));
+    e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreF32));
+  }
+}
+
+static void EmitStoreF64(A64Emitter& e, const hir::Instr* instr,
+                         const GuestAddress& addr, const F64Op& value) {
+  EmitAccess(e, addr, 8, true, [&](const auto& adr) {
+    EmitStoreScalar<uint64_t>(
+        e, instr, value, e.x17,
+        [&] { return static_cast<uint64_t>(value.value->constant.i64); },
+        [&] {
+          e.fmov(e.x17, value);
+          e.rev(e.x17, e.x17);
+        },
+        [&](const auto& reg) { e.str(reg, adr); });
+  });
+  if (IsTracingData()) {
+    auto trace_addr = ComputeTraceAddress(e, addr);
+    e.ldr(e.d0, ptr(e.GetMembaseReg(), trace_addr));
+    e.mov(e.w1, WReg(trace_addr.getIdx()));
+    e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreF64));
+  }
 }
 
 // ============================================================================
@@ -224,123 +644,37 @@ static T MMIOAwareLoad(void* _ctx, unsigned int guestaddr) {
 // ============================================================================
 struct LOAD_I8 : Sequence<LOAD_I8, I<OPCODE_LOAD, I8Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.ldrb(i.dest, ptr(e.GetMembaseReg(), addr));
-    if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
-      e.mov(e.w2, i.dest);
-      e.mov(e.w1, WReg(addr.getIdx()));
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI8));
-    }
+    EmitLoadI8(e, i.dest, {i.src1, nullptr});
   }
 };
 struct LOAD_I16 : Sequence<LOAD_I16, I<OPCODE_LOAD, I16Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.ldrh(i.dest, ptr(e.GetMembaseReg(), addr));
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      e.rev16(i.dest, i.dest);
-    }
-    if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
-      e.mov(e.w2, i.dest);
-      e.mov(e.w1, WReg(addr.getIdx()));
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI16));
-    }
+    EmitLoadI16(e, i.instr, i.dest, {i.src1, nullptr});
   }
 };
 struct LOAD_I32 : Sequence<LOAD_I32, I<OPCODE_LOAD, I32Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (IsPossibleMMIOInstruction(e, i.instr)) {
-      void* mmio_fn = (void*)&MMIOAwareLoad<uint32_t, false>;
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        mmio_fn = (void*)&MMIOAwareLoad<uint32_t, true>;
-      }
-      if (i.src1.is_constant) {
-        e.mov(e.w1,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src1.constant())));
-      } else {
-        e.mov(e.w1, WReg(i.src1.reg().getIdx()));
-      }
-      e.CallNativeSafe(mmio_fn);
-      e.mov(i.dest, e.w0);
-      return;
-    }
-    if (cvars::emit_inline_mmio_checks && !IsTracingData()) {
-      if (i.src1.is_constant) {
-        e.mov(e.w17,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src1.constant())));
-      } else {
-        e.mov(e.w17, WReg(i.src1.reg().getIdx()));
-      }
-      auto& normal_access = e.NewCachedLabel();
-      auto& done = e.NewCachedLabel();
-      e.mov(e.w0, 0x7FC00000u);
-      e.cmp(e.w17, e.w0);
-      e.b(LO, normal_access);
-      e.mov(e.w0, 0x7FFFFFFFu);
-      e.cmp(e.w17, e.w0);
-      e.b(HI, normal_access);
-      // MMIO path
-      void* mmio_fn = (void*)&MMIOAwareLoad<uint32_t, false>;
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        mmio_fn = (void*)&MMIOAwareLoad<uint32_t, true>;
-      }
-      e.mov(e.w1, e.w17);
-      e.CallNativeSafe(mmio_fn);
-      e.mov(i.dest, e.w0);
-      e.b(done);
-      e.L(normal_access);
-      {
-        auto addr = ComputeMemoryAddress(e, i.src1);
-        e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
-        if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-          e.rev(i.dest, i.dest);
-        }
-      }
-      e.L(done);
-    } else {
-      auto addr = ComputeMemoryAddress(e, i.src1);
-      e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        e.rev(i.dest, i.dest);
-      }
-      if (IsTracingData()) {
-        addr = ComputeMemoryAddress(e, i.src1);
-        e.mov(e.w2, i.dest);
-        e.mov(e.w1, WReg(addr.getIdx()));
-        e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI32));
-      }
-    }
+    EmitLoadI32(e, i.instr, i.dest, {i.src1, nullptr});
   }
 };
 struct LOAD_I64 : Sequence<LOAD_I64, I<OPCODE_LOAD, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      e.rev(i.dest, i.dest);
-    }
-    if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
-      e.mov(e.x2, i.dest);
-      e.mov(e.w1, WReg(addr.getIdx()));
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI64));
-    }
+    EmitLoadI64(e, i.instr, i.dest, {i.src1, nullptr});
   }
 };
 struct LOAD_F32 : Sequence<LOAD_F32, I<OPCODE_LOAD, F32Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      e.ldr(e.w0, ptr(e.GetMembaseReg(), addr));
-      e.rev(e.w0, e.w0);
-      e.fmov(i.dest, e.w0);
-    } else {
-      e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
-    }
+    EmitGuestMemAccess(e, i.src1, 4, false, [&](const auto& adr) {
+      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
+        e.ldr(e.w0, adr);
+        e.rev(e.w0, e.w0);
+        e.fmov(i.dest, e.w0);
+      } else {
+        e.ldr(i.dest, adr);
+      }
+    });
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
+      auto addr = ComputeMemoryAddress(e, i.src1);
       e.mov(VReg(0).b16, VReg(i.dest.reg().getIdx()).b16);
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadF32));
@@ -349,16 +683,17 @@ struct LOAD_F32 : Sequence<LOAD_F32, I<OPCODE_LOAD, F32Op, I64Op>> {
 };
 struct LOAD_F64 : Sequence<LOAD_F64, I<OPCODE_LOAD, F64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      e.ldr(e.x0, ptr(e.GetMembaseReg(), addr));
-      e.rev(e.x0, e.x0);
-      e.fmov(i.dest, e.x0);
-    } else {
-      e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
-    }
+    EmitGuestMemAccess(e, i.src1, 8, false, [&](const auto& adr) {
+      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
+        e.ldr(e.x0, adr);
+        e.rev(e.x0, e.x0);
+        e.fmov(i.dest, e.x0);
+      } else {
+        e.ldr(i.dest, adr);
+      }
+    });
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
+      auto addr = ComputeMemoryAddress(e, i.src1);
       e.mov(VReg(0).b16, VReg(i.dest.reg().getIdx()).b16);
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadF64));
@@ -367,15 +702,15 @@ struct LOAD_F64 : Sequence<LOAD_F64, I<OPCODE_LOAD, F64Op, I64Op>> {
 };
 struct LOAD_V128 : Sequence<LOAD_V128, I<OPCODE_LOAD, V128Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
+    EmitGuestMemAccess(e, i.src1, 16, false,
+                       [&](const auto& adr) { e.ldr(i.dest, adr); });
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       // Reverse bytes within each 32-bit word (PPC BE -> ARM64 LE).
       auto idx = i.dest.reg().getIdx();
       e.rev32(VReg16B(idx), VReg16B(idx));
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
+      auto addr = ComputeMemoryAddress(e, i.src1);
       e.add(e.x2, e.GetMembaseReg(), addr);
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadV128));
@@ -390,262 +725,45 @@ EMITTER_OPCODE_TABLE(OPCODE_LOAD, LOAD_I8, LOAD_I16, LOAD_I32, LOAD_I64,
 // ============================================================================
 struct STORE_I8 : Sequence<STORE_I8, I<OPCODE_STORE, VoidOp, I64Op, I8Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    if (i.src2.is_constant) {
-      e.mov(e.w17, static_cast<uint64_t>(i.src2.constant() & 0xFF));
-      e.strb(e.w17, ptr(e.GetMembaseReg(), addr));
-    } else {
-      e.strb(i.src2, ptr(e.GetMembaseReg(), addr));
-    }
-    if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
-      e.ldrb(e.w2, ptr(e.GetMembaseReg(), addr));
-      e.mov(e.w1, WReg(addr.getIdx()));
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI8));
-    }
+    EmitStoreI8(e, {i.src1, nullptr}, i.src2);
   }
 };
 struct STORE_I16 : Sequence<STORE_I16, I<OPCODE_STORE, VoidOp, I64Op, I16Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      if (i.src2.is_constant) {
-        uint16_t val = xe::byte_swap(static_cast<uint16_t>(i.src2.constant()));
-        e.mov(e.w17, static_cast<uint64_t>(val));
-      } else {
-        e.rev16(e.w17, i.src2);
-      }
-      e.strh(e.w17, ptr(e.GetMembaseReg(), addr));
-    } else {
-      if (i.src2.is_constant) {
-        e.mov(e.w17, static_cast<uint64_t>(i.src2.constant() & 0xFFFF));
-        e.strh(e.w17, ptr(e.GetMembaseReg(), addr));
-      } else {
-        e.strh(i.src2, ptr(e.GetMembaseReg(), addr));
-      }
-    }
-    if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
-      e.ldrh(e.w2, ptr(e.GetMembaseReg(), addr));
-      e.mov(e.w1, WReg(addr.getIdx()));
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI16));
-    }
+    EmitStoreI16(e, i.instr, {i.src1, nullptr}, i.src2);
   }
 };
 struct STORE_I32 : Sequence<STORE_I32, I<OPCODE_STORE, VoidOp, I64Op, I32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (IsPossibleMMIOInstruction(e, i.instr)) {
-      void* mmio_fn = (void*)&MMIOAwareStore<uint32_t, false>;
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        mmio_fn = (void*)&MMIOAwareStore<uint32_t, true>;
-      }
-      if (i.src1.is_constant) {
-        e.mov(e.w1,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src1.constant())));
-      } else {
-        e.mov(e.w1, WReg(i.src1.reg().getIdx()));
-      }
-      if (i.src2.is_constant) {
-        e.mov(e.w2,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src2.constant())));
-      } else {
-        e.mov(e.w2, i.src2);
-      }
-      e.CallNativeSafe(mmio_fn);
-      return;
-    }
-    if (cvars::emit_inline_mmio_checks && !IsTracingData()) {
-      if (i.src1.is_constant) {
-        e.mov(e.w17,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src1.constant())));
-      } else {
-        e.mov(e.w17, WReg(i.src1.reg().getIdx()));
-      }
-      auto& normal_access = e.NewCachedLabel();
-      auto& done = e.NewCachedLabel();
-      e.mov(e.w0, 0x7FC00000u);
-      e.cmp(e.w17, e.w0);
-      e.b(LO, normal_access);
-      e.mov(e.w0, 0x7FFFFFFFu);
-      e.cmp(e.w17, e.w0);
-      e.b(HI, normal_access);
-      // MMIO path — copy value to w2 before w1 in case src2 is in w1
-      void* mmio_fn = (void*)&MMIOAwareStore<uint32_t, false>;
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        mmio_fn = (void*)&MMIOAwareStore<uint32_t, true>;
-      }
-      if (i.src2.is_constant) {
-        e.mov(e.w2,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src2.constant())));
-      } else {
-        e.mov(e.w2, i.src2);
-      }
-      e.mov(e.w1, e.w17);
-      e.CallNativeSafe(mmio_fn);
-      e.b(done);
-      e.L(normal_access);
-      {
-        auto addr = ComputeMemoryAddress(e, i.src1);
-        if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-          if (i.src2.is_constant) {
-            uint32_t val =
-                xe::byte_swap(static_cast<uint32_t>(i.src2.constant()));
-            e.mov(e.w17, static_cast<uint64_t>(val));
-          } else {
-            e.rev(e.w17, i.src2);
-          }
-          e.str(e.w17, ptr(e.GetMembaseReg(), addr));
-        } else {
-          if (i.src2.is_constant) {
-            e.mov(e.w17, static_cast<uint64_t>(
-                             static_cast<uint32_t>(i.src2.constant())));
-            e.str(e.w17, ptr(e.GetMembaseReg(), addr));
-          } else {
-            e.str(i.src2, ptr(e.GetMembaseReg(), addr));
-          }
-        }
-      }
-      e.L(done);
-    } else {
-      auto addr = ComputeMemoryAddress(e, i.src1);
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        if (i.src2.is_constant) {
-          uint32_t val =
-              xe::byte_swap(static_cast<uint32_t>(i.src2.constant()));
-          e.mov(e.w17, static_cast<uint64_t>(val));
-        } else {
-          e.rev(e.w17, i.src2);
-        }
-        e.str(e.w17, ptr(e.GetMembaseReg(), addr));
-      } else {
-        if (i.src2.is_constant) {
-          e.mov(e.w17, static_cast<uint64_t>(
-                           static_cast<uint32_t>(i.src2.constant())));
-          e.str(e.w17, ptr(e.GetMembaseReg(), addr));
-        } else {
-          e.str(i.src2, ptr(e.GetMembaseReg(), addr));
-        }
-      }
-      if (IsTracingData()) {
-        addr = ComputeMemoryAddress(e, i.src1);
-        e.ldr(e.w2, ptr(e.GetMembaseReg(), addr));
-        e.mov(e.w1, WReg(addr.getIdx()));
-        e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI32));
-      }
-    }
+    EmitStoreI32(e, i.instr, {i.src1, nullptr}, i.src2);
   }
 };
 struct STORE_I64 : Sequence<STORE_I64, I<OPCODE_STORE, VoidOp, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      if (i.src2.is_constant) {
-        uint64_t val = xe::byte_swap(static_cast<uint64_t>(i.src2.constant()));
-        e.mov(e.x17, val);
-      } else {
-        e.rev(e.x17, i.src2);
-      }
-      e.str(e.x17, ptr(e.GetMembaseReg(), addr));
-    } else {
-      if (i.src2.is_constant) {
-        e.mov(e.x17, static_cast<uint64_t>(i.src2.constant()));
-        e.str(e.x17, ptr(e.GetMembaseReg(), addr));
-      } else {
-        e.str(i.src2, ptr(e.GetMembaseReg(), addr));
-      }
-    }
-    if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
-      e.ldr(e.x2, ptr(e.GetMembaseReg(), addr));
-      e.mov(e.w1, WReg(addr.getIdx()));
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI64));
-    }
+    EmitStoreI64(e, i.instr, {i.src1, nullptr}, i.src2);
   }
 };
 struct STORE_F32 : Sequence<STORE_F32, I<OPCODE_STORE, VoidOp, I64Op, F32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      if (i.src2.is_constant) {
-        uint32_t val =
-            xe::byte_swap(static_cast<uint32_t>(i.src2.value->constant.i32));
-        e.mov(e.w17, static_cast<uint64_t>(val));
-      } else {
-        e.fmov(e.w17, i.src2);
-        e.rev(e.w17, e.w17);
-      }
-      e.str(e.w17, ptr(e.GetMembaseReg(), addr));
-    } else {
-      if (i.src2.is_constant) {
-        e.mov(e.w17, static_cast<uint64_t>(i.src2.value->constant.i32));
-        e.str(e.w17, ptr(e.GetMembaseReg(), addr));
-      } else {
-        e.str(i.src2, ptr(e.GetMembaseReg(), addr));
-      }
-    }
-    if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
-      e.ldr(e.s0, ptr(e.GetMembaseReg(), addr));
-      e.mov(e.w1, WReg(addr.getIdx()));
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreF32));
-    }
+    EmitStoreF32(e, i.instr, {i.src1, nullptr}, i.src2);
   }
 };
 struct STORE_F64 : Sequence<STORE_F64, I<OPCODE_STORE, VoidOp, I64Op, F64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      if (i.src2.is_constant) {
-        uint64_t val =
-            xe::byte_swap(static_cast<uint64_t>(i.src2.value->constant.i64));
-        e.mov(e.x17, val);
-      } else {
-        e.fmov(e.x17, i.src2);
-        e.rev(e.x17, e.x17);
-      }
-      e.str(e.x17, ptr(e.GetMembaseReg(), addr));
-    } else {
-      if (i.src2.is_constant) {
-        e.mov(e.x17, static_cast<uint64_t>(i.src2.value->constant.i64));
-        e.str(e.x17, ptr(e.GetMembaseReg(), addr));
-      } else {
-        e.str(i.src2, ptr(e.GetMembaseReg(), addr));
-      }
-    }
-    if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
-      e.ldr(e.d0, ptr(e.GetMembaseReg(), addr));
-      e.mov(e.w1, WReg(addr.getIdx()));
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreF64));
-    }
+    EmitStoreF64(e, i.instr, {i.src1, nullptr}, i.src2);
   }
 };
 struct STORE_V128
     : Sequence<STORE_V128, I<OPCODE_STORE, VoidOp, I64Op, V128Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    // ComputeMemoryAddress may return x0, and LoadV128Const/SrcVReg clobber
-    // x0, so save the address to x17 when we need to load a constant source.
-    bool need_src_load =
-        i.src2.is_constant ||
-        (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP);
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    if (need_src_load) {
-      e.mov(e.x17, addr);
-      addr = e.x17;
-    }
+    int src_idx = SrcVReg(e, i.src2, 0);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       // Reverse bytes within each 32-bit word, store via scratch v0.
-      int idx = SrcVReg(e, i.src2, 0);
-      e.rev32(VReg16B(0), VReg16B(idx));
-      e.str(QReg(0), ptr(e.GetMembaseReg(), addr));
-    } else {
-      if (i.src2.is_constant) {
-        LoadV128Const(e, 0, i.src2.constant());
-        e.str(QReg(0), ptr(e.GetMembaseReg(), addr));
-      } else {
-        e.str(i.src2, ptr(e.GetMembaseReg(), addr));
-      }
+      e.rev32(VReg16B(0), VReg16B(src_idx));
+      src_idx = 0;
     }
+    EmitGuestMemAccess(e, i.src1, 16, true,
+                       [&](const auto& adr) { e.str(QReg(src_idx), adr); });
     if (IsTracingData()) {
       auto trace_addr = ComputeMemoryAddress(e, i.src1);
       e.add(e.x2, e.GetMembaseReg(), trace_addr);
@@ -662,6 +780,42 @@ EMITTER_OPCODE_TABLE(OPCODE_STORE, STORE_I8, STORE_I16, STORE_I32, STORE_I64,
 // ============================================================================
 struct LOAD_CLOCK : Sequence<LOAD_CLOCK, I<OPCODE_LOAD_CLOCK, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    if (cvars::inline_loadclock) {
+      // Read the cached guest tick count maintained by the other subsystems
+      // that call Clock::QueryGuestTickCount (same tradeoff as the x64
+      // backend's inline_loadclock: consecutive mftb reads may observe the
+      // same value between updates).
+      e.ldr(e.x0, ptr(e.GetBackendCtxReg(),
+                      static_cast<uint32_t>(
+                          offsetof(A64BackendContext, guest_tick_count))));
+      e.ldr(i.dest, ptr(e.x0));
+      return;
+    }
+    if (cvars::clock_no_scaling && cvars::clock_source_raw) {
+      // Mirror of the x64 backend's inline rdtsc path: with no scaling and
+      // the raw source, Clock::QueryGuestTickCount is exactly
+      // host_ticks * num / den. CNTVCT_EL0 is EL0-readable on the supported
+      // hosts. The multiply is done in 64 bits, which is exact as long as
+      // host_ticks * num cannot overflow; the bound below keeps that true for
+      // centuries of typical (tens-of-MHz) counter uptime, and the reduced
+      // ratio numerator is tiny on real hosts (e.g. 133/64 for a 49.875 MHz
+      // guest clock over Apple's 24 MHz counter). Hosts with an oversized
+      // numerator fall back to the helper call.
+      const auto ratio = Clock::guest_tick_ratio();
+      if (ratio.first <= (uint64_t(1) << 20)) {
+        e.mrs(e.x0, 3, 3, 14, 0, 2);  // mrs x0, CNTVCT_EL0
+        if (ratio.first != 1) {
+          e.mov(e.x1, ratio.first);
+          e.mul(e.x0, e.x0, e.x1);
+        }
+        if (ratio.second != 1) {
+          e.mov(e.x1, ratio.second);
+          e.udiv(e.x0, e.x0, e.x1);
+        }
+        e.mov(i.dest, e.x0);
+        return;
+      }
+    }
     // Call QueryGuestTickCount which updates the clock from host ticks.
     // Reading the cached pointer directly would return stale values for
     // consecutive mftb instructions.
@@ -680,129 +834,25 @@ EMITTER_OPCODE_TABLE(OPCODE_LOAD_CLOCK, LOAD_CLOCK);
 struct LOAD_OFFSET_I8
     : Sequence<LOAD_OFFSET_I8, I<OPCODE_LOAD_OFFSET, I8Op, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-    e.ldrb(i.dest, ptr(e.GetMembaseReg(), e.x0));
-    if (IsTracingData()) {
-      AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-      e.mov(e.w2, i.dest);
-      e.mov(e.w1, e.w0);
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI8));
-    }
+    EmitLoadI8(e, i.dest, {i.src1, &i.src2});
   }
 };
 struct LOAD_OFFSET_I16
     : Sequence<LOAD_OFFSET_I16, I<OPCODE_LOAD_OFFSET, I16Op, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-    e.ldrh(i.dest, ptr(e.GetMembaseReg(), e.x0));
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      e.rev16(i.dest, i.dest);
-    }
-    if (IsTracingData()) {
-      AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-      e.mov(e.w2, i.dest);
-      e.mov(e.w1, e.w0);
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI16));
-    }
+    EmitLoadI16(e, i.instr, i.dest, {i.src1, &i.src2});
   }
 };
 struct LOAD_OFFSET_I32
     : Sequence<LOAD_OFFSET_I32, I<OPCODE_LOAD_OFFSET, I32Op, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (IsPossibleMMIOInstruction(e, i.instr)) {
-      void* mmio_fn = (void*)&MMIOAwareLoad<uint32_t, false>;
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        mmio_fn = (void*)&MMIOAwareLoad<uint32_t, true>;
-      }
-      if (i.src1.is_constant) {
-        e.mov(e.w1,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src1.constant())));
-      } else {
-        e.mov(e.w1, WReg(i.src1.reg().getIdx()));
-      }
-      if (i.src2.is_constant) {
-        e.mov(e.w17,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src2.constant())));
-      } else {
-        e.mov(e.w17, WReg(i.src2.reg().getIdx()));
-      }
-      e.add(e.w1, e.w1, e.w17);
-      e.CallNativeSafe(mmio_fn);
-      e.mov(i.dest, e.w0);
-      return;
-    }
-    if (cvars::emit_inline_mmio_checks && !IsTracingData()) {
-      // Compute raw guest address (src1 + src2) in w17 for range check.
-      if (i.src1.is_constant) {
-        e.mov(e.w17,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src1.constant())));
-      } else {
-        e.mov(e.w17, WReg(i.src1.reg().getIdx()));
-      }
-      if (i.src2.is_constant) {
-        uint32_t offset = static_cast<uint32_t>(i.src2.constant());
-        if (offset != 0) {
-          e.mov(e.w0, static_cast<uint64_t>(offset));
-          e.add(e.w17, e.w17, e.w0);
-        }
-      } else {
-        e.add(e.w17, e.w17, WReg(i.src2.reg().getIdx()));
-      }
-      auto& normal_access = e.NewCachedLabel();
-      auto& done = e.NewCachedLabel();
-      e.mov(e.w0, 0x7FC00000u);
-      e.cmp(e.w17, e.w0);
-      e.b(LO, normal_access);
-      e.mov(e.w0, 0x7FFFFFFFu);
-      e.cmp(e.w17, e.w0);
-      e.b(HI, normal_access);
-      // MMIO path
-      void* mmio_fn = (void*)&MMIOAwareLoad<uint32_t, false>;
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        mmio_fn = (void*)&MMIOAwareLoad<uint32_t, true>;
-      }
-      e.mov(e.w1, e.w17);
-      e.CallNativeSafe(mmio_fn);
-      e.mov(i.dest, e.w0);
-      e.b(done);
-      e.L(normal_access);
-      {
-        AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-        e.ldr(i.dest, ptr(e.GetMembaseReg(), e.x0));
-        if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-          e.rev(i.dest, i.dest);
-        }
-      }
-      e.L(done);
-    } else {
-      AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-      e.ldr(i.dest, ptr(e.GetMembaseReg(), e.x0));
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        e.rev(i.dest, i.dest);
-      }
-      if (IsTracingData()) {
-        AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-        e.mov(e.w2, i.dest);
-        e.mov(e.w1, e.w0);
-        e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI32));
-      }
-    }
+    EmitLoadI32(e, i.instr, i.dest, {i.src1, &i.src2});
   }
 };
 struct LOAD_OFFSET_I64
     : Sequence<LOAD_OFFSET_I64, I<OPCODE_LOAD_OFFSET, I64Op, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-    e.ldr(i.dest, ptr(e.GetMembaseReg(), e.x0));
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      e.rev(i.dest, i.dest);
-    }
-    if (IsTracingData()) {
-      AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-      e.mov(e.x2, i.dest);
-      e.mov(e.w1, e.w0);
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI64));
-    }
+    EmitLoadI64(e, i.instr, i.dest, {i.src1, &i.src2});
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_LOAD_OFFSET, LOAD_OFFSET_I8, LOAD_OFFSET_I16,
@@ -812,199 +862,28 @@ struct STORE_OFFSET_I8
     : Sequence<STORE_OFFSET_I8,
                I<OPCODE_STORE_OFFSET, VoidOp, I64Op, I64Op, I8Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-    if (i.src3.is_constant) {
-      e.mov(e.w17, static_cast<uint64_t>(i.src3.constant() & 0xFF));
-      e.strb(e.w17, ptr(e.GetMembaseReg(), e.x0));
-    } else {
-      e.strb(i.src3, ptr(e.GetMembaseReg(), e.x0));
-    }
-    if (IsTracingData()) {
-      AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-      e.ldrb(e.w2, ptr(e.GetMembaseReg(), e.x0));
-      e.mov(e.w1, e.w0);
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI8));
-    }
+    EmitStoreI8(e, {i.src1, &i.src2}, i.src3);
   }
 };
 struct STORE_OFFSET_I16
     : Sequence<STORE_OFFSET_I16,
                I<OPCODE_STORE_OFFSET, VoidOp, I64Op, I64Op, I16Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      if (i.src3.is_constant) {
-        uint16_t val = xe::byte_swap(static_cast<uint16_t>(i.src3.constant()));
-        e.mov(e.w17, static_cast<uint64_t>(val));
-      } else {
-        e.rev16(e.w17, i.src3);
-      }
-      e.strh(e.w17, ptr(e.GetMembaseReg(), e.x0));
-    } else {
-      if (i.src3.is_constant) {
-        e.mov(e.w17, static_cast<uint64_t>(i.src3.constant() & 0xFFFF));
-        e.strh(e.w17, ptr(e.GetMembaseReg(), e.x0));
-      } else {
-        e.strh(i.src3, ptr(e.GetMembaseReg(), e.x0));
-      }
-    }
-    if (IsTracingData()) {
-      AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-      e.ldrh(e.w2, ptr(e.GetMembaseReg(), e.x0));
-      e.mov(e.w1, e.w0);
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI16));
-    }
+    EmitStoreI16(e, i.instr, {i.src1, &i.src2}, i.src3);
   }
 };
 struct STORE_OFFSET_I32
     : Sequence<STORE_OFFSET_I32,
                I<OPCODE_STORE_OFFSET, VoidOp, I64Op, I64Op, I32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (IsPossibleMMIOInstruction(e, i.instr)) {
-      void* mmio_fn = (void*)&MMIOAwareStore<uint32_t, false>;
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        mmio_fn = (void*)&MMIOAwareStore<uint32_t, true>;
-      }
-      if (i.src1.is_constant) {
-        e.mov(e.w1,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src1.constant())));
-      } else {
-        e.mov(e.w1, WReg(i.src1.reg().getIdx()));
-      }
-      if (i.src2.is_constant) {
-        e.mov(e.w17,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src2.constant())));
-      } else {
-        e.mov(e.w17, WReg(i.src2.reg().getIdx()));
-      }
-      e.add(e.w1, e.w1, e.w17);
-      if (i.src3.is_constant) {
-        e.mov(e.w2,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src3.constant())));
-      } else {
-        e.mov(e.w2, i.src3);
-      }
-      e.CallNativeSafe(mmio_fn);
-      return;
-    }
-    if (cvars::emit_inline_mmio_checks && !IsTracingData()) {
-      // Compute raw guest address (src1 + src2) in w17 for range check.
-      if (i.src1.is_constant) {
-        e.mov(e.w17,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src1.constant())));
-      } else {
-        e.mov(e.w17, WReg(i.src1.reg().getIdx()));
-      }
-      if (i.src2.is_constant) {
-        uint32_t offset = static_cast<uint32_t>(i.src2.constant());
-        if (offset != 0) {
-          e.mov(e.w0, static_cast<uint64_t>(offset));
-          e.add(e.w17, e.w17, e.w0);
-        }
-      } else {
-        e.add(e.w17, e.w17, WReg(i.src2.reg().getIdx()));
-      }
-      auto& normal_access = e.NewCachedLabel();
-      auto& done = e.NewCachedLabel();
-      e.mov(e.w0, 0x7FC00000u);
-      e.cmp(e.w17, e.w0);
-      e.b(LO, normal_access);
-      e.mov(e.w0, 0x7FFFFFFFu);
-      e.cmp(e.w17, e.w0);
-      e.b(HI, normal_access);
-      // MMIO path — copy value to w2 before w1 in case src3 is in w1
-      void* mmio_fn = (void*)&MMIOAwareStore<uint32_t, false>;
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        mmio_fn = (void*)&MMIOAwareStore<uint32_t, true>;
-      }
-      if (i.src3.is_constant) {
-        e.mov(e.w2,
-              static_cast<uint64_t>(static_cast<uint32_t>(i.src3.constant())));
-      } else {
-        e.mov(e.w2, i.src3);
-      }
-      e.mov(e.w1, e.w17);
-      e.CallNativeSafe(mmio_fn);
-      e.b(done);
-      e.L(normal_access);
-      {
-        AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-        if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-          if (i.src3.is_constant) {
-            uint32_t val =
-                xe::byte_swap(static_cast<uint32_t>(i.src3.constant()));
-            e.mov(e.w17, static_cast<uint64_t>(val));
-          } else {
-            e.rev(e.w17, i.src3);
-          }
-          e.str(e.w17, ptr(e.GetMembaseReg(), e.x0));
-        } else {
-          if (i.src3.is_constant) {
-            e.mov(e.w17, static_cast<uint64_t>(
-                             static_cast<uint32_t>(i.src3.constant())));
-            e.str(e.w17, ptr(e.GetMembaseReg(), e.x0));
-          } else {
-            e.str(i.src3, ptr(e.GetMembaseReg(), e.x0));
-          }
-        }
-      }
-      e.L(done);
-    } else {
-      AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-        if (i.src3.is_constant) {
-          uint32_t val =
-              xe::byte_swap(static_cast<uint32_t>(i.src3.constant()));
-          e.mov(e.w17, static_cast<uint64_t>(val));
-        } else {
-          e.rev(e.w17, i.src3);
-        }
-        e.str(e.w17, ptr(e.GetMembaseReg(), e.x0));
-      } else {
-        if (i.src3.is_constant) {
-          e.mov(e.w17, static_cast<uint64_t>(
-                           static_cast<uint32_t>(i.src3.constant())));
-          e.str(e.w17, ptr(e.GetMembaseReg(), e.x0));
-        } else {
-          e.str(i.src3, ptr(e.GetMembaseReg(), e.x0));
-        }
-      }
-      if (IsTracingData()) {
-        AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-        e.ldr(e.w2, ptr(e.GetMembaseReg(), e.x0));
-        e.mov(e.w1, e.w0);
-        e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI32));
-      }
-    }
+    EmitStoreI32(e, i.instr, {i.src1, &i.src2}, i.src3);
   }
 };
 struct STORE_OFFSET_I64
     : Sequence<STORE_OFFSET_I64,
                I<OPCODE_STORE_OFFSET, VoidOp, I64Op, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-    if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      if (i.src3.is_constant) {
-        uint64_t val = xe::byte_swap(static_cast<uint64_t>(i.src3.constant()));
-        e.mov(e.x17, val);
-      } else {
-        e.rev(e.x17, i.src3);
-      }
-      e.str(e.x17, ptr(e.GetMembaseReg(), e.x0));
-    } else {
-      if (i.src3.is_constant) {
-        e.mov(e.x17, static_cast<uint64_t>(i.src3.constant()));
-        e.str(e.x17, ptr(e.GetMembaseReg(), e.x0));
-      } else {
-        e.str(i.src3, ptr(e.GetMembaseReg(), e.x0));
-      }
-    }
-    if (IsTracingData()) {
-      AddGuestMemoryOffset(e, ComputeMemoryAddress(e, i.src1), i.src2);
-      e.ldr(e.x2, ptr(e.GetMembaseReg(), e.x0));
-      e.mov(e.w1, e.w0);
-      e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI64));
-    }
+    EmitStoreI64(e, i.instr, {i.src1, &i.src2}, i.src3);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_STORE_OFFSET, STORE_OFFSET_I8, STORE_OFFSET_I16,
@@ -1024,9 +903,8 @@ struct MEMSET_I64
     assert_true(i.src2.constant() == 0);
     // memset(membase + guest_addr, 0, length)
     // Only used by dcbz/dcbz128: constant zero value, constant aligned size.
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x0, e.GetMembaseReg(), addr);
     const uint64_t len = i.src3.constant();
+    ComputeGuestHostAddress(e, e.x0, i.src1, uint32_t(len), true);
     uint64_t off = 0;
 
     // Use `dc zva` if it writes more bytes at a time than STP
@@ -1078,8 +956,7 @@ struct ATOMIC_COMPARE_EXCHANGE_I32
                I<OPCODE_ATOMIC_COMPARE_EXCHANGE, I8Op, I64Op, I32Op, I32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // Compute full host address (ldxr/stxr need base-only [Xn] addressing).
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x4, e.GetMembaseReg(), addr);
+    ComputeGuestHostAddress(e, e.x4, i.src1, 4, true);
     // src2 = expected (use w5), src3 = desired (use w6).
     if (i.src2.is_constant) {
       e.mov(e.w5,
@@ -1123,8 +1000,7 @@ struct ATOMIC_COMPARE_EXCHANGE_I64
     : Sequence<ATOMIC_COMPARE_EXCHANGE_I64,
                I<OPCODE_ATOMIC_COMPARE_EXCHANGE, I8Op, I64Op, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x4, e.GetMembaseReg(), addr);
+    ComputeGuestHostAddress(e, e.x4, i.src1, 8, true);
     if (i.src2.is_constant) {
       e.mov(e.x5, static_cast<uint64_t>(i.src2.constant()));
     } else {
@@ -1209,101 +1085,154 @@ EMITTER_OPCODE_TABLE(OPCODE_STORE_MMIO, STORE_MMIO_I32);
 // ============================================================================
 // OPCODE_RESERVED_LOAD / OPCODE_RESERVED_STORE
 // ============================================================================
-// Helper: get pointer to A64BackendContext.
-// x19 is the dedicated backend context register, so this is a no-op
-// accessor for readability. The returned register is x19.
-static const Xbyak_aarch64::XReg& LoadBackendCtxPtr(A64Emitter& e) {
-  return e.GetBackendCtxReg();
+// RESERVED_LOAD/STORE keep a global per-granule generation counter so a stwcx.
+// on one thread invalidates concurrent lwarx reservations on others (PPC
+// semantics). A bare ldaxr/stlxr pair would only protect against contention on
+// the same host cache line; ABA on the cached value would silently succeed.
+//
+// The sequences below mirror the host-side helpers in a64_backend.cc and share
+// their state, so a reservation taken by either can be completed by the other.
+// Only x22-x28 and v4-v31 hold guest values, so x0-x17 are free scratch here.
+static constexpr uint32_t kReserveFlagBit = 1u << kA64BackendHasReserveBit;
+
+static constexpr uint32_t BackendCtxOffset(size_t offset) {
+  return static_cast<uint32_t>(offset);
 }
 
-// RESERVED_LOAD/STORE call out to host helpers in a64_backend.cc. The helpers
-// share a global per-cache-line bitmap so a stwcx. on one thread invalidates
-// concurrent lwarx reservations on others (PPC semantics). Doing this purely
-// inline with ldaxr/stlxr would only protect against contention on the same
-// host cache line; ABA on the cached value would silently succeed.
-//
-// CallReservationHelper picks the call path: on FEAT_LSE hosts a hand-emitted
-// GPR-only thunk reached by BLR (single ldsetal/ldclral/casal, no vector spill);
-// otherwise the portable C helper via CallNativeSafe. Both take the guest
-// address in w1, host address in x2 and value in w3/x3, so the arg setup below
-// is identical for either path.
+// Materializes the guest (untranslated) address the reservation is keyed on.
+// Non-constant sources already sit in a callee-saved register that
+// ComputeMemoryAddress leaves alone.
+static WReg GuestAddressReg(A64Emitter& e, const I64Op& src,
+                            const WReg& scratch) {
+  if (src.is_constant) {
+    e.mov(scratch,
+          static_cast<uint64_t>(static_cast<uint32_t>(src.constant())));
+    return scratch;
+  }
+  return WReg(src.reg().getIdx());
+}
+
+// Leaves the granule counter's address in x_granule.
+static void EmitGranuleAddress(A64Emitter& e, const WReg& guest_address,
+                               const XReg& x_granule, const WReg& w_scratch) {
+  e.ldr(x_granule,
+        ptr(e.GetBackendCtxReg(),
+            BackendCtxOffset(offsetof(A64BackendContext, reserve_helper_))));
+  e.ubfx(w_scratch, guest_address, A64_RESERVE_GRANULE_SHIFT,
+         A64_RESERVE_ENTRY_BITS);
+  e.add(x_granule, x_granule, XReg(w_scratch.getIdx()), Xbyak_aarch64::LSL, 2);
+}
+
+static void EmitTryAcquireReservation(A64Emitter& e,
+                                      const WReg& guest_address) {
+  const auto bctx = e.GetBackendCtxReg();
+  EmitGranuleAddress(e, guest_address, e.x8, e.w9);
+  // snapshot the generation first, the acquire pins the value read after
+  e.ldar(e.w10, ptr(e.x8));
+  e.str(guest_address, ptr(bctx, BackendCtxOffset(offsetof(A64BackendContext,
+                                                           reserve_address))));
+  // lwarx replaces any reservation this thread already held
+  e.ldr(e.w11, ptr(bctx, BackendCtxOffset(offsetof(A64BackendContext, flags))));
+  e.orr(e.w11, e.w11, kReserveFlagBit);
+  e.str(e.w11, ptr(bctx, BackendCtxOffset(offsetof(A64BackendContext, flags))));
+
+  // a stwcx. has the granule claimed, AwaitReservation takes the generation
+  // once it publishes
+  auto& unclaimed = e.NewCachedLabel();
+  auto& acquired = e.NewCachedLabel();
+  e.tbz(e.w10, 0, unclaimed);
+  e.mov(e.w1, guest_address);
+  e.CallNativeSafe(reinterpret_cast<void*>(A64Backend::AwaitReservation));
+  e.b(acquired);
+  e.L(unclaimed);
+  e.str(e.w10, ptr(bctx, BackendCtxOffset(
+                             offsetof(A64BackendContext, reserve_generation))));
+  e.L(acquired);
+}
+
 struct RESERVED_LOAD_I32
     : Sequence<RESERVED_LOAD_I32, I<OPCODE_RESERVED_LOAD, I32Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (i.src1.is_constant) {
-      e.mov(e.w1, static_cast<uint32_t>(i.src1.constant()));
+    const WReg guest_address = GuestAddressReg(e, i.src1, e.w12);
+    if (e.guest_tlb()) {
+      EmitTryAcquireReservation(e, guest_address);
+      EmitGuestMemAccess(e, i.src1, 4, false,
+                         [&](const auto& adr) { e.ldr(i.dest, adr); });
     } else {
-      e.mov(e.w1, WReg(i.src1.reg().getIdx()));
+      // after the acquire, whose wait clobbers the address registers
+      EmitTryAcquireReservation(e, guest_address);
+      e.ldr(i.dest, ptr(e.GetMembaseReg(), ComputeMemoryAddress(e, i.src1)));
     }
-    e.CallReservationHelper(e.backend()->try_acquire_reservation_helper_);
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
-    auto bctx = LoadBackendCtxPtr(e);
     e.mov(e.w0, i.dest);
-    e.str(e.x0, ptr(bctx, static_cast<uint32_t>(offsetof(
-                              A64BackendContext, cached_reserve_value_))));
+    e.str(e.x0, ptr(e.GetBackendCtxReg(),
+                    BackendCtxOffset(
+                        offsetof(A64BackendContext, cached_reserve_value_))));
   }
 };
 struct RESERVED_LOAD_I64
     : Sequence<RESERVED_LOAD_I64, I<OPCODE_RESERVED_LOAD, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (i.src1.is_constant) {
-      e.mov(e.w1, static_cast<uint32_t>(i.src1.constant()));
+    const WReg guest_address = GuestAddressReg(e, i.src1, e.w12);
+    if (e.guest_tlb()) {
+      EmitTryAcquireReservation(e, guest_address);
+      EmitGuestMemAccess(e, i.src1, 8, false,
+                         [&](const auto& adr) { e.ldr(i.dest, adr); });
     } else {
-      e.mov(e.w1, WReg(i.src1.reg().getIdx()));
+      // after the acquire, whose wait clobbers the address registers
+      EmitTryAcquireReservation(e, guest_address);
+      e.ldr(i.dest, ptr(e.GetMembaseReg(), ComputeMemoryAddress(e, i.src1)));
     }
-    e.CallReservationHelper(e.backend()->try_acquire_reservation_helper_);
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
-    auto bctx = LoadBackendCtxPtr(e);
-    e.str(i.dest, ptr(bctx, static_cast<uint32_t>(offsetof(
-                                A64BackendContext, cached_reserve_value_))));
+    e.str(i.dest, ptr(e.GetBackendCtxReg(),
+                      BackendCtxOffset(
+                          offsetof(A64BackendContext, cached_reserve_value_))));
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_RESERVED_LOAD, RESERVED_LOAD_I32,
                      RESERVED_LOAD_I64);
 
+// x1 = host address, x2 = value to store, both set up by the caller.
+// Writes 1 to dest if the store landed, 0 otherwise.
+static void EmitReservedStore(A64Emitter& e, const I8Op& dest,
+                              const WReg& guest_address, bool bit64) {
+  if (guest_address.getIdx() != e.w12.getIdx()) {
+    e.mov(e.w12, guest_address);
+  }
+  e.ldr(e.x9,
+        e.BackendCtxPtr(bit64 ? offsetof(A64BackendContext,
+                                         reserved_store_64_helper_address)
+                              : offsetof(A64BackendContext,
+                                         reserved_store_32_helper_address)));
+  e.blr(e.x9);
+  e.mov(WReg(dest.reg().getIdx()), e.w0);
+}
+
 struct RESERVED_STORE_I32
     : Sequence<RESERVED_STORE_I32,
                I<OPCODE_RESERVED_STORE, I8Op, I64Op, I32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    // Compute host address into x2 first; ComputeMemoryAddress writes w0
-    // and CallNativeSafe will clobber x0-x18 anyway, so x2 must be set up
-    // before populating other arg regs (and before the call).
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x2, e.GetMembaseReg(), addr);
+    const WReg guest_address = GuestAddressReg(e, i.src1, e.w12);
+    ComputeGuestHostAddress(e, e.x1, i.src1, 4, true);
     if (i.src2.is_constant) {
-      e.mov(e.w3, static_cast<uint32_t>(i.src2.constant()));
+      e.mov(e.w2,
+            static_cast<uint64_t>(static_cast<uint32_t>(i.src2.constant())));
     } else {
-      e.mov(e.w3, WReg(i.src2.reg().getIdx()));
+      e.mov(e.w2, WReg(i.src2.reg().getIdx()));
     }
-    if (i.src1.is_constant) {
-      e.mov(e.w1, static_cast<uint32_t>(i.src1.constant()));
-    } else {
-      e.mov(e.w1, WReg(i.src1.reg().getIdx()));
-    }
-    e.CallReservationHelper(e.backend()->reserved_store_32_helper);
-    e.mov(i.dest, e.w0);
+    EmitReservedStore(e, i.dest, guest_address, false);
   }
 };
 struct RESERVED_STORE_I64
     : Sequence<RESERVED_STORE_I64,
                I<OPCODE_RESERVED_STORE, I8Op, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x2, e.GetMembaseReg(), addr);
+    const WReg guest_address = GuestAddressReg(e, i.src1, e.w12);
+    ComputeGuestHostAddress(e, e.x1, i.src1, 8, true);
     if (i.src2.is_constant) {
-      e.mov(e.x3, static_cast<uint64_t>(i.src2.constant()));
+      e.mov(e.x2, static_cast<uint64_t>(i.src2.constant()));
     } else {
-      e.mov(e.x3, XReg(i.src2.reg().getIdx()));
+      e.mov(e.x2, XReg(i.src2.reg().getIdx()));
     }
-    if (i.src1.is_constant) {
-      e.mov(e.w1, static_cast<uint32_t>(i.src1.constant()));
-    } else {
-      e.mov(e.w1, WReg(i.src1.reg().getIdx()));
-    }
-    e.CallReservationHelper(e.backend()->reserved_store_64_helper);
-    e.mov(i.dest, e.w0);
+    EmitReservedStore(e, i.dest, guest_address, true);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_RESERVED_STORE, RESERVED_STORE_I32,

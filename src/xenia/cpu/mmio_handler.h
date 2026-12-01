@@ -10,10 +10,12 @@
 #ifndef XENIA_CPU_MMIO_HANDLER_H_
 #define XENIA_CPU_MMIO_HANDLER_H_
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <vector>
 
+#include "xenia/base/exception_handler.h"
 #include "xenia/base/mutex.h"
 #include "xenia/base/platform.h"
 
@@ -31,6 +33,9 @@ typedef void (*MMIOWriteCallback)(void* ppc_context, void* callback_context,
                                   uint32_t addr, uint32_t value);
 typedef void (*MmioAccessRecordCallback)(void* context,
                                          void* host_insn_address);
+// Releases the granule a faulting stwcx. has claimed and returns where it fails
+// from, or 0 when the fault is not in one.
+typedef uint64_t (*ReservedStoreFaultCallback)(void* context, Exception* ex);
 struct MMIORange {
   uint32_t address;
   uint32_t mask;
@@ -51,7 +56,7 @@ class MMIOHandler {
       global_unique_lock_type
           global_lock_locked_once,  // not passed by reference with const like
                                     // the others?
-      void* context, void* host_address, bool is_write);
+      void* context, void* host_address, bool is_write, Exception* ex);
 
   // access_violation_callback is called with global_critical_region locked once
   // on the thread, so if multiple threads trigger an access violation in the
@@ -69,6 +74,7 @@ class MMIOHandler {
                      void* context, MMIOReadCallback read_callback,
                      MMIOWriteCallback write_callback);
   MMIORange* LookupRange(uint32_t virtual_address);
+  const std::vector<MMIORange>& mapped_ranges() const { return mapped_ranges_; }
 
   bool CheckLoad(uint32_t virtual_address, uint32_t* out_value);
   bool CheckStore(uint32_t virtual_address, uint32_t value);
@@ -76,6 +82,17 @@ class MMIOHandler {
                                          void* context) {
     record_mmio_context_ = context;
     record_mmio_callback_ = callback;
+  }
+
+  // Faults in the user mode views go straight to the access violation callback.
+  void SetUserMembase(uint8_t* user_membase) {
+    user_membase_.store(user_membase, std::memory_order_relaxed);
+  }
+
+  void SetReservedStoreFaultCallback(ReservedStoreFaultCallback callback,
+                                     void* context) {
+    reserved_store_fault_context_ = context;
+    reserved_store_fault_callback_ = callback;
   }
 
  protected:
@@ -89,10 +106,12 @@ class MMIOHandler {
 
   static bool ExceptionCallbackThunk(Exception* ex, void* data);
   bool ExceptionCallback(Exception* ex);
+  bool HandleAccessViolation(Exception* ex);
 
   uint8_t* virtual_membase_;
   uint8_t* physical_membase_;
   uint8_t* memory_end_;
+  std::atomic<uint8_t*> user_membase_{nullptr};
 
   std::vector<MMIORange> mapped_ranges_;
 
@@ -104,6 +123,8 @@ class MMIOHandler {
   MmioAccessRecordCallback record_mmio_callback_;
 
   void* record_mmio_context_;
+  ReservedStoreFaultCallback reserved_store_fault_callback_ = nullptr;
+  void* reserved_store_fault_context_ = nullptr;
   static MMIOHandler* global_handler_;
 
   xe::global_critical_region global_critical_region_;

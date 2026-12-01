@@ -10,6 +10,7 @@
 #ifndef XENIA_CPU_BACKEND_CODE_CACHE_BASE_H_
 #define XENIA_CPU_BACKEND_CODE_CACHE_BASE_H_
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -60,6 +61,8 @@ struct EmitFunctionInfo {
   } code_size;
   size_t prolog_stack_alloc_offset;
   size_t stack_size;
+  // Set only by EmitHostToGuestThunk; a guest frame can look identical.
+  bool is_host_to_guest_thunk;
 #if XE_ARCH_ARM64
   // Offset from SP where x30 (LR) is saved.  ARM64 callees save LR
   // explicitly at varying offsets; the unwind info generator needs this
@@ -139,8 +142,76 @@ class CodeCacheBase : public CodeCache {
                : kGeneratedCodeExecuteBase;
   }
   size_t total_size() const override { return kGeneratedCodeSize; }
+  // Where generated code can be read. The execute view cannot be on iOS, so
+  // this is the write view at the same offset.
+  const uint8_t* readable_base_address() const {
+    return generated_code_write_base_
+               ? generated_code_write_base_
+               : reinterpret_cast<const uint8_t*>(execute_base_address());
+  }
+
+  // Rewrites code already placed (a trampoline or a hooked entry), through
+  // the write view and the same W^X steps PlaceGuestCode takes.
+  bool PatchCode(void* execute_address, const void* data,
+                 size_t size) override {
+    auto* addr = reinterpret_cast<uint8_t*>(execute_address);
+    if (!generated_code_execute_base_ || !generated_code_write_base_ ||
+        addr < generated_code_execute_base_ || size > kGeneratedCodeSize ||
+        addr > generated_code_execute_base_ + (kGeneratedCodeSize - size)) {
+      return false;
+    }
+    uint8_t* write_address =
+        generated_code_write_base_ + (addr - generated_code_execute_base_);
+    auto global_lock = global_critical_region_.Acquire();
+#if XE_PLATFORM_IOS && XE_ARCH_ARM64
+    if (generated_code_uses_mprotect_flip_ &&
+        (!RegionLockRead(write_address, size) ||
+         !RegionUnlockWrite(write_address, size))) {
+      XELOGE("iOS JIT mprotect flip: failed to enable writes for a patch");
+      return false;
+    }
+#endif
+#if XE_PLATFORM_APPLE && !XE_PLATFORM_IOS && XE_ARCH_ARM64
+    const bool jit_write_toggle =
+        generated_code_execute_base_ == generated_code_write_base_;
+    if (jit_write_toggle) {
+      pthread_jit_write_protect_np(0);
+    }
+#endif
+    std::copy_n(static_cast<const uint8_t*>(data), size, write_address);
+#if XE_PLATFORM_APPLE && !XE_PLATFORM_IOS && XE_ARCH_ARM64
+    if (jit_write_toggle) {
+      pthread_jit_write_protect_np(1);
+    }
+#endif
+#if XE_PLATFORM_IOS && XE_ARCH_ARM64
+    self().FlushCodeRange(addr, size);
+    if (generated_code_uses_mprotect_flip_ &&
+        (!RegionLockRead(write_address, size) ||
+         !RegionSetExec(addr, size))) {
+      XELOGE("iOS JIT mprotect flip: failed to restore RX after a patch");
+      assert_always();
+    }
+#else
+    self().FlushCodeRange(write_address, size);
+#endif
+    return true;
+  }
 
   bool has_indirection_table() { return indirection_table_base_ != nullptr; }
+
+  // The guest addresses that have indirection slots.
+  static constexpr uint32_t indirection_guest_base() {
+    return uint32_t(kIndirectionTableBase);
+  }
+  static constexpr uint32_t indirection_guest_size() {
+    return uint32_t(kIndirectionTableSize);
+  }
+  static constexpr bool HasIndirectionSlot(uint32_t guest_address) {
+    return guest_address >= indirection_guest_base() &&
+           guest_address - indirection_guest_base() + 4 <=
+               indirection_guest_size();
+  }
 
   // True when slots hold encoded rel32 + tagged-external values, false when
   // fixed allocation succeeded and slots hold raw 32-bit absolute addresses.
@@ -471,6 +542,9 @@ class CodeCacheBase : public CodeCache {
     if (slot_offset + 4 > kIndirectionTableSize) {
       return;
     }
+    if (!CommitIndirectionChunks(slot_offset, 4)) {
+      return;
+    }
     uint32_t* slot =
         reinterpret_cast<uint32_t*>(indirection_table_base_ + slot_offset);
     if (encoded_indirection_) {
@@ -489,6 +563,9 @@ class CodeCacheBase : public CodeCache {
     const uint64_t guest_delta = guest_address - kIndirectionTableBase;
     const uint64_t slot_offset = (guest_delta / 4) * 4;
     if (slot_offset + 4 > kIndirectionTableSize) {
+      return;
+    }
+    if (!CommitIndirectionChunks(slot_offset, 4)) {
       return;
     }
     uint32_t* slot =
@@ -521,16 +598,65 @@ class CodeCacheBase : public CodeCache {
       return;
     }
 
-    xe::memory::AllocFixed(indirection_table_base_ + start_offset, size,
-                           xe::memory::AllocationType::kCommit,
-                           xe::memory::PageAccess::kReadWrite);
+    // Chunks committed earlier keep their slots: a module whose range is
+    // committed again must not lose the functions already placed in it.
+    CommitIndirectionChunks(start_offset, size);
+  }
 
-    uint32_t* p =
-        reinterpret_cast<uint32_t*>(indirection_table_base_ + start_offset);
-    const size_t entry_count = size / 4;
-    for (size_t i = 0; i < entry_count; i++) {
-      p[i] = indirection_default_value_;
+  // Points the slots of [guest_low, guest_high] back at the default (the
+  // resolve thunk), so the next indirect branch there compiles what the guest
+  // has since written: a function dropped by an instruction cache sweep keeps
+  // its slot otherwise, and a patched stub in a module's code would keep
+  // running its old translation. Only committed chunks can hold a target.
+  void ResetIndirectionRange(uint32_t guest_low, uint32_t guest_high) {
+    if (!indirection_table_base_ || guest_high < guest_low ||
+        guest_high < kIndirectionTableBase) {
+      return;
     }
+    guest_low = std::max<uint32_t>(guest_low, uint32_t(kIndirectionTableBase));
+    const size_t start_offset =
+        static_cast<size_t>(guest_low - kIndirectionTableBase) & ~size_t(3);
+    const size_t end_offset = std::min(
+        kIndirectionTableSize,
+        (static_cast<size_t>(guest_high - kIndirectionTableBase) & ~size_t(3)) +
+            4);
+    auto global_lock = global_critical_region_.Acquire();
+    if (indirection_committed_.empty()) {
+      return;
+    }
+    for (size_t offset = start_offset; offset < end_offset;) {
+      const size_t chunk = offset / kIndirectionChunkSize;
+      const size_t chunk_end =
+          std::min(end_offset, (chunk + 1) * kIndirectionChunkSize);
+      if (indirection_committed_[chunk / 64] & (uint64_t(1) << (chunk % 64))) {
+        uint32_t* p =
+            reinterpret_cast<uint32_t*>(indirection_table_base_ + offset);
+        for (size_t i = 0; i < (chunk_end - offset) / 4; i++) {
+          p[i] = indirection_default_value_;
+        }
+      }
+      offset = chunk_end;
+    }
+  }
+
+  // Commits the chunk of the table a fault landed in. Code no module commits a
+  // range for, like code the guest writes at runtime, reaches its slots this
+  // way. Returns whether the access can run again.
+  bool CommitIndirectionFault(uint64_t fault_address) {
+    const uint64_t base = reinterpret_cast<uint64_t>(indirection_table_base_);
+    if (!indirection_table_base_ || fault_address < base ||
+        fault_address - base >= kIndirectionTableSize) {
+      return false;
+    }
+    return CommitIndirectionChunks(size_t(fault_address - base), 1);
+  }
+
+  // A copy of the placed code, in address order: each entry's first is the
+  // start offset from execute_base_address() in the high 32 bits and the end
+  // offset in the low 32, its second the function, or null for host code.
+  std::vector<std::pair<uint64_t, GuestFunction*>> CopyCodeMap() {
+    auto global_lock = global_critical_region_.Acquire();
+    return generated_code_map_;
   }
 
   void PlaceHostCode(uint32_t guest_address, void* machine_code,
@@ -772,6 +898,12 @@ class CodeCacheBase : public CodeCache {
  protected:
   static constexpr size_t kIndirectionTableSize = 0x1FFFFFFF;
   static constexpr uintptr_t kIndirectionTableBase = 0x80000000;
+  // The table is committed a chunk at a time, since most of it never holds a
+  // slot.
+  static constexpr size_t kIndirectionChunkSize = 0x10000;
+  static constexpr size_t kIndirectionChunkCount =
+      (kIndirectionTableSize + kIndirectionChunkSize - 1) /
+      kIndirectionChunkSize;
   static constexpr size_t kGeneratedCodeSize = 0x0FFFFFFF;
   static constexpr uintptr_t kGeneratedCodeExecuteBase = 0xA0000000;
   static const uintptr_t kGeneratedCodeWriteBase =
@@ -796,6 +928,8 @@ class CodeCacheBase : public CodeCache {
   xe::global_critical_region global_critical_region_;
   uint32_t indirection_default_value_ = 0xFEEDF00D;
   uint8_t* indirection_table_base_ = nullptr;
+  // One bit per committed chunk of the table, under the global lock.
+  std::vector<uint64_t> indirection_committed_;
   uint8_t* generated_code_execute_base_ = nullptr;
   uint8_t* generated_code_write_base_ = nullptr;
   bool generated_code_uses_vm_remap_fallback_ = false;
@@ -817,6 +951,47 @@ class CodeCacheBase : public CodeCache {
 
  private:
   Derived& self() { return static_cast<Derived&>(*this); }
+
+  // Commits the chunks covering a range of the table, filling each newly
+  // committed one with the default target. Chunks already committed keep their
+  // slots. With an encoded default of 0 there is nothing to fill.
+  bool CommitIndirectionChunks(size_t start_offset, size_t size) {
+    if (!indirection_table_base_ || !size) {
+      return false;
+    }
+    auto global_lock = global_critical_region_.Acquire();
+    if (indirection_committed_.empty()) {
+      indirection_committed_.assign((kIndirectionChunkCount + 63) / 64, 0);
+    }
+    const size_t last_chunk = (start_offset + size - 1) / kIndirectionChunkSize;
+    for (size_t chunk = start_offset / kIndirectionChunkSize;
+         chunk <= last_chunk; chunk++) {
+      uint64_t& word = indirection_committed_[chunk / 64];
+      const uint64_t bit = uint64_t(1) << (chunk % 64);
+      if (word & bit) {
+        continue;
+      }
+      const size_t offset = chunk * kIndirectionChunkSize;
+      const size_t length =
+          std::min(kIndirectionChunkSize, kIndirectionTableSize - offset);
+      if (!xe::memory::AllocFixed(indirection_table_base_ + offset, length,
+                                  xe::memory::AllocationType::kCommit,
+                                  xe::memory::PageAccess::kReadWrite)) {
+        XELOGE("Unable to commit the indirection table chunk at 0x{:X}",
+               offset);
+        return false;
+      }
+      if (indirection_default_value_) {
+        uint32_t* slots =
+            reinterpret_cast<uint32_t*>(indirection_table_base_ + offset);
+        for (size_t i = 0; i < length / 4; i++) {
+          slots[i] = indirection_default_value_;
+        }
+      }
+      word |= bit;
+    }
+    return true;
+  }
 
 #if XE_PLATFORM_IOS && XE_ARCH_ARM64
   static std::atomic<bool>& IOSExternalPrepareIssued() {
@@ -1290,4 +1465,4 @@ class CodeCacheBase : public CodeCache {
 }  // namespace cpu
 }  // namespace xe
 
-#endif  // XENIA_CPU_BACKEND_CODE_CACHE_BASE_H_
+#endif  // XENIA_CPU_BACKEND_CODE_CACHE_BASE_H_

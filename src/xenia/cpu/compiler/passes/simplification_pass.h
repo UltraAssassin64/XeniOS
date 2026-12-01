@@ -28,6 +28,10 @@ class SimplificationPass : public ConditionalGroupSubpass {
   bool EliminateConversions(hir::HIRBuilder* builder);
   bool CheckTruncate(hir::Instr* i);
   bool CheckByteSwap(hir::Instr* i);
+  bool CheckPackSingle(hir::Instr* i);
+
+  bool PropagateGuestFPRProofs(hir::HIRBuilder* builder);
+  bool RemoveRepeatedFpscrSummaryClears(hir::HIRBuilder* builder);
 
   bool SimplifyAssignments(hir::HIRBuilder* builder);
   hir::Value* CheckValue(hir::Value* value, bool& result);
@@ -42,10 +46,12 @@ class SimplificationPass : public ConditionalGroupSubpass {
   bool SimplifyAddWithSHL(hir::Instr* i, hir::HIRBuilder* builder);
   bool SimplifyAddToSelf(hir::Instr* i, hir::HIRBuilder* builder);
   bool SimplifyAddArith(hir::Instr* i, hir::HIRBuilder* builder);
+  bool SimplifyAndNot(hir::Instr* i, hir::HIRBuilder* builder);
   bool SimplifySubArith(hir::Instr* i, hir::HIRBuilder* builder);
   bool SimplifySHLArith(hir::Instr* i, hir::HIRBuilder* builder);
   // handle either or or xor with 0
   bool CheckOrXorZero(hir::Instr* i);
+  bool CheckOrDidSaturate(hir::Instr* i, hir::HIRBuilder* builder);
   bool CheckOr(hir::Instr* i, hir::HIRBuilder* builder);
   bool CheckXor(hir::Instr* i, hir::HIRBuilder* builder);
   bool CheckAnd(hir::Instr* i, hir::HIRBuilder* builder);

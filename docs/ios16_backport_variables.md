@@ -117,7 +117,7 @@ further edits.
 | `run_ppc_tests` | function, CPU test runner script | Runs every instruction test file, several at a time. | `tools/ci/run_cpu_tests.py` | 112, 200 | 2 |
 | `write_report` | function, CPU test runner script | Writes report.md from the collected results. | `tools/ci/run_cpu_tests.py` | 126, 205 | 2 |
 | `main` | function, CPU test runner script | Parses arguments, runs both test programs, writes the results. | `tools/ci/run_cpu_tests.py` | 183, 219 | 2 |
-| `ROOT` | module constant, CPU test build script | Repository root, found from the script location. | `tools/ci/build_cpu_tests.py` | 20, 57, 58, 104, 139, 145, 152, 187, 204, 229 | 10 |
+| `ROOT` | module constant, CPU test build script | Repository root, found from the script location. | `tools/ci/build_cpu_tests.py` | 20, 57, 58, 104, 139, 145, 152, 187, 204, 222 | 10 |
 | `host` | function, CPU test build script | Host system (mac or linux) and backend architecture (a64 or x64). | `tools/ci/build_cpu_tests.py` | 6, 24, 32, 193 | 4 |
 | `wanted` | function, CPU test build script | Whether a source file belongs in the build for this host (no tests, demos, mains or other platforms). | `tools/ci/build_cpu_tests.py` | 31, 62, 74 | 3 |
 | `collect_sources` | function, CPU test build script | Lists the shared sources and those of each test program. | `tools/ci/build_cpu_tests.py` | 55, 195 | 2 |
@@ -125,43 +125,30 @@ further edits.
 | `flags` | function, CPU test build script | Compiler flags: defines, include directories, optimization and host CPU features. | `tools/ci/build_cpu_tests.py` | 111, 196 | 2 |
 | `ensure_version_header` | function, CPU test build script | Writes build/version.h, which the regular build generates. | `tools/ci/build_cpu_tests.py` | 143, 194 | 2 |
 | `git` | nested function in ensure_version_header | Output of a git command in the repository, or "unknown". | `tools/ci/build_cpu_tests.py` | 149, 152, 157, 169 | 4 |
-| `compile_one` | function, CPU test build script | Compiles one source unless its object is newer. | `tools/ci/build_cpu_tests.py` | 173, 226 | 2 |
-| `main` | function, CPU test build script | Parses arguments, compiles everything, archives the shared objects and links both test programs. | `tools/ci/build_cpu_tests.py` | 184, 267 | 2 |
-| `cpu_tests_duplicate_record_mmio_access_exceptions` | macro name given on the command line by the CPU test build script | Renames the copy of the record_mmio_access_exceptions cvar in cpu/backend/backend.cc, which memory.cc also defines on this branch. | `tools/ci/build_cpu_tests.py` | 217 | 1 |
-| `cpu_tests_duplicate_emit_mmio_aware_stores` | macro name given on the command line by the CPU test build script | Renames the copy of the emit_mmio_aware_stores_for_recorded_exception_addresses cvar in cpu/backend/backend.cc. | `tools/ci/build_cpu_tests.py` | 219 | 1 |
-| `mmio_repeat_address` | file-static atomic, MMIOHandler hang diagnostics | Guest address of the last MMIO store handled. | `src/xenia/cpu/mmio_handler.cc` | 37, 613 | 2 |
-| `mmio_repeat_count` | file-static atomic, MMIOHandler hang diagnostics | How many MMIO stores in a row went to mmio_repeat_address. | `src/xenia/cpu/mmio_handler.cc` | 38, 615, 616, 624, 640 | 6 |
-| `mmio_guest_context` | local in MMIOHandler::ExceptionCallback (ARM64) | Guest register context of the faulting thread, read through host register x20 for the repeated-store report. | `src/xenia/cpu/mmio_handler.cc` | 617, 628, 629, 630, 631, 632, 633, 634, 635, 636, 654, 671, 688, 693, 698 | 16 |
+| `compile_one` | function, CPU test build script | Compiles one source unless its object is newer. | `tools/ci/build_cpu_tests.py` | 173, 219 | 2 |
+| `main` | function, CPU test build script | Parses arguments, compiles everything, archives the shared objects and links both test programs. | `tools/ci/build_cpu_tests.py` | 184, 260 | 2 |
+| `mmio_repeat_address` | file-static atomic, MMIOHandler hang diagnostics | Guest address of the last MMIO store handled. | `src/xenia/cpu/mmio_handler.cc` | 37, 645 | 2 |
+| `mmio_repeat_count` | file-static atomic, MMIOHandler hang diagnostics | How many MMIO stores in a row went to mmio_repeat_address. | `src/xenia/cpu/mmio_handler.cc` | 38, 647, 648, 656, 672 | 6 |
+| `mmio_guest_context` | local in MMIOHandler::ExceptionCallback (ARM64) | Guest register context of the faulting thread, read through host register x20 for the repeated-store report. | `src/xenia/cpu/mmio_handler.cc` | 649, 660, 661, 662, 663, 664, 665, 666, 667, 668, 686, 703, 720, 725, 730 | 16 |
 | `shm_attempt` | local in CreateFileMappingHandle (macOS only) | Attempt number when creating a shared memory object exclusively; attempts after the first add the process ID to the name. | `src/xenia/base/memory_posix.cc` | 486, 488, 490 | 5 |
-| `mmio_thread_state` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Guest thread state of the faulting thread, to reach the processor. | `src/xenia/cpu/mmio_handler.cc` | 639, 640, 641, 642 | 4 |
-| `mmio_function` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Guest function whose generated code holds the repeated store. | `src/xenia/cpu/mmio_handler.cc` | 642, 661, 662, 663, 664, 665, 667, 669 | 8 |
-| `mmio_dump` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Lambda that logs guest code words, eight per line. | `src/xenia/cpu/mmio_handler.cc` | 646, 667, 671, 703 | 4 |
-| `mmio_start` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Guest address the dump starts at (lambda parameter). | `src/xenia/cpu/mmio_handler.cc` | 646, 655, 657 | 3 |
-| `mmio_words` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Number of guest words to dump (lambda parameter). | `src/xenia/cpu/mmio_handler.cc` | 646, 647, 650 | 3 |
-| `mmio_line` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Index of the first word on the current dump line. | `src/xenia/cpu/mmio_handler.cc` | 647, 649, 650, 657, 674, 676, 683 | 12 |
-| `mmio_text` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Text of one dump line. | `src/xenia/cpu/mmio_handler.cc` | 648, 652, 658, 675, 678, 683 | 6 |
-| `mmio_word` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Index of the word being added to a dump line. | `src/xenia/cpu/mmio_handler.cc` | 649, 650, 651, 655, 676, 677, 680 | 9 |
-| `mmio_end` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | End address of the guest function, or start + 0x200 if unknown. | `src/xenia/cpu/mmio_handler.cc` | 662, 666, 669 | 3 |
+| `mmio_thread_state` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Guest thread state of the faulting thread, to reach the processor. | `src/xenia/cpu/mmio_handler.cc` | 671, 672, 673, 674 | 4 |
+| `mmio_function` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Guest function whose generated code holds the repeated store. | `src/xenia/cpu/mmio_handler.cc` | 674, 693, 694, 695, 696, 697, 699, 701 | 8 |
+| `mmio_dump` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Lambda that logs guest code words, eight per line. | `src/xenia/cpu/mmio_handler.cc` | 678, 699, 703, 735 | 4 |
+| `mmio_start` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Guest address the dump starts at (lambda parameter). | `src/xenia/cpu/mmio_handler.cc` | 678, 687, 689 | 3 |
+| `mmio_words` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Number of guest words to dump (lambda parameter). | `src/xenia/cpu/mmio_handler.cc` | 678, 679, 682 | 3 |
+| `mmio_line` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Index of the first word on the current dump line. | `src/xenia/cpu/mmio_handler.cc` | 679, 681, 682, 689, 706, 708, 715 | 12 |
+| `mmio_text` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Text of one dump line. | `src/xenia/cpu/mmio_handler.cc` | 680, 684, 690, 707, 710, 715 | 6 |
+| `mmio_word` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Index of the word being added to a dump line. | `src/xenia/cpu/mmio_handler.cc` | 681, 682, 683, 687, 708, 709, 712 | 9 |
+| `mmio_end` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | End address of the guest function, or start + 0x200 if unknown. | `src/xenia/cpu/mmio_handler.cc` | 694, 698, 701 | 3 |
 | `kXeniaAutoEnableTrollStoreJITOnLaunchPreferenceKey` | static NSString constant, iOS UI | User-defaults key of the "Auto-Enable JIT via TrollStore" toggle (stored as ios_auto_enable_jit_via_trollstore). | `src/xenia/ui/windowed_app_main_ios.mm` | 621, 3864, 12156, 12186 | 4 |
 | `jit_provider_name` | local in requestAutomaticStikDebugJITHandoffForPendingLaunchPath: | "TrollStore" or "StikDebug", for the status label and log lines. | `src/xenia/ui/windowed_app_main_ios.mm` | 12184, 12191, 12223, 12224, 12234, 12236 | 6 |
 | `trollstore_url` | local in requestAutomaticStikDebugJITHandoffForPendingLaunchPath: | apple-magnifier://enable-jit?bundle-id=... request for TrollStore. | `src/xenia/ui/windowed_app_main_ios.mm` | 12187, 12189, 12190 | 4 |
-| `mmio_frame` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Guest stack frame being walked (starts at r1). | `src/xenia/cpu/mmio_handler.cc` | 688, 690, 693, 694, 705 | 6 |
-| `mmio_depth` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Depth of the frame in the guest stack walk. | `src/xenia/cpu/mmio_handler.cc` | 689, 690, 691, 699, 701 | 5 |
-| `mmio_caller_frame` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Back-chain pointer: the caller's frame. | `src/xenia/cpu/mmio_handler.cc` | 692, 694, 698, 700, 705 | 6 |
-| `mmio_return` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Guest return address saved at -8 from the caller's frame. | `src/xenia/cpu/mmio_handler.cc` | 697, 700, 701, 702, 703 | 5 |
-| `unhandled_guest_fault_count` | function static atomic, MMIOHandler::ExceptionCallback | Guest-memory faults that were neither MMIO nor a watch, to log only the first ten. | `src/xenia/cpu/mmio_handler.cc` | 502, 503 | 2 |
-| `EmitVmxFmaV128InPlace` | function template, a64_sequences.cc | vmaddfp/vnmsubfp where FPCR.FZ flushes inputs: fmla in place, NaN test, PowerPC NaN order in the tail. | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3985, 4021, 4119 | 3 |
-| `Args` | template parameter of EmitVmxFmaV128InPlace | The sequence's EmitArgType. | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3984, 3985 | 2 |
-| `is_sub` | parameter of EmitVmxFmaV128InPlace | Multiply-subtract (negate the addend). | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3985, 3989 | 2 |
-| `d` | local in EmitVmxFmaV128InPlace | Destination register index. | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3987, 4012 | 2 |
-| `s1` | local in EmitVmxFmaV128InPlace | First multiplicand register. | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3992, 3994 | 2 |
-| `s2` | local in EmitVmxFmaV128InPlace | Second multiplicand register. | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3993, 3994 | 2 |
-| `done` | local label in EmitVmxFmaV128InPlace | Where the tail fixup returns. | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3995, 3997, 4004, 4011 | 4 |
-| `nan_lane` | local label in EmitVmxFmaV128InPlace | Tail code for a result with a NaN lane. | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3996, 4010 | 2 |
-| `src1` | lambda init-capture in EmitVmxFmaV128InPlace (with `i.src1`) | The first source operand, for the tail. | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3992, 3996, 4000 | 4 |
-| `src2` | lambda init-capture in EmitVmxFmaV128InPlace (with `i.src2`) | The second source operand, for the tail. | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3993, 3996, 4001 | 4 |
-| `src3` | lambda init-capture in EmitVmxFmaV128InPlace (with `i.src3`) | The addend, for the tail. | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3988, 3996, 4002 | 4 |
-| `scratch` | local in the tail lambda | GUEST_SCRATCH stack offset where the sources are saved for the fixup. | `src/xenia/cpu/backend/a64/a64_sequences.cc` | 3999, 4000, 4001, 4002 | 4 |
+| `mmio_frame` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Guest stack frame being walked (starts at r1). | `src/xenia/cpu/mmio_handler.cc` | 720, 722, 725, 726, 737 | 6 |
+| `mmio_depth` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Depth of the frame in the guest stack walk. | `src/xenia/cpu/mmio_handler.cc` | 721, 722, 723, 731, 733 | 5 |
+| `mmio_caller_frame` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Back-chain pointer: the caller's frame. | `src/xenia/cpu/mmio_handler.cc` | 724, 726, 730, 732, 737 | 6 |
+| `mmio_return` | local in MMIOHandler::ExceptionCallback (ARM64), hang diagnostics | Guest return address saved at -8 from the caller's frame. | `src/xenia/cpu/mmio_handler.cc` | 729, 732, 733, 734, 735 | 5 |
+| `unhandled_guest_fault_count` | function static atomic, MMIOHandler::ExceptionCallback | Guest-memory faults that were neither MMIO nor a watch, to log only the first ten. | `src/xenia/cpu/mmio_handler.cc` | 534, 535 | 2 |
+| `epilog_target` | local in A64Emitter::EmitTitleStopPollIOS (iOS only) | The function's epilog label, taken at the poll because tail code is emitted after the emitter drops it. | `src/xenia/cpu/backend/a64/a64_emitter.cc` | 592, 594, 603 | 3 |
 | `alpha` | parameter of XeResolveUnpack32bpp8RedSamples, XeResolveUnpack64bpp8RedUnswappedSamples and XeResolveLoad8RedPixelSamplesFromRaw; local of XeResolveLoad8RedColors | An 8 bit resolve reads alpha (k_8 with the swap bit, D3D's A8 copy). | `src/xenia/gpu/shaders/resolve.xesli` | 360, 365, 371, 383, 413, 484, 487, 505, 598, 627, 631, 803, 813, 825, 838, 847 | 16 |
 | `half_shift` | local in XeResolveUnpack64bpp8RedUnswappedSamples | 16 for the alpha half of the second dword, else 0. | `src/xenia/gpu/shaders/resolve.xesli` | 487, 490, 491, 494, 495, 496, 497, 498, 499, 500, 501 | 11 |
 | `LogFrequentXmaContextCreation` | static function, XMA hang diagnostics | Logs the caller, guest stack and code when XMACreateContext is called 1000 times (and every 200,000 after). | `src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc` | 69, 130 | 2 |
@@ -1191,10 +1178,8 @@ further edits.
 | `id_pos` | local in GetArgumentBufferLayoutKey | Position of a member's `[[id(` attribute. | `src/xenia/gpu/metal/msl_shader.cc` | 540, 541, 547, 561 | 4 |
 | `name_begin` | local in GetArgumentBufferLayoutKey | Start of the member name left out of the key. | `src/xenia/gpu/metal/msl_shader.cc` | 551, 552, 553, 554, 555, 557, 560 | 7 |
 | `device_address` | local in GetArgumentBufferLayoutKey | The device pointer, hashed into the key. | `src/xenia/gpu/metal/msl_shader.cc` | 569, 570, 571 | 3 |
-| `unresolved_calls` | static local in ResolveFunction (a64) | How many calls the a64 resolve thunk could not resolve (no function at the guest address); the first 16 are logged with the address and guest lr. | `src/xenia/cpu/backend/a64/a64_backend.cc` | 905, 906 | 2 |
 | `host_crash_context` | local in Emulator::ExceptionCallback (ARM64) | Host registers of the fault, for the host PC, link register and JIT state registers in the crash dump. | `src/xenia/emulator.cc` | 1744, 1755, 1756, 1757, 1758 | 8 |
 | `host_code_start` | local in Emulator::ExceptionCallback (ARM64) | Start of the machine code of the guest function the host PC was mapped to, for the offset in the crash dump. | `src/xenia/emulator.cc` | 1745, 1751, 1752, 1753, 1754 | 6 |
-| `longjmp_resumes` | static local in ResolveFunction (a64) | How many calls resumed inside a live frame (longjmp); the first 16 are logged with the target, its function, the frame and r1. | `src/xenia/cpu/backend/a64/a64_backend.cc` | 879, 880 | 2 |
 | `integer_bytes` | local in SpirvShaderTranslator::ProcessTextureFetchInstruction (integer textures) | Component width code the CPU put in bits 24:27 / 28:31 of the swizzle word: 0 none, 1 for 8 bits, 2 for 16 bits. | `src/xenia/gpu/spirv_shader_translator_fetch.cc` | 2413, 2429 | 2 |
 | `integer_unsigned_max` | local in SpirvShaderTranslator::ProcessTextureFetchInstruction (integer textures) | 2^(8 * integer_bytes) - 1 as uint. | `src/xenia/gpu/spirv_shader_translator_fetch.cc` | 2423, 2435, 2442 | 3 |
 | `integer_unsigned_scale` | local in SpirvShaderTranslator::ProcessTextureFetchInstruction (integer textures) | integer_unsigned_max as float, at least 1. | `src/xenia/gpu/spirv_shader_translator_fetch.cc` | 2432, 2464 | 2 |
@@ -1594,6 +1579,268 @@ further edits.
 | `ui_active` | parameter of OnUIState | Whether XAM UI is active now. | `src/xenia/kernel/xam/ui_input_filter.h` | 42 | 1 |
 | `ui_active` | parameter of OnUIState | Whether XAM UI is active now. | `src/xenia/kernel/xam/ui_input_filter.cc` | 47, 48, 54 | 3 |
 
+## Files taken from upstream XeniOS (CPU sync, 2026-12-01)
+
+Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` is one entry here, so the names inside it are not listed one by one. "Upstream" means the file is identical to that commit; otherwise the entry says what this branch keeps or leaves out. Names this branch writes itself in these files are still listed in the table above.
+
+| File | Upstream commit | Taken as |
+|---|---|---|
+| `src/xenia/base/backend_failure.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/base/backend_failure.h` | `0761cac73` | Upstream (new file) |
+| `src/xenia/base/guest_crash_info.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/base/guest_crash_info.h` | `0761cac73` | Upstream (new file) |
+| `src/xenia/base/platform.h` | `0761cac73` | Only upstream's SpinPause and the arm_acle.h include added; the rest is this branch's. |
+| `src/xenia/base/vec128.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_assembler.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_assembler.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_backend.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_backend.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_code_cache.cc` | `0761cac73` | Upstream, plus sys_icache_invalidate on Apple (the TrollStore mapping). |
+| `src/xenia/cpu/backend/a64/a64_code_cache.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_code_cache_posix.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_code_cache_win.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_emitter.cc` | `0761cac73` | Upstream, plus this branch's iOS title-stop poll (ExitCurrentGuestThreadForTitleStopIOS, EmitTitleStopPollIOS) and the xbyak_aarch64 include path. |
+| `src/xenia/cpu/backend/a64/a64_emitter.h` | `0761cac73` | Upstream, plus EmitTitleStopPollIOS and the xbyak_aarch64 include path. |
+| `src/xenia/cpu/backend/a64/a64_function.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_function.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_loop_promotion.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/backend/a64/a64_loop_promotion.h` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/backend/a64/a64_op.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_seq_control.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_seq_memory.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_seq_util.h` | `0761cac73` | Upstream, with this branch's xbyak_aarch64 include path. |
+| `src/xenia/cpu/backend/a64/a64_seq_vector.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_sequences.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_sequences.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_stack_layout.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_tracers.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/a64/a64_tracers.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/assembler.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/backend.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/backend.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/code_cache.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/code_cache_base.h` | `0761cac73` | This branch's TrollStore dual mapping kept; upstream's PatchCode, readable_base_address, chunked indirection commit (CommitIndirectionChunks, CommitIndirectionFault, ResetIndirectionRange), CopyCodeMap, is_host_to_guest_thunk and the indirection accessors added. CRLF kept. |
+| `src/xenia/cpu/backend/machine_info.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/null_backend.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/vrsqrte_table.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/backend/vrsqrte_table.h` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/backend/x64/x64_amdfx_extensions.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_assembler.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_backend.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_backend.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_code_cache.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_code_cache.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_code_cache_posix.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_code_cache_win.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_emitter.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_emitter.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_function.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_function.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_op.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_seq_control.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_seq_memory.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_seq_vector.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_sequences.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_sequences.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_stack_layout.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_tracers.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_tracers.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/backend/x64/x64_util.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/compiler/compiler_passes.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/compiler/passes/back_edge_walk.h` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/compiler/passes/constant_propagation_pass.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/compiler/passes/control_flow_simplification_pass.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/compiler/passes/dead_code_elimination_pass.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/compiler/passes/dead_cr_store_elimination_pass.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/compiler/passes/dead_cr_store_elimination_pass.h` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/compiler/passes/preempt_check_injection_pass.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/compiler/passes/preempt_check_injection_pass.h` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/compiler/passes/register_allocation_pass.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/compiler/passes/simplification_pass.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/compiler/passes/simplification_pass.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/compiler/passes/spin_wait_injection_pass.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/compiler/passes/spin_wait_injection_pass.h` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/context_allocation.h` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/cpu_flags.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/cpu_flags.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/entry_table.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/entry_table.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/export_resolver.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/export_resolver.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/function.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/function.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/function_debug_info.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/hir/hir_builder.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/hir/hir_builder.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/hir/instr.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/hir/instr.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/hir/opcodes.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/hir/opcodes.inl` | `0761cac73` | Upstream |
+| `src/xenia/cpu/hir/value.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/hir/value.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/jit_corpus.cc` | `0761cac73` | Upstream, without strip_pii (not on this branch). |
+| `src/xenia/cpu/jit_corpus.h` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/lzx.cc` | `0761cac73` | Upstream's LzxFrameDecoder added; this branch's bounds-checked lzxdelta_apply_patch kept. |
+| `src/xenia/cpu/lzx.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/mmio_handler.cc` | `0761cac73` | Upstream's access-violation callback with Exception*; this branch's QueryProtect-free Apple path and fault diagnostics kept. |
+| `src/xenia/cpu/mmio_handler.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/module.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/module.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_context.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_context.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_decode_data.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_emit_altivec.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_emit_alu.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_emit_control.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_emit_fpu.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_emit_memory.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_estimates.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/ppc_estimates.h` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/ppc_frontend.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_frontend.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_hir_builder.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_hir_builder.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_opcode.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_opcode_disasm.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_opcode_disasm_gen.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_opcode_info.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_opcode_lookup_gen.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_opcode_table_gen.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_scanner.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/ppc_translator.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr__gen_fctiwz.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr__gen_vmaxfp.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr__gen_vminfp.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr__gen_vupkhpx.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr__gen_vupklpx.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_addeo.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_addo.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_db16cyc.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_divwo.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_fabsx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_faddsx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_faddx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fcmpo.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fcmpu.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fctixz.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fmrx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fmulsx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fmulx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fnabsx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fnegx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fresx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_frspx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fselx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fsubsx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_fsubx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lbz.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lbzu.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_ld.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_ldu.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lfd.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lfs.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lha.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lhau.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lhbrx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lhz.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lhzu.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lmw.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lvlx128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lvlxl128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lvrx128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lvrxl128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lvx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lvx128.s` | `0761cac73` | Upstream, with the v100 instruction written as `.long` (this branch's binutils can't name v64 and up). |
+| `src/xenia/cpu/ppc/testing/instr_lvx_permute.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lvxl.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lvxl128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lwa.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lwbrx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lwz.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lwzu.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lxarx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_lxbrx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_mcrf.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_mcrfs.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_mcrxr.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_mffsx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_mtfsb.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_mtfsfix.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_mtfsfx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_mullwo.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_nego.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_seq_njm.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_single_nan.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_single_range.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_srad.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_sraw.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_stvx128.s` | `0761cac73` | Upstream, with the v100 instruction written as `.long` (this branch's binutils can't name v64 and up). |
+| `src/xenia/cpu/ppc/testing/instr_stwcx.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_subfco.s` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/ppc/testing/instr_vexptefp128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vlogefp.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vlogefp128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vmaddfp128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vmrghh.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vmrglh.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vmsum3fp128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vmsum4fp128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vnmsubfp128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vperm.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vpkd3d128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vrefp.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vrefp128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vrlimi128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/instr_vupkd3d128.s` | `0761cac73` | Upstream |
+| `src/xenia/cpu/ppc/testing/ppc_testing_main.cc` | `0761cac73` | Upstream, without XE_SOURCE_ROOT and strip_pii (the premake build defines neither). |
+| `src/xenia/cpu/ppc/testing/skip.txt` | `0761cac73` | Upstream |
+| `src/xenia/cpu/processor.cc` | `0761cac73` | Upstream, without the profiler dump section for trace counts (this branch's profiler has none). |
+| `src/xenia/cpu/processor.h` | `0761cac73` | Upstream, plus this branch's iOS title-stop flag; trace_counts_dump_section_ dropped. |
+| `src/xenia/cpu/stack_walker_win.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/a64_call_return_site_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/backend_integration_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/byte_swap_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/compare_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/context_allocation_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/convert_single_nan_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/dead_cr_store_elimination_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/extract_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/fcmp_ordered_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/fpscr_summary_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/host_call_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/memory_store_load_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/misc_opcode_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/mmio_load_store_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/opcode_coverage_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/pack_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/permute_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/processor_module_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/reserved_atomic_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/scalar_fp_nan_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/select_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/shl_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/shr_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/single_range_quirk_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/swizzle_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/vector_add_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/vector_max_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/vector_min_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/vector_nan_propagation_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/vector_rotate_left_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/vector_sha_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/vector_shl_bits_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/vector_shl_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/vector_shr_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/vmx_fpcr_isolation_test.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/testing/vmx_mode_scalar_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/testing/vscr_sat_test.cc` | `0761cac73` | Upstream (new file) |
+| `src/xenia/cpu/thread_state.cc` | `0761cac73` | Upstream |
+| `src/xenia/cpu/thread_state.h` | `0761cac73` | Upstream |
+| `src/xenia/cpu/xex_module.h` | `0761cac73` | This branch's file; upstream's AtomicSetInfoCacheFlags and the GetInstructionAddressFlags override added. Upstream's xex_module.cc is not taken (it needs mbedtls and changes the loader). |
+| `src/xenia/memory.cc` | `0761cac73` | This branch's file; AccessViolationCallback takes upstream's Exception* argument. |
+| `src/xenia/memory.h` | `0761cac73` | This branch's file; upstream's kernel_tlb, guest_tlbs_active, UserModeKernelAddress, TranslateForRead and PhysicalHeap::parent_heap added. There are no user mode views here, so the TLBs report inactive and the JIT keeps its membase path. |
+| `tools/ci/build_cpu_tests.py` | n/a | This branch's script; the backend.cc cvar renames are dropped, as upstream's backend.cc no longer defines those cvars. |
+
 ## Total references per name
 
 | Name | Total uses in project |
@@ -1703,8 +1950,6 @@ further edits.
 | `git` (build_cpu_tests.py) | 4 |
 | `compile_one` | 2 |
 | `main` (build_cpu_tests.py) | 2 |
-| `cpu_tests_duplicate_record_mmio_access_exceptions` | 1 |
-| `cpu_tests_duplicate_emit_mmio_aware_stores` | 1 |
 | `mmio_repeat_address` | 2 |
 | `mmio_repeat_count` | 6 |
 | `mmio_guest_context` | 16 |
@@ -2425,10 +2670,8 @@ further edits.
 | `id_pos` | 4 |
 | `name_begin` | 7 |
 | `device_address` | 3 |
-| `unresolved_calls` | 2 |
 | `host_crash_context` | 8 |
 | `host_code_start` | 6 |
-| `longjmp_resumes` | 2 |
 | `integer_bytes` | 2 |
 | `integer_unsigned_max` | 3 |
 | `integer_unsigned_scale` | 2 |
@@ -2488,18 +2731,6 @@ further edits.
 | `would_load` | 4 |
 | `texture_it` | 4 |
 | `signed_key` | 3 |
-| `EmitVmxFmaV128InPlace` | 3 |
-| `Args` | 2 |
-| `is_sub` | 2 |
-| `d` | 2 |
-| `s1` | 2 |
-| `s2` | 2 |
-| `done` | 4 |
-| `nan_lane` | 2 |
-| `src1` | 4 |
-| `src2` | 4 |
-| `src3` | 4 |
-| `scratch` | 4 |
 | `alpha` | 16 |
 | `half_shift` | 11 |
 | `metal_vertex_shader_fast_math` | 2 |
@@ -2778,8 +3009,27 @@ further edits.
 | `OnUIState` | 5 |
 | `ui_was_active_` | 3 |
 | `ui_active` | 4 |
+| `epilog_target` | 3 |
+| Upstream files recorded per file (section above) | 255 |
 
 ## Checks
+
+- CPU sync to XeniOS `0761cac73` (2026-12-01): the files are recorded per
+  file in "Files taken from upstream XeniOS" (option A). Rows dropped because
+  the names left with this branch's versions of those files:
+  `EmitVmxFmaV128InPlace` and its locals (upstream's in-place vmaddfp
+  replaces it), `unresolved_calls` and `longjmp_resumes` (upstream's
+  ResolveFunction), and the two `cpu_tests_duplicate_*` macros (upstream's
+  backend.cc no longer defines those cvars). Upstream names added to this
+  branch's own files (`SpinPause`, `AtomicSetInfoCacheFlags`, `kernel_tlb`,
+  `guest_tlbs_active`, `UserModeKernelAddress`, `TranslateForRead`,
+  `parent_heap`) keep upstream's names and roles and are covered by those
+  files' entries. `ExitCurrentGuestThreadForTitleStopIOS`,
+  `EmitTitleStopPollIOS`, `stop_word`, `stop`, `RequestTitleStopIOS`,
+  `ClearTitleStopRequestIOS`, `title_stop_requested_ios`,
+  `title_stop_requested_address_ios` and `ios_title_stop_requested_` came
+  from an earlier XeniOS and are unchanged; `loop` in EmitTitleStopPollIOS
+  has the name and role of `loop` in upstream's EmitPreemptCheck.
 
 - Input after XAM UI closes (`src/xenia/kernel/xam/ui_input_filter.h`,
   `.cc`) is ported from XeniOS 7a7b08993: `UIInputFilter`, `OnUIClosed`,
@@ -3158,7 +3408,8 @@ further edits.
   `db16cyc_last_tick`. Not ported: `spin_wait_release_handler` and the guest
   scheduler's fiber yield (the guest scheduler is off by default here; with
   it on, the release sleeps the dispatch thread). This branch keeps `yield`
-  after the count where XeniOS emits `isb`.
+  after the count where XeniOS emits `isb`. Superseded by the CPU sync to
+  `0761cac73`: those files are upstream's now (per-file entries above).
 - TextureCache::GetUsedTexturePotentialLoadMask (no callers before) now looks
   the texture up for a changed key; TraceWriter::WriteEvent clears the
   WriteMemoryReadCached set at each swap (no other callers of
@@ -3167,7 +3418,9 @@ further edits.
 - `a64_vmx_nan_fixup_in_tail` (a64_backend.cc, a64_sequences.cc) has the same
   name and default as XeniOS d4bd5eae9/9064ede4e, where it also covers
   vaddfp/vsubfp/vmulfp/vdivfp; here it covers only the multiply-add and
-  multiply-subtract (EmitVmxFmaV128InPlace, listed above). Not listed as new.
+  multiply-subtract (EmitVmxFmaV128InPlace). Not listed as new. Since the
+  CPU sync to `0761cac73` it is upstream's own definition (a64_backend.cc,
+  a64_seq_util.h).
 - `ffmpeg_disable_neon_on_arm64` default false on ARM64 too since build 9681
   (UPDATE_from_bool 2026-11-27 13h; `kLastCommittedUpdateDate` raised to it).
 - The 8 bit resolve's alpha selection (resolve.xesli) follows xenia-edge

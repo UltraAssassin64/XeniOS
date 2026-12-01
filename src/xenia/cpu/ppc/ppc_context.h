@@ -331,7 +331,7 @@ typedef struct alignas(64) PPCContext_s {
                             //                      01 = toward zero
                             //                      10 = toward +infinity
                             //                      11 = toward -infinity
-      uint32_t ni : 1;      // Floating-point non-IEEE mode
+      uint32_t ni : 1;      // Non-IEEE mode, not implemented: reads 0
       uint32_t xe : 1;      // IEEE floating-point inexact exception enable
       uint32_t ze : 1;      // IEEE floating-point zero divide exception enable
       uint32_t ue : 1;      // IEEE floating-point underflow exception enable
@@ -359,18 +359,18 @@ typedef struct alignas(64) PPCContext_s {
       uint32_t vxisi : 1;   // FP invalid op exception: infinity - infinity
                             // -- sticky
       uint32_t vxsnan : 1;  // FP invalid op exception: SNaN -- sticky
-      uint32_t
-          xx : 1;  // FP inexact exception                             -- sticky
-      uint32_t
-          zx : 1;  // FP zero divide exception                         -- sticky
-      uint32_t
-          ux : 1;  // FP underflow exception                           -- sticky
-      uint32_t
-          ox : 1;  // FP overflow exception                            -- sticky
+      uint32_t xx
+          : 1;  // FP inexact exception                             -- sticky
+      uint32_t zx
+          : 1;  // FP zero divide exception                         -- sticky
+      uint32_t ux
+          : 1;  // FP underflow exception                           -- sticky
+      uint32_t ox
+          : 1;  // FP overflow exception                            -- sticky
       uint32_t vx : 1;   // FP invalid operation exception summary
       uint32_t fex : 1;  // FP enabled exception summary
-      uint32_t
-          fx : 1;  // FP exception summary                             -- sticky
+      uint32_t fx
+          : 1;  // FP exception summary                             -- sticky
     } bits;
   } fpscr;  // Floating-point status and control register
 
@@ -390,11 +390,21 @@ typedef struct alignas(64) PPCContext_s {
   uint8_t xer_ca;
   uint8_t xer_ov;
   uint8_t xer_so;
+  // XER[25:31], the byte count of lswx and stswx
+  uint8_t xer_count;
 
   // Condition registers:
   // These are split to make it easier to do DCE on unused stores.
   uint64_t cr() const;
   void set_cr(uint64_t value);
+  // Only CA, OV, SO and the byte count are modelled, the rest read as zero.
+  uint32_t xer() const;
+  void set_xer(uint32_t value);
+  // The whole FPSCR, wherever its summary bits are kept.
+  uint32_t fpscr_value() const {
+    return fpscr.value | (uint32_t(fpscr_summary) << 28);
+  }
+  void set_fpscr_value(uint32_t value);
   // todo: remove, saturation should be represented by a vector
   uint8_t vscr_sat;
 
@@ -409,6 +419,12 @@ typedef struct alignas(64) PPCContext_s {
 
   // Thread ID assigned to this context.
   uint32_t thread_id;
+
+  // FPSCR FX, FEX, VX and OX (bits 31 to 28, shifted down) while the
+  // fpscr_summary_byte cvar is set; fpscr.value then keeps those four bits
+  // zero. Zero while the cvar is clear. Use fpscr_value and set_fpscr_value
+  // outside of generated code.
+  uint8_t fpscr_summary;
 
   // Global interrupt lock, held while interrupts are disabled or interrupts are
   // executing. This is shared among all threads and comes from the processor.
@@ -426,10 +442,31 @@ typedef struct alignas(64) PPCContext_s {
 
   uint8_t* physical_membase;
 
-  // Value of last reserved load
-  uint64_t reserved_val;
   ThreadState* thread_state;
   uint8_t* virtual_membase;
+
+  // Base of this thread's instruction coverage counter arena. The JIT
+  // increments these without synchronization so each thread owns its own.
+  // Every thread gets one, shared with others only if a private arena could
+  // not be reserved, so emitted counters never have to null check.
+  uint8_t* trace_counts;
+
+  // Nonzero asks the running fiber to yield at its next JIT safepoint. Other
+  // host threads write it as a single byte store, raced reads are benign. Not
+  // std::atomic because this struct lives in raw memory no constructor runs
+  // over.
+  uint8_t preempt_requested;
+
+  // Guest address of the last JIT safepoint this fiber executed, recorded only
+  // when log_safepoint_pc is on. A wedged fiber's link register names the last
+  // call it made, which is often nowhere near the loop it is actually stuck in;
+  // this names a block it provably reached.
+  uint32_t last_safepoint_pc;
+
+  // The tables Memory::kernel_tlb and user_tlb describe, for the address space
+  // virtual_membase shows. Null on hosts without them.
+  const uint64_t* tlb_read;
+  const uint64_t* tlb_write;
 
   template <typename T = uint8_t*>
   inline T TranslateVirtual(uint32_t guest_address) XE_RESTRICT const {
@@ -441,8 +478,9 @@ typedef struct alignas(64) PPCContext_s {
       host_address += 0x1000;
     }
 #else
-    if (xe::memory::allocation_granularity() > 0x1000 &&
-        guest_address >= 0xE0000000u) {
+    // Match vE0000000 PhysicalHeap shift (see Memory::TranslateVirtual).
+    if (guest_address >= 0xE0000000u &&
+        xe::memory::allocation_granularity() > 0x1000) {
       host_address += 0x1000;
     }
 #endif

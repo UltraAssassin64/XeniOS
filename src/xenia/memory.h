@@ -335,6 +335,7 @@ class PhysicalHeap : public BaseHeap {
   void ProvideReadWatchedEdgePages(uint32_t virtual_address, uint32_t length);
 
   uint32_t GetPhysicalAddress(uint32_t address) const;
+  BaseHeap* parent_heap() const { return parent_heap_; }
 
   uint32_t SystemPagenumToGuestPagenum(uint32_t num) const {
     uint32_t system_base = num << system_page_shift_;
@@ -491,6 +492,27 @@ class Memory {
   // Returns the guest physical address for the guest virtual address, or
   // UINT32_MAX if it can't be obtained.
   uint32_t GetPhysicalAddress(uint32_t address) const;
+
+  // The guest TLB tables the JIT translates through on hosts with pages bigger
+  // than 4 KB. This build has no user mode views, so they are never filled.
+  const uint64_t* kernel_tlb() const { return nullptr; }
+  bool guest_tlbs_active() const { return false; }
+
+  // The kernel address with the same contents as a user mode address. Without
+  // user mode views every address already is one.
+  uint32_t UserModeKernelAddress(uint32_t user_address) { return user_address; }
+
+  // Host memory to read what a kernel address shows. A physical window's view
+  // keeps the protection last set through that window, but the physical view
+  // keeps the latest set through any of them, so read through that.
+  const uint8_t* TranslateForRead(uint32_t kernel_address) {
+    auto heap = LookupHeap(kernel_address);
+    if (heap && heap->heap_type() == HeapType::kGuestPhysical) {
+      return TranslatePhysical<const uint8_t*>(
+          static_cast<PhysicalHeap*>(heap)->GetPhysicalAddress(kernel_address));
+    }
+    return TranslateVirtual<const uint8_t*>(kernel_address);
+  }
 
   // Zeros out a range of memory at the given guest address.
   void Zero(uint32_t address, uint32_t size);
@@ -668,10 +690,11 @@ class Memory {
                                           const void* host_address);
 
   bool AccessViolationCallback(global_unique_lock_type global_lock_locked_once,
-                               void* host_address, bool is_write);
+                               void* host_address, bool is_write,
+                               Exception* ex);
   static bool AccessViolationCallbackThunk(
       global_unique_lock_type global_lock_locked_once, void* context,
-      void* host_address, bool is_write);
+      void* host_address, bool is_write, Exception* ex);
 
   std::filesystem::path file_name_;
   uint32_t system_page_size_ = 0;

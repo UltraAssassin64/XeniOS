@@ -10,28 +10,24 @@
 #include "xenia/cpu/backend/backend.h"
 
 #include <cstring>
+#include <string>
 
+#include "xenia/base/byte_order.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/debugging.h"
+#include "xenia/base/logging.h"
+#include "xenia/base/platform.h"
+#include "xenia/base/threading.h"
+#include "xenia/cpu/ppc/ppc_context.h"
+#include "xenia/cpu/thread_state.h"
 
 DEFINE_bool(release_core_in_spin_waits, true,
-            "Release the host core from guest db16cyc spin-wait loops, "
-            "instead of spinning on it while the thread they wait on may "
-            "need it. Only the a64 backend does.",
+            "Release the host core from guest spin-wait loops, db16cyc delays "
+            "and short polling loops, instead of spinning on it while the "
+            "thread they wait on may need it. Only the a64 backend does.",
             "CPU");
-DEFINE_bool(record_mmio_access_exceptions, true,
-            "For guest addresses records whether we caught any MMIO accesses "
-            "for them. This info can then be used on a subsequent run to "
-            "instruct the recompiler to emit checks",
-            "CPU");
-
-DEFINE_bool(emit_mmio_aware_stores_for_recorded_exception_addresses, true,
-            "Uses info gathered via record_mmio_access_exceptions to emit "
-            "special loads/stores that are faster than trapping the exception",
-            "CPU");
-
-DEFINE_bool(log_mmio_recording, false,
-            "Log a small number of MMIO recording events for diagnostics.",
-            "CPU");
+DEFINE_bool(debugprint_trap_log, false,
+            "Log debugprint traps to the active debugger", "CPU");
 
 namespace xe {
 namespace cpu {
@@ -48,6 +44,63 @@ bool Backend::Initialize(Processor* processor) {
 void* Backend::AllocThreadData() { return nullptr; }
 
 void Backend::FreeThreadData(void* thread_data) {}
+
+void (*preempt_yield_handler)(void* raw_context) = nullptr;
+void (*spin_wait_release_handler)(void* raw_context,
+                                  uint64_t sleep_ns) = nullptr;
+
+uint64_t TrapDebugPrint(void* raw_context) {
+  auto thread_state =
+      reinterpret_cast<ppc::PPCContext_s*>(raw_context)->thread_state;
+  uint32_t str_ptr = uint32_t(thread_state->context()->r[3]);
+  uint32_t str_length = uint32_t(thread_state->context()->r[4]);
+  auto str = thread_state->memory()->TranslateVirtual<const char*>(str_ptr);
+  std::string message(str, str_length);
+  XELOGD("(DebugPrint) {}", message);
+  if (cvars::debugprint_trap_log) {
+    debugging::DebugPrint("(DebugPrint) {}", message);
+  }
+  return 0;
+}
+
+uint32_t AwaitReserveGranule(const std::atomic<uint32_t>& granule) {
+  // Bounded so a claim that never ends leaves the guest loop at its safepoint.
+  constexpr uint32_t kSpinsPerYield = 64;
+  constexpr uint32_t kYields = 4;
+  uint32_t generation = granule.load(std::memory_order_acquire);
+  for (uint32_t yields = 0; (generation & 1) && yields < kYields; ++yields) {
+    for (uint32_t spins = 0; (generation & 1) && spins < kSpinsPerYield;
+         ++spins) {
+      SpinPause();
+      generation = granule.load(std::memory_order_acquire);
+    }
+    if (generation & 1) {
+      threading::MaybeYield();
+      generation = granule.load(std::memory_order_acquire);
+    }
+  }
+  return generation;
+}
+
+uint32_t Backend::ReservedLoad32(ppc::PPCContext* context, uint32_t address) {
+  return xe::byte_swap(*context->TranslateVirtual<uint32_t*>(address));
+}
+
+uint64_t Backend::ReservedLoad64(ppc::PPCContext* context, uint32_t address) {
+  return xe::byte_swap(*context->TranslateVirtual<uint64_t*>(address));
+}
+
+bool Backend::ReservedStore32(ppc::PPCContext* context, uint32_t address,
+                              uint32_t value) {
+  *context->TranslateVirtual<uint32_t*>(address) = xe::byte_swap(value);
+  return true;
+}
+
+bool Backend::ReservedStore64(ppc::PPCContext* context, uint32_t address,
+                              uint64_t value) {
+  *context->TranslateVirtual<uint64_t*>(address) = xe::byte_swap(value);
+  return true;
+}
 
 }  // namespace backend
 }  // namespace cpu

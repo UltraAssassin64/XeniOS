@@ -28,6 +28,109 @@ Value* CalculateEA_0(PPCHIRBuilder& f, uint32_t ra, uint32_t rb);
 
 #define SHUFPS_SWAP_DWORDS 0x1B
 
+// Sets VSCR[SAT] if any lane of saturated is nonzero. SAT stays set until
+// mtvscr clears it. It's kept in vscr_sat, which mfvscr merges into the low
+// bit of VSCR, so a saturating instruction only ORs one byte. DID_SATURATE is
+// whether any lane is nonzero (a vptest on x64, a umaxv on ARM64), and the
+// simplification pass merges those of a block.
+static void SetSatIfAny(PPCHIRBuilder& f, Value* saturated) {
+  f.StoreSAT(f.Or(f.LoadSAT(), f.DidSaturate(saturated)));
+}
+
+// VSCR[SAT] after a saturating add or subtract: a lane saturated where the
+// result differs from the wrapping one
+static void StoreSatForAddSub(PPCHIRBuilder& f, Value* v, bool subtract,
+                              uint32_t va, uint32_t vb, TypeName part_type) {
+  Value* wrapped = subtract
+                       ? f.VectorSub(f.LoadVR(va), f.LoadVR(vb), part_type)
+                       : f.VectorAdd(f.LoadVR(va), f.LoadVR(vb), part_type);
+  SetSatIfAny(f, f.Xor(v, wrapped));
+}
+
+// VSCR[SAT] after a saturating pack: a lane of either input saturated where it
+// was outside the output's range. part_type is the input lanes' type. A signed
+// lane fits the signed output if all its bits from the output's sign bit up
+// agree, so if each agrees with the one below it.
+static void StoreSatForPack(PPCHIRBuilder& f, Value* v, uint32_t va,
+                            uint32_t vb, TypeName part_type, bool in_signed,
+                            bool out_signed) {
+  uint32_t bits = part_type == INT16_TYPE ? 8 : 16;
+  assert_true(in_signed || !out_signed);
+  // Bits above the output's, set in an input that doesn't fit
+  auto above = [&](uint32_t vr) -> Value* {
+    Value* input = f.LoadVR(vr);
+    return out_signed ? f.Xor(input, f.VectorAdd(input, input, part_type))
+                      : input;
+  };
+  Value* combined = above(va);
+  if (va != vb) {
+    combined = f.Or(combined, above(vb));
+  }
+  Value* max = f.LoadConstantVec128(part_type == INT16_TYPE ? vec128s(0x00FF)
+                                                            : vec128i(0xFFFF));
+  SetSatIfAny(f, f.VectorCompareUGT(combined, max, part_type));
+}
+
+// VSCR[SAT] after vctsxs and vctuxs: an input that truncates outside the
+// result's range saturates. A NaN converts to 0 without setting SAT, and the
+// compares are false for it.
+static void StoreSatForConvert(PPCHIRBuilder& f, Value* v, Value* input,
+                               bool is_unsigned) {
+  float limit = is_unsigned ? 4294967296.0f : 2147483648.0f;
+  float lowest = is_unsigned ? -1.0f : -2147483648.0f;
+  Value* too_large = f.VectorCompareSGE(
+      input, f.Splat(f.LoadConstantFloat32(limit), VEC128_TYPE), FLOAT32_TYPE);
+  Value* lowest_v = f.Splat(f.LoadConstantFloat32(lowest), VEC128_TYPE);
+  // Signed, the lowest value itself is in range; unsigned, -1 truncates to -1
+  Value* too_small = is_unsigned
+                         ? f.VectorCompareSGE(lowest_v, input, FLOAT32_TYPE)
+                         : f.VectorCompareSGT(lowest_v, input, FLOAT32_TYPE);
+  SetSatIfAny(f, f.Or(too_large, too_small));
+}
+
+// VSCR[SAT] after vpkd3d128: an element outside the range of its field
+// saturates, even one the mask doesn't write. The fields hold 3.0 + k * 2^-22,
+// so the bounds are those floats, and lanes the format has no field for get
+// infinite ones. A NaN packs as the field's minimum without setting SAT, and
+// the compares are false for it. The half float formats never set it.
+static void StoreSatForPackD3D(PPCHIRBuilder& f, Value* input, uint32_t type) {
+  struct Bounds {
+    uint32_t low[4];
+    uint32_t high[4];
+  };
+  static const Bounds kBounds[] = {
+      // D3DCOLOR: 0 to 255
+      {{0x40400000, 0x40400000, 0x40400000, 0x40400000},
+       {0x404000FF, 0x404000FF, 0x404000FF, 0x404000FF}},
+      // SHORT_2: -32767 to 32767 in x and y
+      {{0x403F8001, 0x403F8001, 0xFF800000, 0xFF800000},
+       {0x40407FFF, 0x40407FFF, 0x7F800000, 0x7F800000}},
+      // UINT_2101010: -511 to 511 in x, y and z, 0 to 3 in w
+      {{0x403FFE01, 0x403FFE01, 0x403FFE01, 0x40400000},
+       {0x404001FF, 0x404001FF, 0x404001FF, 0x40400003}},
+      // FLOAT16_2
+      {{0}, {0}},
+      // SHORT_4: -32767 to 32767
+      {{0x403F8001, 0x403F8001, 0x403F8001, 0x403F8001},
+       {0x40407FFF, 0x40407FFF, 0x40407FFF, 0x40407FFF}},
+      // FLOAT16_4
+      {{0}, {0}},
+      // ULONG_4202020: -524287 to 524287 in x, y and z, 0 to 15 in w
+      {{0x40380001, 0x40380001, 0x40380001, 0x40400000},
+       {0x4047FFFF, 0x4047FFFF, 0x4047FFFF, 0x4040000F}},
+  };
+  if (type == 3 || type == 5 || type > 6) {
+    return;
+  }
+  const Bounds& bounds = kBounds[type];
+  Value* low = f.LoadConstantVec128(
+      vec128i(bounds.low[0], bounds.low[1], bounds.low[2], bounds.low[3]));
+  Value* high = f.LoadConstantVec128(
+      vec128i(bounds.high[0], bounds.high[1], bounds.high[2], bounds.high[3]));
+  SetSatIfAny(f, f.Or(f.VectorCompareSGT(low, input, FLOAT32_TYPE),
+                      f.VectorCompareSGT(input, high, FLOAT32_TYPE)));
+}
+
 // Most of this file comes from:
 // http://biallas.net/doc/vmx128/vmx128.txt
 // https://github.com/kakaroto/ps3ida/blob/master/plugins/PPCAltivec/src/main.cpp
@@ -302,8 +405,11 @@ int InstrEmit_stvrxl128(PPCHIRBuilder& f, const InstrData& i) {
 
 int InstrEmit_mfvscr(PPCHIRBuilder& f, const InstrData& i) {
   // mfvscr VD - Move from VSCR to VD
-  f.StoreVR(i.VX.VD,
-            f.LoadContext(offsetof(PPCContext, vscr_vec), VEC128_TYPE));
+  // SAT is kept apart in vscr_sat (see SetSatIfAny), and goes in the low bit
+  Value* v = f.LoadContext(offsetof(PPCContext, vscr_vec), VEC128_TYPE);
+  Value* word = f.Or(f.Extract(v, (uint8_t)3, INT32_TYPE),
+                     f.ZeroExtend(f.LoadSAT(), INT32_TYPE));
+  f.StoreVR(i.VX.VD, f.Insert(v, uint64_t(3), word));
   return 0;
 }
 
@@ -317,6 +423,9 @@ int InstrEmit_mtvscr(PPCHIRBuilder& f, const InstrData& i) {
   Value* has_njm_value = f.Extract(v, (uint8_t)3, INT32_TYPE);
 
   f.SetNJM(f.IsTrue(f.And(has_njm_value, f.LoadConstantInt32(65536))));
+  // SAT, which the saturating instructions OR into vscr_sat
+  f.StoreSAT(
+      f.Truncate(f.And(has_njm_value, f.LoadConstantInt32(1)), INT8_TYPE));
 
   f.StoreContext(offsetof(PPCContext, vscr_vec), v);
   return 0;
@@ -348,7 +457,7 @@ int InstrEmit_vaddfp128(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vaddsbs(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT8_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, false, i.VX.VA, i.VX.VB, INT8_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -356,7 +465,7 @@ int InstrEmit_vaddsbs(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vaddshs(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT16_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, false, i.VX.VA, i.VX.VB, INT16_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -364,7 +473,7 @@ int InstrEmit_vaddshs(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vaddsws(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT32_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, false, i.VX.VA, i.VX.VB, INT32_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -379,7 +488,7 @@ int InstrEmit_vaddubm(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vaddubs(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT8_TYPE,
                          ARITHMETIC_UNSIGNED | ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, false, i.VX.VA, i.VX.VB, INT8_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -394,7 +503,7 @@ int InstrEmit_vadduhm(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vadduhs(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT16_TYPE,
                          ARITHMETIC_UNSIGNED | ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, false, i.VX.VA, i.VX.VB, INT16_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -409,7 +518,7 @@ int InstrEmit_vadduwm(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vadduws(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT32_TYPE,
                          ARITHMETIC_UNSIGNED | ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, false, i.VX.VA, i.VX.VB, INT32_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -522,14 +631,26 @@ int InstrEmit_vcuxwfp128(PPCHIRBuilder& f, const InstrData& i) {
   return InstrEmit_vcfux_(f, VX128_3_VD128, VX128_3_VB128, VX128_3_IMM);
 }
 
+// The input of vctsxs and vctuxs, scaled by 2^uimm. Unscaled it's the register
+// itself: all that a multiplication by 1 changes is to quiet NaNs, which
+// convert to 0 either way, and to flush denormals, which truncate to 0.
+static Value* LoadScaledForConvert(PPCHIRBuilder& f, uint32_t vb,
+                                   uint32_t uimm) {
+  Value* v = f.LoadVR(vb);
+  if (uimm) {
+    float fuimm = static_cast<float>(std::exp2(uimm));
+    v = f.Mul(v, f.Splat(f.LoadConstantFloat32(fuimm), VEC128_TYPE));
+  }
+  return v;
+}
+
 int InstrEmit_vctsxs_(PPCHIRBuilder& f, uint32_t vd, uint32_t vb,
                       uint32_t uimm) {
   // (VD) <- int_sat(VB as signed * 2^uimm)
-  float fuimm = static_cast<float>(std::exp2(uimm));
-  Value* v =
-      f.Mul(f.LoadVR(vb), f.Splat(f.LoadConstantFloat32(fuimm), VEC128_TYPE));
+  Value* v = LoadScaledForConvert(f, vb, uimm);
+  Value* input = v;
   v = f.VectorConvertF2I(v);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForConvert(f, v, input, false);
   f.StoreVR(vd, v);
   return 0;
 }
@@ -543,11 +664,10 @@ int InstrEmit_vcfpsxws128(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vctuxs_(PPCHIRBuilder& f, uint32_t vd, uint32_t vb,
                       uint32_t uimm) {
   // (VD) <- int_sat(VB as unsigned * 2^uimm)
-  float fuimm = static_cast<float>(std::exp2(uimm));
-  Value* v =
-      f.Mul(f.LoadVR(vb), f.Splat(f.LoadConstantFloat32(fuimm), VEC128_TYPE));
+  Value* v = LoadScaledForConvert(f, vb, uimm);
+  Value* input = v;
   v = f.VectorConvertF2I(v, ARITHMETIC_UNSIGNED);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForConvert(f, v, input, true);
   f.StoreVR(vd, v);
   return 0;
 }
@@ -560,23 +680,25 @@ int InstrEmit_vcfpuxws128(PPCHIRBuilder& f, const InstrData& i) {
 
 int InstrEmit_vcmpbfp_(PPCHIRBuilder& f, const InstrData& i, uint32_t vd,
                        uint32_t va, uint32_t vb, uint32_t rc) {
-  // if vA or vB are NaN, the 2 high-order bits are set (0xC0000000)
   Value* va_value = f.LoadVR(va);
   Value* vb_value = f.LoadVR(vb);
   Value* gt = f.VectorCompareSGT(va_value, vb_value, FLOAT32_TYPE);
-  Value* lt =
-      f.Not(f.VectorCompareSGE(va_value, f.Neg(vb_value), FLOAT32_TYPE));
-  Value* v =
-      f.Or(f.And(gt, f.LoadConstantVec128(vec128i(0x80000000, 0x80000000,
-                                                  0x80000000, 0x80000000))),
-           f.And(lt, f.LoadConstantVec128(vec128i(0x40000000, 0x40000000,
-                                                  0x40000000, 0x40000000))));
+  Value* lt = f.VectorCompareSGT(f.Neg(vb_value), va_value, FLOAT32_TYPE);
+  // A NaN in either operand is out of bounds both ways, so both bits are set.
+  Value* nan =
+      f.Not(f.And(f.VectorCompareEQ(va_value, va_value, FLOAT32_TYPE),
+                  f.VectorCompareEQ(vb_value, vb_value, FLOAT32_TYPE)));
+  Value* v = f.Or(f.And(f.Or(gt, nan),
+                        f.LoadConstantVec128(vec128i(0x80000000, 0x80000000,
+                                                     0x80000000, 0x80000000))),
+                  f.And(f.Or(lt, nan),
+                        f.LoadConstantVec128(vec128i(0x40000000, 0x40000000,
+                                                     0x40000000, 0x40000000))));
   f.StoreVR(vd, v);
   if (rc) {
-    // CR0:4 = 0; CR0:5 = VT == 0; CR0:6 = CR0:7 = 0;
-    // If all of the elements are within bounds, CR6[2] is set
-    // FIXME: Does not affect CR6[0], but the following function does.
-    f.UpdateCR6(f.Or(gt, lt));
+    // CR6[2] is set when every element was in bounds, and vcmpbfp writes no
+    // other bit. Testing the result rather than the mask keeps CR6[0] clear.
+    f.UpdateCR6(v);
   }
   return 0;
 }
@@ -785,16 +907,10 @@ int InstrEmit_vlogefp128(PPCHIRBuilder& f, const InstrData& i) {
 
 int InstrEmit_vmaddfp_(PPCHIRBuilder& f, uint32_t vd, uint32_t va, uint32_t vb,
                        uint32_t vc) {
-  /*
-      chrispy: testing on POWER8 revealed that altivec vmaddfp unconditionally
-     flushes denormal inputs to 0, regardless of NJM setting
-  */
-  Value* a = f.VectorDenormFlush(f.LoadVR(va));
-  Value* b = f.VectorDenormFlush(f.LoadVR(vb));
-  Value* c = f.VectorDenormFlush(f.LoadVR(vc));
+  // POWER8 testing showed that vmaddfp flushes denormal inputs to zero
+  // regardless of NJM.
   // (VD) <- ((VA) * (VC)) + (VB)
-  Value* v = f.MulAdd(a, c, b);
-  // todo: do denormal results also unconditionally become 0?
+  Value* v = f.MulAdd(f.LoadVR(va), f.LoadVR(vc), f.LoadVR(vb));
   f.StoreVR(vd, v);
   return 0;
 }
@@ -810,16 +926,9 @@ int InstrEmit_vmaddfp128(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_vmaddcfp128(PPCHIRBuilder& f, const InstrData& i) {
-  /*
-    see vmaddfp about these denormflushes
-  */
-  Value* a = f.VectorDenormFlush(f.LoadVR(VX128_VA128));
-  Value* b = f.VectorDenormFlush(f.LoadVR(VX128_VB128));
-  Value* d = f.VectorDenormFlush(f.LoadVR(VX128_VD128));
   // (VD) <- ((VA) * (VD)) + (VB)
-  Value* v = f.MulAdd(a, d, b);
-  f.StoreVR(VX128_VD128, v);
-  return 0;
+  return InstrEmit_vmaddfp_(f, VX128_VD128, VX128_VA128, VX128_VB128,
+                            VX128_VD128);
 }
 
 int InstrEmit_vmaxfp_(PPCHIRBuilder& f, uint32_t vd, uint32_t va, uint32_t vb) {
@@ -1067,9 +1176,8 @@ int InstrEmit_vmsumuhs(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vmsum3fp128(PPCHIRBuilder& f, const InstrData& i) {
   // Dot product XYZ.
   // (VD.xyzw) = (VA.x * VB.x) + (VA.y * VB.y) + (VA.z * VB.z)
-  Value* v = f.DotProduct3(f.LoadVR(VX128_VA128), f.LoadVR(VX128_VB128));
   // chrispy: denormal outputs for Dot product are unconditionally made 0
-  v = f.VectorDenormFlush(v);
+  Value* v = f.DotProduct3(f.LoadVR(VX128_VA128), f.LoadVR(VX128_VB128));
   f.StoreVR(VX128_VD128, v);
   return 0;
 }
@@ -1078,7 +1186,6 @@ int InstrEmit_vmsum4fp128(PPCHIRBuilder& f, const InstrData& i) {
   // Dot product XYZW.
   // (VD.xyzw) = (VA.x * VB.x) + (VA.y * VB.y) + (VA.z * VB.z) + (VA.w * VB.w)
   Value* v = f.DotProduct4(f.LoadVR(VX128_VA128), f.LoadVR(VX128_VB128));
-  v = f.VectorDenormFlush(v);
   f.StoreVR(VX128_VD128, v);
   return 0;
 }
@@ -1138,16 +1245,10 @@ int InstrEmit_vnmsubfp_(PPCHIRBuilder& f, uint32_t vd, uint32_t va, uint32_t vb,
   // NOTE2: we could make vnmsub a new opcode, and then do it in double
   // precision, rounding after the neg
 
-  /*
-  chrispy: this is untested, but i believe this has the same DAZ behavior for
-  inputs as vmadd
-  */
-
-  Value* a = f.VectorDenormFlush(f.LoadVR(va));
-  Value* b = f.VectorDenormFlush(f.LoadVR(vb));
-  Value* c = f.VectorDenormFlush(f.LoadVR(vc));
-
-  Value* v = f.Neg(f.MulSub(a, c, b));
+  // The negation belongs to the opcode: hardware leaves a NaN result's sign
+  // alone, so negating afterwards would flip every NaN this produces.
+  Value* v = f.MulSub(f.LoadVR(va), f.LoadVR(vc), f.LoadVR(vb),
+                      /*negate_result=*/true);
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1389,24 +1490,12 @@ int InstrEmit_vsel(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vsel128(PPCHIRBuilder& f, const InstrData& i) {
   return InstrEmit_vsel_(f, VX128_VD128, VX128_VA128, VX128_VB128, VX128_VD128);
 }
-// chrispy: this is test code for checking whether a game takes advantage of the
-// VSR/VSL undocumented/undefined variable shift behavior
-static void AssertShiftElementsOk(PPCHIRBuilder& f, Value* v) {
-#if 0
-  Value* splatted = f.Splat(f.Extract(v, (uint8_t)0, INT8_TYPE), VEC128_TYPE);
-
-  Value* checkequal = f.Xor(splatted, v);
-  f.DebugBreakTrue(f.IsTrue(checkequal));
-#endif
-}
+// vsl and vsr shift each byte by the low 3 bits of its own byte of VB, taking
+// bits from the byte next to it. The books leave counts that differ
+// undefined. Code nearly always splats the count, and the backends check for
+// that.
 int InstrEmit_vsl(PPCHIRBuilder& f, const InstrData& i) {
-  Value* va = f.LoadVR(i.VX.VA);
-  Value* vb = f.LoadVR(i.VX.VB);
-
-  AssertShiftElementsOk(f, vb);
-  Value* v =
-      f.Shl(va, f.And(f.Extract(vb, 15, INT8_TYPE), f.LoadConstantInt8(0b111)));
-  f.StoreVR(i.VX.VD, v);
+  f.StoreVR(i.VX.VD, f.VectorShlBits(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB)));
   return 0;
 }
 
@@ -1469,8 +1558,20 @@ int InstrEmit_vsldoi_(PPCHIRBuilder& f, uint32_t vd, uint32_t va, uint32_t vb,
   // vsldoi128 vr63,vr63,vr63,4
   // (ABCD ABCD) << 4b = (BCDA)
   // (VA << SH) OR (VB >> (16 - SH))
-  Value* control = f.LoadConstantVec128(__vsldoi_table[sh]);
-  Value* v = f.Permute(control, f.LoadVR(va), f.LoadVR(vb), INT8_TYPE);
+  Value* v;
+  if (!(sh & 3)) {
+    // Word aligned, so a word permute does it. Source word sh/4 + i encodes as
+    // is: lane in bits 0-1, vb select in bit 2.
+    uint32_t control = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+      control |= ((sh >> 2) + i) << (i * 8);
+    }
+    v = f.Permute(f.LoadConstantUint32(control), f.LoadVR(va), f.LoadVR(vb),
+                  INT32_TYPE);
+  } else {
+    Value* control = f.LoadConstantVec128(__vsldoi_table[sh]);
+    v = f.Permute(control, f.LoadVR(va), f.LoadVR(vb), INT8_TYPE);
+  }
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1521,8 +1622,10 @@ int InstrEmit_vsplth(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vspltw_(PPCHIRBuilder& f, uint32_t vd, uint32_t vb,
                       uint32_t uimm) {
   // (VD.xyzw) <- (VB.uimm)
-  Value* w = f.Extract(f.LoadVR(vb), uimm & 0x3, INT32_TYPE);
-  Value* v = f.Splat(w, VEC128_TYPE);
+  // One vpshufd, instead of extracting the word to a GPR and splatting it
+  uint32_t word = uimm & 0x3;
+  Value* v = f.Swizzle(f.LoadVR(vb), INT32_TYPE,
+                       MakeSwizzleMask(word, word, word, word));
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1585,14 +1688,7 @@ int InstrEmit_vspltisw128(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_vsr(PPCHIRBuilder& f, const InstrData& i) {
-  Value* va = f.LoadVR(i.VX.VA);
-  Value* vb = f.LoadVR(i.VX.VB);
-
-  AssertShiftElementsOk(f, vb);
-
-  Value* v =
-      f.Shr(va, f.And(f.Extract(vb, 15, INT8_TYPE), f.LoadConstantInt8(0b111)));
-  f.StoreVR(i.VX.VD, v);
+  f.StoreVR(i.VX.VD, f.VectorShrBits(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB)));
   return 0;
 }
 
@@ -1694,7 +1790,7 @@ int InstrEmit_vsubsbs(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTS(VA) + ¬EXTS(VB) + 1, -128, 127)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT8_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, true, i.VX.VA, i.VX.VB, INT8_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1703,7 +1799,7 @@ int InstrEmit_vsubshs(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTS(VA) + ¬EXTS(VB) + 1, -2^15, 2^15-1)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT16_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, true, i.VX.VA, i.VX.VB, INT16_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1712,7 +1808,7 @@ int InstrEmit_vsubsws(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTS(VA) + ¬EXTS(VB) + 1, -2^31, 2^31-1)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT32_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, true, i.VX.VA, i.VX.VB, INT32_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1745,7 +1841,7 @@ int InstrEmit_vsububs(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTZ(VA) + ¬EXTZ(VB) + 1, 0, 256)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT8_TYPE,
                          ARITHMETIC_SATURATE | ARITHMETIC_UNSIGNED);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, true, i.VX.VA, i.VX.VB, INT8_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1754,7 +1850,7 @@ int InstrEmit_vsubuhs(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTZ(VA) + ¬EXTZ(VB) + 1, 0, 2^16-1)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT16_TYPE,
                          ARITHMETIC_SATURATE | ARITHMETIC_UNSIGNED);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, true, i.VX.VA, i.VX.VB, INT16_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1763,7 +1859,7 @@ int InstrEmit_vsubuws(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTZ(VA) + ¬EXTZ(VB) + 1, 0, 2^32-1)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT32_TYPE,
                          ARITHMETIC_SATURATE | ARITHMETIC_UNSIGNED);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForAddSub(f, v, true, i.VX.VA, i.VX.VB, INT32_TYPE);
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1838,7 +1934,7 @@ int InstrEmit_vpkshss_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_8_IN_16 | PACK_TYPE_IN_SIGNED |
                         PACK_TYPE_OUT_SIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForPack(f, v, va, vb, INT16_TYPE, true, true);
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1860,7 +1956,7 @@ int InstrEmit_vpkswss_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_16_IN_32 | PACK_TYPE_IN_SIGNED |
                         PACK_TYPE_OUT_SIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForPack(f, v, va, vb, INT32_TYPE, true, true);
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1882,7 +1978,7 @@ int InstrEmit_vpkswus_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_16_IN_32 | PACK_TYPE_IN_SIGNED |
                         PACK_TYPE_OUT_UNSIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForPack(f, v, va, vb, INT32_TYPE, true, false);
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1924,7 +2020,7 @@ int InstrEmit_vpkuhus_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_8_IN_16 | PACK_TYPE_IN_UNSIGNED |
                         PACK_TYPE_OUT_UNSIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForPack(f, v, va, vb, INT16_TYPE, false, false);
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1946,7 +2042,7 @@ int InstrEmit_vpkshus_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_8_IN_16 | PACK_TYPE_IN_SIGNED |
                         PACK_TYPE_OUT_UNSIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForPack(f, v, va, vb, INT16_TYPE, true, false);
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1988,7 +2084,7 @@ int InstrEmit_vpkuwus_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_16_IN_32 | PACK_TYPE_IN_UNSIGNED |
                         PACK_TYPE_OUT_UNSIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  StoreSatForPack(f, v, va, vb, INT32_TYPE, false, false);
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1999,56 +2095,32 @@ int InstrEmit_vpkuwus128(PPCHIRBuilder& f, const InstrData& i) {
   return InstrEmit_vpkuwus_(f, VX128_VD128, VX128_VA128, VX128_VB128);
 }
 
-int InstrEmit_vupkhpx(PPCHIRBuilder& f, const InstrData& i) {
-  auto AndU32Vec = [&f](Value* input, uint32_t mask) {
-    return f.And(input, f.LoadConstantVec128(vec128i(mask)));
-  };
-  auto ShlU32Vec = [&f](Value* input, uint32_t shift) {
-    return f.VectorShl(input, f.LoadConstantVec128(vec128i(shift)), INT32_TYPE);
-  };
-  auto ShaU32Vec = [&f](Value* input, uint32_t shift) {
-    return f.VectorSha(input, f.LoadConstantVec128(vec128i(shift)), INT32_TYPE);
-  };
-
-  // Unpack high 4 packed ARGB1555 pixels to words:
-  // bit 15   -> sign-extended alpha byte.
-  // bits 10:14, 5:9, 0:4 -> red, green, blue low 5 bits in each byte.
-  Value* pixels = f.Unpack(f.LoadVR(i.VX.VB),
-                           PACK_TYPE_TO_HI | PACK_TYPE_16_IN_32 |
-                               PACK_TYPE_IN_SIGNED | PACK_TYPE_OUT_SIGNED);
-  pixels = AndU32Vec(pixels, 0x0000FFFFu);
-  Value* alpha = AndU32Vec(ShaU32Vec(ShlU32Vec(pixels, 16), 31), 0xFF000000u);
-  Value* red = AndU32Vec(ShlU32Vec(pixels, 6), 0x001F0000u);
-  Value* green = AndU32Vec(ShlU32Vec(pixels, 3), 0x00001F00u);
-  Value* blue = AndU32Vec(pixels, 0x0000001Fu);
-
-  f.StoreVR(i.VX.VD, f.Or(alpha, f.Or(red, f.Or(green, blue))));
+int InstrEmit_vupkpx_(PPCHIRBuilder& f, const InstrData& i, uint32_t half) {
+  // Vector Unpack High/Low Pixel
+  // Each 1:5:5:5 halfword becomes a word: the sign bit extended to a byte, then
+  // each 5-bit field zero-extended to a byte. Sign-extending the halfwords to
+  // words gives the first byte, then the fields are shifted into place.
+  Value* v = f.Unpack(f.LoadVR(i.VX.VB), half | PACK_TYPE_16_IN_32 |
+                                             PACK_TYPE_IN_SIGNED |
+                                             PACK_TYPE_OUT_SIGNED);
+  Value* sign = f.And(v, f.LoadConstantVec128(vec128i(0xFF000000)));
+  Value* red =
+      f.And(f.VectorShl(v, f.LoadConstantVec128(vec128i(6)), INT32_TYPE),
+            f.LoadConstantVec128(vec128i(0x001F0000)));
+  Value* green =
+      f.And(f.VectorShl(v, f.LoadConstantVec128(vec128i(3)), INT32_TYPE),
+            f.LoadConstantVec128(vec128i(0x00001F00)));
+  Value* blue = f.And(v, f.LoadConstantVec128(vec128i(0x0000001F)));
+  f.StoreVR(i.VX.VD, f.Or(f.Or(sign, red), f.Or(green, blue)));
   return 0;
 }
 
+int InstrEmit_vupkhpx(PPCHIRBuilder& f, const InstrData& i) {
+  return InstrEmit_vupkpx_(f, i, PACK_TYPE_TO_HI);
+}
+
 int InstrEmit_vupklpx(PPCHIRBuilder& f, const InstrData& i) {
-  auto AndU32Vec = [&f](Value* input, uint32_t mask) {
-    return f.And(input, f.LoadConstantVec128(vec128i(mask)));
-  };
-  auto ShlU32Vec = [&f](Value* input, uint32_t shift) {
-    return f.VectorShl(input, f.LoadConstantVec128(vec128i(shift)), INT32_TYPE);
-  };
-  auto ShaU32Vec = [&f](Value* input, uint32_t shift) {
-    return f.VectorSha(input, f.LoadConstantVec128(vec128i(shift)), INT32_TYPE);
-  };
-
-  // Unpack low 4 packed ARGB1555 pixels to words.
-  Value* pixels = f.Unpack(f.LoadVR(i.VX.VB),
-                           PACK_TYPE_TO_LO | PACK_TYPE_16_IN_32 |
-                               PACK_TYPE_IN_SIGNED | PACK_TYPE_OUT_SIGNED);
-  pixels = AndU32Vec(pixels, 0x0000FFFFu);
-  Value* alpha = AndU32Vec(ShaU32Vec(ShlU32Vec(pixels, 16), 31), 0xFF000000u);
-  Value* red = AndU32Vec(ShlU32Vec(pixels, 6), 0x001F0000u);
-  Value* green = AndU32Vec(ShlU32Vec(pixels, 3), 0x00001F00u);
-  Value* blue = AndU32Vec(pixels, 0x0000001Fu);
-
-  f.StoreVR(i.VX.VD, f.Or(alpha, f.Or(red, f.Or(green, blue))));
-  return 0;
+  return InstrEmit_vupkpx_(f, i, PACK_TYPE_TO_LO);
 }
 
 int InstrEmit_vupkhsh_(PPCHIRBuilder& f, uint32_t vd, uint32_t vb) {
@@ -2064,7 +2136,6 @@ int InstrEmit_vupkhsh(PPCHIRBuilder& f, const InstrData& i) {
   return InstrEmit_vupkhsh_(f, i.VX.VD, i.VX.VB);
 }
 int InstrEmit_vupkhsh128(PPCHIRBuilder& f, const InstrData& i) {
-  assert_zero(VX128_VA128);
   return InstrEmit_vupkhsh_(f, VX128_VD128, VX128_VB128);
 }
 
@@ -2081,7 +2152,6 @@ int InstrEmit_vupklsh(PPCHIRBuilder& f, const InstrData& i) {
   return InstrEmit_vupklsh_(f, i.VX.VD, i.VX.VB);
 }
 int InstrEmit_vupklsh128(PPCHIRBuilder& f, const InstrData& i) {
-  assert_zero(VX128_VA128);
   return InstrEmit_vupklsh_(f, VX128_VD128, VX128_VB128);
 }
 
@@ -2098,11 +2168,6 @@ int InstrEmit_vupkhsb(PPCHIRBuilder& f, const InstrData& i) {
   return InstrEmit_vupkhsb_(f, i.VX.VD, i.VX.VB);
 }
 int InstrEmit_vupkhsb128(PPCHIRBuilder& f, const InstrData& i) {
-  uint32_t va = VX128_VA128;
-  if (va == 0x60) {
-    // Hrm, my instruction tables suck.
-    return InstrEmit_vupkhsh_(f, VX128_VD128, VX128_VB128);
-  }
   return InstrEmit_vupkhsb_(f, VX128_VD128, VX128_VB128);
 }
 
@@ -2119,11 +2184,6 @@ int InstrEmit_vupklsb(PPCHIRBuilder& f, const InstrData& i) {
   return InstrEmit_vupklsb_(f, i.VX.VD, i.VX.VB);
 }
 int InstrEmit_vupklsb128(PPCHIRBuilder& f, const InstrData& i) {
-  uint32_t va = VX128_VA128;
-  if (va == 0x60) {
-    // Hrm, my instruction tables suck.
-    return InstrEmit_vupklsh_(f, VX128_VD128, VX128_VB128);
-  }
   return InstrEmit_vupklsb_(f, VX128_VD128, VX128_VB128);
 }
 
@@ -2134,6 +2194,7 @@ int InstrEmit_vpkd3d128(PPCHIRBuilder& f, const InstrData& i) {
   uint32_t pack = i.VX128_4.IMM & 0x3;
   uint32_t shift = i.VX128_4.z;
   Value* v = f.LoadVR(vb);
+  StoreSatForPackD3D(f, v, type);
   switch (type) {
     case 0:  // VPACK_D3DCOLOR
       v = f.Pack(v, PACK_TYPE_D3DCOLOR);
@@ -2526,10 +2587,12 @@ void RegisterEmitCategoryAltivec() {
   XEREGISTERINSTR(vupkhsb);
   XEREGISTERINSTR(vupkhsb128);
   XEREGISTERINSTR(vupkhsh);
+  XEREGISTERINSTR(vupkhsh128);
   XEREGISTERINSTR(vupklpx);
   XEREGISTERINSTR(vupklsb);
   XEREGISTERINSTR(vupklsb128);
   XEREGISTERINSTR(vupklsh);
+  XEREGISTERINSTR(vupklsh128);
   XEREGISTERINSTR(vupkd3d128);
   XEREGISTERINSTR(vxor);
   XEREGISTERINSTR(vxor128);

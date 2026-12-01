@@ -12,6 +12,11 @@
 #include "xenia/base/byte_order.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/profiling.h"
+#include "xenia/cpu/cpu_flags.h"
+#include "xenia/cpu/ppc/ppc_context.h"
+
+#include <unordered_map>
+#include <vector>
 namespace xe {
 namespace cpu {
 namespace compiler {
@@ -28,9 +33,405 @@ SimplificationPass::SimplificationPass() : ConditionalGroupSubpass() {}
 
 SimplificationPass::~SimplificationPass() {}
 
+static bool IsInSingleRange(const Value* v) {
+  return v && v->IsInSingleRange();
+}
+
+// IsInSingleRange and IsNeverWideNan stop at a load_context, so carry the
+// proofs for the 32 FPR context slots across blocks: a forward must-analysis
+// where a slot is clean if every path to it stored a clean value. Loads of
+// clean slots are tagged VALUE_IN_SINGLE_RANGE or VALUE_NEVER_WIDE_NAN, already
+// while the analysis runs, so that a value worked out from a loop's own loads
+// (a sign flipped every time around) keeps the proof too.
+namespace {
+
+constexpr size_t kGuestFPRCount = 32;
+constexpr uint32_t kGuestFPRBase =
+    static_cast<uint32_t>(offsetof(ppc::PPCContext, f));
+constexpr uint32_t kGuestFPRSize =
+    static_cast<uint32_t>(sizeof(double) * kGuestFPRCount);
+
+// The slots a proof holds for, one bit each.
+struct CleanFPRs {
+  uint32_t in_single_range;
+  uint32_t never_wide_nan;
+
+  CleanFPRs operator&(const CleanFPRs& other) const {
+    return {in_single_range & other.in_single_range,
+            never_wide_nan & other.never_wide_nan};
+  }
+  bool operator==(const CleanFPRs&) const = default;
+  void Clear(uint32_t slots) {
+    in_single_range &= ~slots;
+    never_wide_nan &= ~slots;
+  }
+};
+constexpr CleanFPRs kNoneClean = {0, 0};
+constexpr CleanFPRs kAllClean = {~uint32_t(0), ~uint32_t(0)};
+constexpr uint32_t kFPRProofFlags =
+    VALUE_IN_SINGLE_RANGE | VALUE_NEVER_WIDE_NAN;
+
+// Exactly one whole FPR, which is the only shape the proof describes.
+bool GuestFPRSlot(uint32_t offset, TypeName type, size_t* out_index) {
+  if (type != FLOAT64_TYPE || offset < kGuestFPRBase ||
+      offset >= kGuestFPRBase + kGuestFPRSize) {
+    return false;
+  }
+  const uint32_t byte = offset - kGuestFPRBase;
+  if (byte % sizeof(double)) {
+    return false;
+  }
+  *out_index = byte / sizeof(double);
+  return true;
+}
+
+// Anything that can write a guest FPR without a visible store. Not
+// OPCODE_FLAG_VOLATILE, which conditional branches carry too. Not a preemption
+// check either: its yield runs other threads on their own contexts and nothing
+// writes the FPRs of a thread that is not running.
+bool ClobbersGuestContext(const Instr* i) {
+  switch (i->GetOpcodeNum()) {
+    case OPCODE_CALL:
+    case OPCODE_CALL_TRUE:
+    case OPCODE_CALL_INDIRECT:
+    case OPCODE_CALL_INDIRECT_TRUE:
+    case OPCODE_CALL_EXTERN:
+    case OPCODE_TRAP:
+    case OPCODE_TRAP_TRUE:
+    case OPCODE_DEBUG_BREAK:
+    case OPCODE_DEBUG_BREAK_TRUE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+bool SimplificationPass::PropagateGuestFPRProofs(
+    HIRBuilder* builder) {
+  // Block::ordinal is 16 bits.
+  std::vector<const Block*> blocks;
+  for (Block* b = builder->first_block(); b; b = b->next) {
+    if (blocks.size() > UINT16_MAX) {
+      return false;
+    }
+    b->ordinal = static_cast<uint16_t>(blocks.size());
+    blocks.push_back(b);
+  }
+  const size_t block_count = blocks.size();
+  if (!block_count) {
+    return false;
+  }
+  // A branch into a block that is no longer in the function, which code that
+  // never runs (data decoded as instructions) can leave, has no edge to track.
+  for (const Block* b : blocks) {
+    for (const Instr* i = b->instr_head; i; i = i->next) {
+      const Label* target = i->BranchLabel();
+      if (target && (!target->block || target->block->ordinal >= block_count ||
+                     blocks[target->block->ordinal] != target->block)) {
+        return false;
+      }
+    }
+  }
+
+  // The FPR loads an earlier run has not proven everything about, with the
+  // flags it left. A tag this run adds holds only once the analysis converged.
+  std::unordered_map<Value*, uint32_t> loads;
+  for (const Block* b : blocks) {
+    for (const Instr* i = b->instr_head; i; i = i->next) {
+      size_t slot;
+      if (i->GetOpcodeNum() == OPCODE_LOAD_CONTEXT && i->dest &&
+          GuestFPRSlot(static_cast<uint32_t>(i->src1.offset), i->dest->type,
+                       &slot) &&
+          (i->dest->flags & kFPRProofFlags) != kFPRProofFlags) {
+        loads.emplace(i->dest, i->dest->flags);
+      }
+    }
+  }
+  if (loads.empty()) {
+    return false;
+  }
+
+  // Walks a block from the clean set at its entry, handing the set at each
+  // branch to on_branch and tagging the FPR loads that the set proves clean.
+  bool changed = false;
+  const auto transfer = [&changed, &loads](Block* block, CleanFPRs clean,
+                                           auto&& on_branch) {
+    for (Instr* i = block->instr_head; i; i = i->next) {
+      if (const Label* target = i->BranchLabel()) {
+        on_branch(target->block, clean);
+        continue;
+      }
+      if (ClobbersGuestContext(i)) {
+        clean = kNoneClean;
+        continue;
+      }
+      const Opcode op = i->GetOpcodeNum();
+      const uint32_t offset = static_cast<uint32_t>(i->src1.offset);
+      size_t slot;
+      if (op == OPCODE_LOAD_CONTEXT) {
+        const auto load = loads.find(i->dest);
+        if (load != loads.end() &&
+            GuestFPRSlot(offset, i->dest->type, &slot)) {
+          const uint32_t bit = uint32_t(1) << slot;
+          uint32_t flags = load->second;
+          if (clean.in_single_range & bit) {
+            flags |= VALUE_IN_SINGLE_RANGE;
+          }
+          if (clean.never_wide_nan & bit) {
+            flags |= VALUE_NEVER_WIDE_NAN;
+          }
+          changed |= flags != i->dest->flags;
+          i->dest->flags = flags;
+        }
+        continue;
+      }
+      if (op != OPCODE_STORE_CONTEXT) {
+        continue;
+      }
+      Value* stored = i->src2.value;
+      if (GuestFPRSlot(offset, stored->type, &slot)) {
+        const uint32_t bit = uint32_t(1) << slot;
+        clean.Clear(bit);
+        if (IsInSingleRange(stored)) {
+          clean.in_single_range |= bit;
+        }
+        if (stored->IsNeverWideNan()) {
+          clean.never_wide_nan |= bit;
+        }
+        continue;
+      }
+      // A store of another shape that lands anywhere in the register file
+      // leaves those registers holding bytes this proof never described.
+      const uint32_t size = static_cast<uint32_t>(GetTypeSize(stored->type));
+      const uint32_t end = offset + size;
+      if (end > kGuestFPRBase && offset < kGuestFPRBase + kGuestFPRSize) {
+        const uint32_t lo = offset < kGuestFPRBase ? 0 : offset - kGuestFPRBase;
+        const uint32_t hi = std::min(end - kGuestFPRBase, kGuestFPRSize);
+        for (uint32_t byte = lo; byte < hi; ++byte) {
+          clean.Clear(uint32_t(1) << (byte / sizeof(double)));
+        }
+      }
+    }
+    return clean;
+  };
+
+  // The edges in walk order, each a branch or a fall-through. Each carries the
+  // clean set at its own instruction, which a mid-block branch needs.
+  const auto falls_through = [](const Block* block) {
+    const Instr* last = block->instr_tail;
+    return block->next && !(last && (last->GetOpcodeNum() == OPCODE_BRANCH ||
+                                     last->GetOpcodeNum() == OPCODE_RETURN));
+  };
+  std::vector<size_t> first_edge(block_count);
+  std::vector<std::vector<size_t>> incoming(block_count);
+  size_t edge_count = 0;
+  for (Block* block = builder->first_block(); block; block = block->next) {
+    first_edge[block->ordinal] = edge_count;
+    for (Instr* i = block->instr_head; i; i = i->next) {
+      if (const Label* target = i->BranchLabel()) {
+        incoming[target->block->ordinal].push_back(edge_count++);
+      }
+    }
+    if (falls_through(block)) {
+      incoming[block->next->ordinal].push_back(edge_count++);
+    }
+  }
+  std::vector<CleanFPRs> edge_clean(edge_count, kAllClean);
+  // The entry block inherits the caller's registers, which say nothing, and a
+  // block no edge reaches is entered from somewhere the proof cannot see.
+  const auto entry_of = [&](const Block* block) {
+    if (block->ordinal == 0 || incoming[block->ordinal].empty()) {
+      return kNoneClean;
+    }
+    CleanFPRs clean = kAllClean;
+    for (size_t e : incoming[block->ordinal]) {
+      clean = clean & edge_clean[e];
+    }
+    return clean;
+  };
+
+  // Descend to the greatest fixed point, so a value that stays clean around a
+  // loop keeps its proof. The optimistic start is only sound at the fixed
+  // point, so drop every tag if it is not reached.
+  bool converged = false;
+  for (size_t sweep = 0; sweep < 64 && !converged; ++sweep) {
+    changed = false;
+    for (Block* block = builder->first_block(); block; block = block->next) {
+      size_t e = first_edge[block->ordinal];
+      const auto set_edge = [&](const Block*, const CleanFPRs& clean) {
+        if (!(edge_clean[e] == clean)) {
+          edge_clean[e] = clean;
+          changed = true;
+        }
+        ++e;
+      };
+      const CleanFPRs exit = transfer(block, entry_of(block), set_edge);
+      if (falls_through(block)) {
+        set_edge(block->next, exit);
+      }
+    }
+    converged = !changed;
+  }
+  bool tagged = false;
+  for (const auto& [value, flags] : loads) {
+    if (!converged) {
+      value->flags = flags;
+    }
+    tagged |= value->flags != flags;
+  }
+  return tagged;
+}
+
+// A float instruction without Rc clears the FPSCR summary byte. Drop the clear
+// where every path to it already left the byte zero: a forward must-analysis
+// over one bit, started unknown at the entry and after anything that can write
+// the context out of sight.
+bool SimplificationPass::RemoveRepeatedFpscrSummaryClears(HIRBuilder* builder) {
+  if (!cvars::fpscr_summary_byte) {
+    return false;
+  }
+  constexpr uint32_t kSummary =
+      static_cast<uint32_t>(offsetof(ppc::PPCContext, fpscr_summary));
+  // Block::ordinal is 16 bits.
+  std::vector<Block*> blocks;
+  bool any_clear = false;
+  for (Block* b = builder->first_block(); b; b = b->next) {
+    if (blocks.size() > UINT16_MAX) {
+      return false;
+    }
+    b->ordinal = static_cast<uint16_t>(blocks.size());
+    blocks.push_back(b);
+  }
+  const size_t block_count = blocks.size();
+  for (const Block* b : blocks) {
+    for (const Instr* i = b->instr_head; i; i = i->next) {
+      // A branch out of the function's own blocks has no edge to track.
+      const Label* target = i->BranchLabel();
+      if (target && (!target->block || target->block->ordinal >= block_count ||
+                     blocks[target->block->ordinal] != target->block)) {
+        return false;
+      }
+      any_clear |= i->GetOpcodeNum() == OPCODE_STORE_CONTEXT &&
+                   static_cast<uint32_t>(i->src1.offset) == kSummary;
+    }
+  }
+  if (!any_clear) {
+    return false;
+  }
+
+  // Walks a block from whether the byte is zero at its entry, handing the
+  // state at each branch to on_branch. With `remove`, drops the clears the
+  // state makes redundant.
+  bool removed = false;
+  const auto transfer = [&removed](Block* block, bool zero, bool remove,
+                                   auto&& on_branch) {
+    for (Instr* i = block->instr_head; i;) {
+      Instr* next = i->next;
+      if (const Label* target = i->BranchLabel()) {
+        on_branch(target->block, zero);
+      } else if (ClobbersGuestContext(i)) {
+        zero = false;
+      } else if (i->GetOpcodeNum() == OPCODE_STORE_CONTEXT) {
+        const Value* stored = i->src2.value;
+        const uint32_t offset = static_cast<uint32_t>(i->src1.offset);
+        const uint32_t end =
+            offset + static_cast<uint32_t>(GetTypeSize(stored->type));
+        if (offset == kSummary && stored->type == INT8_TYPE) {
+          const bool clears = stored->IsConstantZero();
+          if (clears && zero && remove) {
+            i->UnlinkAndNOP();
+            removed = true;
+          }
+          zero = clears;
+        } else if (offset <= kSummary && end > kSummary) {
+          zero = false;
+        }
+      }
+      i = next;
+    }
+    return zero;
+  };
+
+  // The edges in walk order, each a branch or a fall-through, carrying the
+  // state at its own instruction.
+  const auto falls_through = [](const Block* block) {
+    const Instr* last = block->instr_tail;
+    return block->next && !(last && (last->GetOpcodeNum() == OPCODE_BRANCH ||
+                                     last->GetOpcodeNum() == OPCODE_RETURN));
+  };
+  std::vector<size_t> first_edge(block_count);
+  std::vector<std::vector<size_t>> incoming(block_count);
+  size_t edge_count = 0;
+  for (Block* block : blocks) {
+    first_edge[block->ordinal] = edge_count;
+    for (Instr* i = block->instr_head; i; i = i->next) {
+      if (const Label* target = i->BranchLabel()) {
+        incoming[target->block->ordinal].push_back(edge_count++);
+      }
+    }
+    if (falls_through(block)) {
+      incoming[block->next->ordinal].push_back(edge_count++);
+    }
+  }
+  std::vector<uint8_t> edge_zero(edge_count, 1);
+  // The entry block inherits the caller's FPSCR, and a block no edge reaches is
+  // entered from somewhere this cannot see.
+  const auto entry_of = [&](const Block* block) {
+    if (block->ordinal == 0 || incoming[block->ordinal].empty()) {
+      return false;
+    }
+    for (size_t e : incoming[block->ordinal]) {
+      if (!edge_zero[e]) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Descend to the greatest fixed point; the optimistic start is only sound
+  // there, so remove nothing if it is not reached.
+  bool converged = false;
+  for (size_t sweep = 0; sweep < 64 && !converged; ++sweep) {
+    bool changed = false;
+    for (Block* block : blocks) {
+      size_t e = first_edge[block->ordinal];
+      const auto set_edge = [&](const Block*, bool zero) {
+        if (edge_zero[e] != uint8_t(zero)) {
+          edge_zero[e] = zero;
+          changed = true;
+        }
+        ++e;
+      };
+      const bool exit = transfer(block, entry_of(block), false, set_edge);
+      if (falls_through(block)) {
+        set_edge(block->next, exit);
+      }
+    }
+    converged = !changed;
+  }
+  if (!converged) {
+    return false;
+  }
+  // Every entry state is taken before any clear goes, as the edges describe
+  // the function with all of them in place.
+  std::vector<uint8_t> entry_zero(block_count);
+  for (const Block* block : blocks) {
+    entry_zero[block->ordinal] = entry_of(block);
+  }
+  for (Block* block : blocks) {
+    transfer(block, entry_zero[block->ordinal] != 0, true,
+             [](const Block*, bool) {});
+  }
+  return removed;
+}
+
 bool SimplificationPass::Run(HIRBuilder* builder, bool& result) {
   result = false;
 
+  result |= PropagateGuestFPRProofs(builder);
+  result |= RemoveRepeatedFpscrSummaryClears(builder);
   result |= SimplifyBitArith(builder);
   result |= EliminateConversions(builder);
   result |= SimplifyAssignments(builder);
@@ -67,7 +468,9 @@ static bool IsScalarBasicCmp(Opcode op) {
 }
 
 static bool SameValueOrEqualConstant(hir::Value* x, hir::Value* y) {
-  if (x == y) return true;
+  if (x == y) {
+    return true;
+  }
 
   if (x->IsConstant() && y->IsConstant() && x->type == y->type) {
     // Compare raw bits: AsUint64 only handles integer constants.
@@ -96,12 +499,18 @@ static bool CompareDefsHaveSameOpnds(hir::Value* cmp1, hir::Value* cmp2,
                                      Opcode* out_r_op) {
   auto df1 = cmp1->def;
   auto df2 = cmp2->def;
-  if (!df1 || !df2) return false;
-  if (df1->src1.value != df2->src1.value) return false;
+  if (!df1 || !df2) {
+    return false;
+  }
+  if (df1->src1.value != df2->src1.value) {
+    return false;
+  }
 
   Opcode lop = df1->opcode->num, rop = df2->opcode->num;
 
-  if (!IsScalarBasicCmp(lop) || !IsScalarBasicCmp(rop)) return false;
+  if (!IsScalarBasicCmp(lop) || !IsScalarBasicCmp(rop)) {
+    return false;
+  }
 
   if (!SameValueOrEqualConstant(df1->src2.value, df2->src2.value)) {
     return false;
@@ -114,8 +523,71 @@ static bool CompareDefsHaveSameOpnds(hir::Value* cmp1, hir::Value* cmp2,
   return true;
 }
 
+// How many instructions read the value, itself or through assigns, up to 2.
+static int CountReaders(const Value* value) {
+  int count = 0;
+  for (const Value::Use* use = value->use_head; use && count < 2;
+       use = use->next) {
+    count += use->instr->GetOpcodeNum() == OPCODE_ASSIGN
+                 ? CountReaders(use->instr->dest)
+                 : 1;
+  }
+  return count;
+}
+
+// (x | did_saturate a) | did_saturate b -> x | did_saturate (a | b), so that a
+// run of saturating instructions, which each OR into vscr_sat, tests its masks
+// for a set lane once.
+bool SimplificationPass::CheckOrDidSaturate(hir::Instr* i,
+                                            hir::HIRBuilder* builder) {
+  const auto did_saturate = [](Value* value) -> Instr* {
+    Instr* def = value->GetDefSkipAssigns();
+    return def && def->GetOpcodeNum() == OPCODE_DID_SATURATE &&
+                   CountReaders(def->dest) == 1
+               ? def
+               : nullptr;
+  };
+  Value* inner = i->src1.value;
+  Instr* outer_saturate = did_saturate(i->src2.value);
+  if (!outer_saturate) {
+    inner = i->src2.value;
+    outer_saturate = did_saturate(i->src1.value);
+  }
+  Instr* inner_or = outer_saturate ? inner->GetDefSkipAssigns() : nullptr;
+  // Read elsewhere too, the first would be tested for anyway
+  if (!inner_or || inner_or->GetOpcodeNum() != OPCODE_OR ||
+      CountReaders(inner_or->dest) != 1) {
+    return false;
+  }
+  Value* other = inner_or->src1.value;
+  Instr* inner_saturate = did_saturate(inner_or->src2.value);
+  if (!inner_saturate) {
+    other = inner_or->src2.value;
+    inner_saturate = did_saturate(inner_or->src1.value);
+  }
+  if (!inner_saturate) {
+    return false;
+  }
+  // Or hands back an operand instead of a new instruction for these
+  if (inner_saturate->src1.value == outer_saturate->src1.value ||
+      inner_saturate->src1.value->IsConstant() ||
+      outer_saturate->src1.value->IsConstant()) {
+    return false;
+  }
+  Value* masks = builder->Or(inner_saturate->src1.value,
+                             outer_saturate->src1.value);
+  masks->def->MoveBefore(i);
+  Value* saturated = builder->DidSaturate(masks);
+  saturated->def->MoveBefore(i);
+  i->set_src1(other);
+  i->set_src2(saturated);
+  return true;
+}
+
 bool SimplificationPass::CheckOr(hir::Instr* i, hir::HIRBuilder* builder) {
-  if (CheckOrXorZero(i)) return true;
+  if (CheckOrXorZero(i)) {
+    return true;
+  }
 
   if (i->src1.value == i->src2.value) {
     auto old1 = i->src1.value;
@@ -125,6 +597,9 @@ bool SimplificationPass::CheckOr(hir::Instr* i, hir::HIRBuilder* builder) {
   }
 
   if (i->dest->type == INT8_TYPE) {
+    if (CheckOrDidSaturate(i, builder)) {
+      return true;
+    }
     Opcode l_op, r_op;
     Value *cmpl, *cmpr;
     if (!CompareDefsHaveSameOpnds(i->src1.value, i->src2.value, &cmpl, &cmpr,
@@ -242,7 +717,9 @@ bool SimplificationPass::CheckXor(hir::Instr* i, hir::HIRBuilder* builder) {
 
     uint64_t type_mask = GetScalarTypeMask(i->dest->type);
 
-    if (!constant_value) return false;
+    if (!constant_value) {
+      return false;
+    }
 
     if (constant_value->AsUint64() == type_mask) {
       i->Replace(&OPCODE_NOT_info, 0);
@@ -582,6 +1059,10 @@ bool SimplificationPass::TryHandleANDROLORSHLSeq(hir::Instr* i,
 bool SimplificationPass::CheckAnd(hir::Instr* i, hir::HIRBuilder* builder) {
 retry_and_simplification:
 
+  if (SimplifyAndNot(i, builder)) {
+    return true;
+  }
+
   auto [constant_value, variable_value] = i->BinaryValueArrangeAsConstAndVar();
   if (!constant_value) {
     // added this for srawi
@@ -739,7 +1220,9 @@ bool SimplificationPass::CheckSelect(hir::Instr* i, hir::HIRBuilder* builder) {
 
 bool SimplificationPass::CheckScalarConstCmp(hir::Instr* i,
                                              hir::HIRBuilder* builder) {
-  if (!IsScalarIntegralType(i->src1.value->type)) return false;
+  if (!IsScalarIntegralType(i->src1.value->type)) {
+    return false;
+  }
   auto [constant_value, variable] = i->BinaryValueArrangeAsConstAndVar();
 
   if (!constant_value) {
@@ -979,7 +1462,9 @@ bool SimplificationPass::CheckSHRByConst(hir::Instr* i,
 bool SimplificationPass::CheckSHR(hir::Instr* i, hir::HIRBuilder* builder) {
   Value* shr_lhs = i->src1.value;
   Value* shr_rhs = i->src2.value;
-  if (!shr_lhs || !shr_rhs) return false;
+  if (!shr_lhs || !shr_rhs) {
+    return false;
+  }
   if (shr_rhs->IsConstant()) {
     return CheckSHRByConst(i, builder, shr_lhs, shr_rhs->AsUint32());
   }
@@ -1022,7 +1507,15 @@ bool SimplificationPass::SimplifyBitArith(hir::HIRBuilder* builder) {
     while (i) {
       // vector types use the same opcodes as scalar ones for AND/OR/XOR! we
       // don't handle these in our simplifications, so skip
-      if (i->AllScalarIntegral()) {
+      if (i->dest && i->dest->type == VEC128_TYPE &&
+          (i->opcode->num == OPCODE_OR || i->opcode->num == OPCODE_AND) &&
+          i->src1.value == i->src2.value) {
+        // vor/vand of a register with itself (vmr, and vnor's first half).
+        auto value = i->src1.value;
+        i->Replace(&OPCODE_ASSIGN_info, 0);
+        i->set_src1(value);
+        result = true;
+      } else if (i->AllScalarIntegral()) {
         Opcode iop = i->opcode->num;
 
         if (iop == OPCODE_OR) {
@@ -1074,12 +1567,37 @@ bool SimplificationPass::EliminateConversions(HIRBuilder* builder) {
         // This is pretty rare within the same basic block, but is in the
         // memcpy hot path and (probably) worth it. Maybe.
         result |= CheckByteSwap(i);
+      } else if (i->opcode == &OPCODE_PACK_SINGLE_info) {
+        // Matches unpack_single + pack_single: a float copied through an FPR.
+        result |= CheckPackSingle(i);
       }
       i = i->next;
     }
     block = block->next;
   }
   return result;
+}
+
+bool SimplificationPass::CheckPackSingle(Instr* i) {
+  //   v1.f64 = unpack_single v0.i32
+  //   v2.i32 = pack_single v1.f64
+  // becomes:
+  //   v2.i32 = v0.i32
+  // lfs widens every single exactly and keeps a NaN's signalling bit, and stfs
+  // of a widened single gives back its sign, exponent and mantissa with that
+  // bit, so the pair is the identity on all 2^32 values.
+  if (!cvars::fold_single_round_trip) {
+    return false;
+  }
+  Instr* def = i->src1.value->GetDefSkipAssigns();
+  if (!def || def->opcode != &OPCODE_UNPACK_SINGLE_info ||
+      def->src1.value->type != i->dest->type) {
+    return false;
+  }
+  Value* single_bits = def->src1.value;
+  i->Replace(&OPCODE_ASSIGN_info, 0);
+  i->set_src1(single_bits);
+  return true;
 }
 
 bool SimplificationPass::CheckTruncate(Instr* i) {
@@ -1261,6 +1779,40 @@ bool SimplificationPass::SimplifyAddArith(hir::Instr* i,
   return false;
 }
 
+bool SimplificationPass::SimplifyAndNot(hir::Instr* i,
+                                        hir::HIRBuilder* builder) {
+  // check if either of the 2 AND operands has just used NOT and fold into
+  // an AND_NOT opcode
+  Value* src1 = i->src1.value;
+  Value* src2 = i->src2.value;
+
+  Instr* def1 = src1->def;
+  Instr* def2 = src2->def;
+  if (!def1 || !def2) {
+    return false;
+  }
+
+  // Bypass the NOT from an incoming operand and combine it into AND_NOT.
+  // If the original NOT does not have any further uses, then the
+  // dead-code-elimination pass will delete it. Otherwise, if it still has uses,
+  // then there will still be a NOT operation.
+  if (def2->opcode == &OPCODE_NOT_info) {
+    // Fold src2's NOT into AND_NOT
+    i->Replace(&OPCODE_AND_NOT_info, 0);
+    i->set_src1(src1);
+    i->set_src2(def2->src1.value);
+    return true;
+  } else if (def1->opcode == &OPCODE_NOT_info) {
+    // Swap operands and fold src1's NOT into AND_NOT
+    i->Replace(&OPCODE_AND_NOT_info, 0);
+    i->set_src1(src2);
+    i->set_src2(def1->src1.value);
+    return true;
+  }
+
+  return false;
+}
+
 bool SimplificationPass::SimplifySubArith(hir::Instr* i,
                                           hir::HIRBuilder* builder) {
   /*
@@ -1309,16 +1861,36 @@ bool SimplificationPass::SimplifySHLArith(hir::Instr* i,
 
   return true;
 }
+
 bool SimplificationPass::SimplifyBasicArith(hir::Instr* i,
                                             hir::HIRBuilder* builder) {
   if (!i->dest) {
     return false;
   }
+  hir::Opcode op = i->GetOpcodeNum();
+  // The operation's own single-range check goes once every operand is proven
+  // in range.
+  switch (op) {
+    case OPCODE_ADD:
+    case OPCODE_SUB:
+    case OPCODE_MUL:
+    case OPCODE_MUL_ADD:
+    case OPCODE_MUL_SUB:
+      if (i->dest->type == FLOAT64_TYPE &&
+          (i->flags & ARITHMETIC_SINGLE_RANGE) &&
+          IsInSingleRange(i->src1.value) && IsInSingleRange(i->src2.value) &&
+          (op == OPCODE_ADD || op == OPCODE_SUB || op == OPCODE_MUL ||
+           IsInSingleRange(i->src3.value))) {
+        i->flags &= ~ARITHMETIC_SINGLE_RANGE;
+        return true;
+      }
+      break;
+    default:
+      break;
+  }
   if (i->dest->MaybeFloaty()) {
     return false;
   }
-
-  hir::Opcode op = i->GetOpcodeNum();
 
   switch (op) {
     case OPCODE_ADD: {
@@ -1329,6 +1901,15 @@ bool SimplificationPass::SimplifyBasicArith(hir::Instr* i,
     }
     case OPCODE_SHL: {
       return SimplifySHLArith(i, builder);
+    }
+    case OPCODE_SINGLE_RANGE_QUIRK: {
+      if (IsInSingleRange(i->src1.value) && IsInSingleRange(i->src2.value) &&
+          IsInSingleRange(i->src3.value)) {
+        i->Replace(&OPCODE_ASSIGN_info, 0);
+        i->set_src1(builder->LoadZeroInt8());
+        return true;
+      }
+      return false;
     }
   }
   return false;

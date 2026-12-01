@@ -10,6 +10,7 @@
 #include "xenia/cpu/ppc/ppc_emit-private.h"
 
 #include "xenia/base/assert.h"
+#include "xenia/base/logging.h"
 #include "xenia/cpu/cpu_flags.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/ppc/ppc_frontend.h"
@@ -66,7 +67,12 @@ int InstrEmit_branch(PPCHIRBuilder& f, const char* src, uint64_t cia,
     if (nia_value == f.function()->address() && lk) {
       is_recursion = true;
     }
-    Label* label = is_recursion ? NULL : f.LookupLabel(nia_value);
+    // Dynamic code makes a bl into its own body a call too. XeFu calls an x86
+    // CALL's stub that way and returns past the bl from elsewhere, which only
+    // finds the frame to return into when the bl made one.
+    Label* label = is_recursion || (lk && f.dynamic_code())
+                       ? NULL
+                       : f.LookupLabel(nia_value);
     if (label) {
       // Branch to label.
       uint32_t branch_flags = 0;
@@ -82,10 +88,22 @@ int InstrEmit_branch(PPCHIRBuilder& f, const char* src, uint64_t cia,
     } else {
       // Call function.
       auto function = f.LookupFunction(nia_value);
-      if (cond) {
-        if (!expect_true) {
-          cond = f.IsFalse(cond);
+      if (cond && !expect_true) {
+        cond = f.IsFalse(cond);
+      }
+      if (!function || !function->is_guest()) {
+        // No loaded module owns guest code at the target. Resolve it at the
+        // call site like a computed branch, as a direct call reaches only
+        // guest code.
+        XELOGE("Unresolved direct call target {:08X} from {:08X}", nia_value,
+               static_cast<uint32_t>(cia));
+        Value* target = f.LoadConstantUint64(nia_value);
+        if (cond) {
+          f.CallIndirectTrue(cond, target, call_flags);
+        } else {
+          f.CallIndirect(target, call_flags);
         }
+      } else if (cond) {
         f.CallTrue(cond, function, call_flags);
       } else {
         f.Call(function, call_flags);
@@ -422,11 +440,13 @@ int InstrEmit_crxor(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_mcrf(PPCHIRBuilder& f, const InstrData& i) {
+  // CR[4*bf:4*bf+3] <- CR[4*bfa:4*bfa+3]   bf=bo, bfa=bi
+  // LoadCR/StoreCR bake the field position into the word and cannot cross it.
   uint32_t crfd = i.XL.BO >> 2;
-  Value* bi = f.LoadCR(i.XL.BI >> 2);
-
-  f.StoreCR(crfd, bi);
-  f.UpdateCR(crfd, bi);
+  uint32_t crfs = i.XL.BI >> 2;
+  for (uint32_t bit = 0; bit < 4; ++bit) {
+    f.StoreCRField(crfd, bit, f.LoadCRField(crfs, bit));
+  }
   return 0;
 }
 
@@ -457,6 +477,9 @@ int InstrEmit_sc(PPCHIRBuilder& f, const InstrData& i) {
   // LEV=2 is to signify 'call import' from Xenia.
   // TODO(gibbed): syscalls!
   if (i.SC.LEV == 0) {
+    // The resume address, for the syscall handler.
+    f.StoreContext(offsetof(PPCContext, scratch),
+                   f.LoadConstantUint64(i.address + 4));
     f.CallExtern(f.builtins()->syscall_handler);
     return 0;
   }

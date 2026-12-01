@@ -25,6 +25,7 @@ namespace xe {
 namespace cpu {
 
 class Processor;
+struct InfoCacheFlags;
 
 class Module {
  public:
@@ -38,6 +39,20 @@ class Module {
 
   virtual bool ContainsAddress(uint32_t address);
 
+  // Where the translator reads the instruction at a guest code address from.
+  virtual const uint8_t* TranslateCode(uint32_t address) const {
+    return memory_->TranslateVirtual<const uint8_t*>(address);
+  }
+
+  // Whether a function that reaches |address| after a call ends at the call,
+  // because the code there belongs to another function.
+  virtual bool EndsBeforeCallReturn(uint32_t address) { return false; }
+
+  // What is known about the instruction at a guest code address, or null.
+  virtual InfoCacheFlags* GetInstructionAddressFlags(uint32_t address) {
+    return nullptr;
+  }
+
   Symbol* LookupSymbol(uint32_t address, bool wait = true);
   virtual Symbol::Status DeclareFunction(uint32_t address,
                                          Function** out_function);
@@ -45,6 +60,11 @@ class Module {
 
   Symbol::Status DefineFunction(Function* symbol);
   Symbol::Status DefineVariable(Symbol* symbol);
+
+  // Drops the symbol at |address| so the next declaration compiles the code
+  // there again. The old symbol stays owned here rather than being deleted,
+  // because code that is already running still points into it.
+  void ForgetSymbol(uint32_t address);
 
   const std::vector<uint32_t> GetAddressedFunctions();
   void ForEachFunction(std::function<void(Function*)> callback);

@@ -416,18 +416,7 @@ struct VECTOR_MAX
   template <typename T>
   static void EmitVmxFpMaxMin(A64Emitter& e, const T& i, bool is_min) {
     EmitWithVmxFpcr(e, [&] {
-      int s1, s2;
-      PrepareVmxFpSources(e, i.src1, i.src2, s1, s2);
-      if (is_min) {
-        e.fmin(VReg(2).s4, VReg(s1).s4, VReg(s2).s4);
-      } else {
-        e.fmax(VReg(2).s4, VReg(s1).s4, VReg(s2).s4);
-      }
-      FixupVmxMaxMinNan(e);
-      if (!e.IsFeatureEnabled(xe::arm64::kA64FZFlushesInputs)) {
-        FlushDenormals_V128(e, 2, 0, 1);
-      }
-      e.mov(VReg(i.dest.reg().getIdx()).b16, VReg(2).b16);
+      EmitVmxFpMaxMin_V128(e, i.dest.reg().getIdx(), i.src1, i.src2, is_min);
     });
   }
 };
@@ -640,6 +629,38 @@ struct VECTOR_COMPARE_UGE_V128
 EMITTER_OPCODE_TABLE(OPCODE_VECTOR_COMPARE_UGE, VECTOR_COMPARE_UGE_V128);
 
 // ============================================================================
+// OPCODE_VECTOR_ALL_SET
+// ============================================================================
+struct VECTOR_ALL_SET
+    : Sequence<VECTOR_ALL_SET, I<OPCODE_VECTOR_ALL_SET, I8Op, V128Op>> {
+  static void Emit(A64Emitter& e, const EmitArgType& i) {
+    int s = SrcVReg(e, i.src1, 0);
+    // Every bit set iff the smallest lane is 0xFFFFFFFF.
+    e.uminv(SReg(0), VReg(s).s4);
+    e.umov(e.w0, VReg(0).s4[0]);
+    e.cmn(e.w0, 1);
+    e.cset(i.dest, Xbyak_aarch64::EQ);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_ALL_SET, VECTOR_ALL_SET);
+
+// ============================================================================
+// OPCODE_VECTOR_NONE_SET
+// ============================================================================
+struct VECTOR_NONE_SET
+    : Sequence<VECTOR_NONE_SET, I<OPCODE_VECTOR_NONE_SET, I8Op, V128Op>> {
+  static void Emit(A64Emitter& e, const EmitArgType& i) {
+    int s = SrcVReg(e, i.src1, 0);
+    // No bit set iff the largest lane is zero.
+    e.umaxv(SReg(0), VReg(s).s4);
+    e.umov(e.w0, VReg(0).s4[0]);
+    e.cmp(e.w0, 0);
+    e.cset(i.dest, Xbyak_aarch64::EQ);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_NONE_SET, VECTOR_NONE_SET);
+
+// ============================================================================
 // OPCODE_VECTOR_SHL
 // ============================================================================
 struct VECTOR_SHL_V128
@@ -715,6 +736,110 @@ struct VECTOR_SHR_V128
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHR, VECTOR_SHR_V128);
+
+// ============================================================================
+// OPCODE_VECTOR_SHL_BITS, OPCODE_VECTOR_SHR_BITS
+// ============================================================================
+// The whole vector shifted by count bits, for counts that agree: each word's
+// own shift ORed with the bits of the word next to it, as the guest bytes of a
+// word run from most to least significant.
+static void EmitShiftBitsUniform(A64Emitter& e, int d, int s, bool left,
+                                 uint8_t count) {
+  if (!count) {
+    if (d != s) {
+      e.mov(VReg(d).b16, VReg(s).b16);
+    }
+    return;
+  }
+  if (s < 4) {
+    // A constant landed in the scratch bank the shifts below clobber.
+    e.mov(VReg(3).b16, VReg(s).b16);
+    s = 3;
+  }
+  // The neighbour's bits first, as d may be s
+  if (left) {
+    e.ushr(VReg(0).s4, VReg(s).s4, 32 - count);
+    e.shl(VReg(d).s4, VReg(s).s4, count);
+    e.movi(VReg(1).s4, 0);
+    e.ext(VReg(0).b16, VReg(0).b16, VReg(1).b16, 4);
+  } else {
+    e.shl(VReg(0).s4, VReg(s).s4, 32 - count);
+    e.ushr(VReg(d).s4, VReg(s).s4, count);
+    e.movi(VReg(1).s4, 0);
+    e.ext(VReg(0).b16, VReg(1).b16, VReg(0).b16, 12);
+  }
+  e.orr(VReg(d).b16, VReg(d).b16, VReg(0).b16);
+}
+
+// Each byte by its own count: the byte shifted by it, ORed with its neighbour
+// shifted the other way by 8 - count. ushl shifts right for a negative count
+// and gives 0 for a count of 8. tbl fetches the neighbours, and an index past
+// the end gives the 0 beyond the first or last byte.
+template <typename ARGS>
+static void EmitShiftBitsPerByte(A64Emitter& e, const ARGS& i, bool left) {
+  const int s = SrcVReg(e, i.src1, 0);
+  const int c = SrcVReg(e, i.src2, 1);
+  const int d = i.dest.reg().getIdx();
+  vec128_t neighbours;
+  for (int h = 0; h < 16; ++h) {
+    const int g = (h ^ 3) + (left ? 1 : -1);
+    neighbours.u8[h] = g >= 0 && g < 16 ? uint8_t(g ^ 3) : 0xFF;
+  }
+  e.movi(VReg(2).b16, 7);
+  e.and_(VReg(2).b16, VReg(c).b16, VReg(2).b16);
+  LoadV128Const(e, 3, neighbours);
+  e.tbl(VReg(3).b16, VReg(s).b16, 1, VReg(3).b16);
+  if (left) {
+    e.ushl(VReg(1).b16, VReg(s).b16, VReg(2).b16);
+    e.movi(VReg(0).b16, 8);
+    e.sub(VReg(2).b16, VReg(2).b16, VReg(0).b16);
+  } else {
+    e.neg(VReg(1).b16, VReg(2).b16);
+    e.ushl(VReg(1).b16, VReg(s).b16, VReg(1).b16);
+    e.movi(VReg(0).b16, 8);
+    e.sub(VReg(2).b16, VReg(0).b16, VReg(2).b16);
+  }
+  e.ushl(VReg(3).b16, VReg(3).b16, VReg(2).b16);
+  e.orr(VReg(d).b16, VReg(1).b16, VReg(3).b16);
+}
+
+// Counts known to agree take the whole-vector shift; the rest the per-byte
+// one, which is as fast for counts known only at run time.
+template <typename ARGS>
+static void EmitShiftBits(A64Emitter& e, const ARGS& i, bool left) {
+  if (i.src2.is_constant) {
+    const vec128_t counts = i.src2.constant();
+    const uint8_t count = counts.u8[0] & 7;
+    bool uniform = true;
+    for (int k = 1; k < 16; ++k) {
+      uniform &= (counts.u8[k] & 7) == count;
+    }
+    if (uniform) {
+      EmitShiftBitsUniform(e, i.dest.reg().getIdx(), SrcVReg(e, i.src1, 0),
+                           left, count);
+      return;
+    }
+  }
+  EmitShiftBitsPerByte(e, i, left);
+}
+
+struct VECTOR_SHL_BITS_V128
+    : Sequence<VECTOR_SHL_BITS_V128,
+               I<OPCODE_VECTOR_SHL_BITS, V128Op, V128Op, V128Op>> {
+  static void Emit(A64Emitter& e, const EmitArgType& i) {
+    EmitShiftBits(e, i, true);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHL_BITS, VECTOR_SHL_BITS_V128);
+
+struct VECTOR_SHR_BITS_V128
+    : Sequence<VECTOR_SHR_BITS_V128,
+               I<OPCODE_VECTOR_SHR_BITS, V128Op, V128Op, V128Op>> {
+  static void Emit(A64Emitter& e, const EmitArgType& i) {
+    EmitShiftBits(e, i, false);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHR_BITS, VECTOR_SHR_BITS_V128);
 
 // ============================================================================
 // OPCODE_VECTOR_SHA (arithmetic right shift)
@@ -871,7 +996,7 @@ struct VECTOR_DENORMFLUSH
     // Mask: exponent = bits 30:23 of each float.
     // If (val & 0x7F800000) == 0 then it's zero or denormal.
     // For denormals (mantissa != 0 but exponent == 0), replace with sign | 0.
-    LoadV128Const(e, 2, vec128i(0x7F800000u), 0);
+    LoadV128Const(e, 2, vec128i(0x7F800000u));
     e.and_(VReg(0).b16, VReg(s).b16, VReg(2).b16);
     // v0 = exponent bits. Compare with zero.
     e.cmeq(VReg(0).s4, VReg(0).s4, 0);
@@ -900,17 +1025,33 @@ struct PERMUTE_I32
     int s2 = SrcVReg(e, i.src2, 0);
     int s3 = SrcVReg(e, i.src3, 1);
     int d = i.dest.reg().getIdx();
-    // Build TBL control from the I32 permute control word.
     // Each byte of control selects: bits [1:0] = which dword, bit [2] = src2 vs
     // src3. PPC word i = vec128_t.u32[i] = NEON element s[i] (direct mapping).
-    uint8_t tbl_ctrl[16];
+    uint8_t words[4];
     for (int idx = 0; idx < 4; idx++) {
       uint8_t sel = (control >> (idx * 8)) & 0xFF;
-      uint8_t src_dword = sel & 0x3;
-      bool from_src3 = (sel >> 2) & 1;
-      uint8_t base = from_src3 ? 16 : 0;
+      words[idx] = (sel & 0x3) | (((sel >> 2) & 1) << 2);
+    }
+    // A consecutive run of words is a byte aligned extract from the src2:src3
+    // pair, which ext does in one instruction.
+    if (words[0] >= 1 && words[0] <= 3 && words[1] == words[0] + 1 &&
+        words[2] == words[0] + 2 && words[3] == words[0] + 3) {
+      e.ext(VReg(d).b16, VReg(s2).b16, VReg(s3).b16, words[0] * 4);
+      return;
+    }
+    if (words[0] == 0 && words[1] == 4 && words[2] == 1 && words[3] == 5) {
+      e.zip1(VReg(d).s4, VReg(s2).s4, VReg(s3).s4);
+      return;
+    }
+    if (words[0] == 2 && words[1] == 6 && words[2] == 3 && words[3] == 7) {
+      e.zip2(VReg(d).s4, VReg(s2).s4, VReg(s3).s4);
+      return;
+    }
+    // Build TBL control from the I32 permute control word.
+    uint8_t tbl_ctrl[16];
+    for (int idx = 0; idx < 4; idx++) {
       for (int b = 0; b < 4; b++) {
-        tbl_ctrl[idx * 4 + b] = base + src_dword * 4 + b;
+        tbl_ctrl[idx * 4 + b] = words[idx] * 4 + b;
       }
     }
     // Ensure src2 in v0, src3 in v1 (consecutive for TBL).
@@ -932,40 +1073,51 @@ struct PERMUTE_V128
                I<OPCODE_PERMUTE, V128Op, V128Op, V128Op, V128Op>> {
   static void EmitByInt8(A64Emitter& e, const EmitArgType& i) {
     int d = i.dest.reg().getIdx();
-    // Copy src2 to v0, src3 to v1 (consecutive for 2-register TBL).
-    if (i.src2.is_constant) {
-      LoadV128Const(e, 0, i.src2.constant());
-    } else if (i.src2.reg().getIdx() != 0) {
-      e.orr(VReg(0).b16, VReg(i.src2.reg().getIdx()).b16,
-            VReg(i.src2.reg().getIdx()).b16);
-    }
-    if (i.src3.is_constant) {
-      LoadV128Const(e, 1, i.src3.constant());
-    } else if (i.src3.reg().getIdx() != 1) {
-      e.orr(VReg(1).b16, VReg(i.src3.reg().getIdx()).b16,
-            VReg(i.src3.reg().getIdx()).b16);
-    }
-    // Load control vector into v2, XOR each byte with 3 for endian swap.
-    int ctrl;
+    // rev32 of the tables replaces XORing the control with 3.
+    int zip_form = 0;
     if (i.src1.is_constant) {
-      LoadV128Const(e, 2, i.src1.constant());
-      ctrl = 2;
-    } else {
-      ctrl = i.src1.reg().getIdx();
-      if (ctrl == 0 || ctrl == 1) {
-        // Control conflicts with table registers, copy to v2.
-        e.orr(VReg(2).b16, VReg(ctrl).b16, VReg(ctrl).b16);
-        ctrl = 2;
+      vec128_t ctrl = i.src1.constant();
+      for (int k = 0; k < 16; k++) {
+        ctrl.u8[k] &= 0x1F;
       }
+      static const vec128_t kMrghbCtrl =
+          vec128b(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+      static const vec128_t kMrglbCtrl =
+          vec128b(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+      zip_form = (ctrl == kMrghbCtrl) ? 1 : (ctrl == kMrglbCtrl) ? 2 : 0;
+      if (!zip_form) {
+        LoadV128Const(e, 2, ctrl);
+      }
+    } else {
+      e.movi(VReg(2).b16, 0x1F);
+      e.and_(VReg(2).b16, VReg(i.src1.reg().getIdx()).b16, VReg(2).b16);
     }
-    // XOR control bytes with 0x03 to remap PPC byte indices to LE,
-    // then mask to 5 bits (0-31) so TBL indices stay in range.
-    e.movi(VReg(3).b16, 0x03);
-    e.eor(VReg(3).b16, VReg(ctrl).b16, VReg(3).b16);
-    e.movi(VReg(2).b16, 0x1F);
-    e.and_(VReg(3).b16, VReg(3).b16, VReg(2).b16);
+    // Table register `idx` = the source with the bytes of each word reversed.
+    auto load_table = [&e](const V128Op& src, int idx) {
+      if (src.is_constant) {
+        const vec128_t& t = src.constant();
+        vec128_t swapped;
+        for (int k = 0; k < 16; k++) {
+          swapped.u8[k] = t.u8[k ^ 3];
+        }
+        LoadV128Const(e, idx, swapped);
+      } else {
+        e.rev32(VReg(idx).b16, VReg(src.reg().getIdx()).b16);
+      }
+    };
+    load_table(i.src2, 0);
+    load_table(i.src3, 1);
+    if (zip_form) {
+      if (zip_form == 1) {
+        e.zip1(VReg(d).b16, VReg(0).b16, VReg(1).b16);
+      } else {
+        e.zip2(VReg(d).b16, VReg(0).b16, VReg(1).b16);
+      }
+      e.rev32(VReg(d).b16, VReg(d).b16);
+      return;
+    }
     // TBL with 2-register table {v0, v1}.
-    e.tbl(VReg(d).b16, VReg(0).b16, 2, VReg(3).b16);
+    e.tbl(VReg(d).b16, VReg(0).b16, 2, VReg(2).b16);
   }
 
   static void EmitByInt16(A64Emitter& e, const EmitArgType& i) {
@@ -975,6 +1127,25 @@ struct PERMUTE_V128
     // PPC halfword index H maps to NEON u16 index (H&7)^1 (halfword swap
     // within 32-bit words). For src3 (indices >= 8), add 16 byte offset.
     vec128_t ctrl = i.src1.constant();
+    {
+      static const vec128_t kMrghhCtrl = vec128s(0, 8, 1, 9, 2, 10, 3, 11);
+      static const vec128_t kMrglhCtrl = vec128s(4, 12, 5, 13, 6, 14, 7, 15);
+      vec128_t masked = ctrl;
+      for (int k = 0; k < 8; k++) {
+        masked.u16[k] &= 0xF;
+      }
+      if (masked == kMrghhCtrl || masked == kMrglhCtrl) {
+        int a = SrcVReg(e, i.src2, 0);
+        int b = SrcVReg(e, i.src3, 1);
+        if (masked == kMrghhCtrl) {
+          e.zip1(VReg(d).h8, VReg(b).h8, VReg(a).h8);
+        } else {
+          e.zip2(VReg(d).h8, VReg(b).h8, VReg(a).h8);
+        }
+        e.rev64(VReg(d).s4, VReg(d).s4);
+        return;
+      }
+    }
     vec128_t tbl_ctrl = {};
     for (int k = 0; k < 8; k++) {
       uint16_t h = ctrl.u16[k] & 0xF;
@@ -1049,6 +1220,40 @@ struct SWIZZLE
       } else if (w0 == 1 && w1 == 0 && w2 == 3 && w3 == 2) {
         // Swap pairs within 64-bit halves.
         e.rev64(VReg(d).s4, VReg(s).s4);
+      } else if (w0 == 2 && w1 == 3 && w2 == 0 && w3 == 1) {
+        // Swap 64-bit halves.
+        e.ext(VReg(d).b16, VReg(s).b16, VReg(s).b16, 8);
+      } else if (w0 == 0 && w1 == 1 && w2 == 0 && w3 == 1) {
+        // Broadcast low 64-bit half.
+        e.dup(VReg(d).d2, VReg(s).d2[0]);
+      } else if (w0 == 2 && w1 == 3 && w2 == 2 && w3 == 3) {
+        // Broadcast high 64-bit half.
+        e.dup(VReg(d).d2, VReg(s).d2[1]);
+      } else if (w0 == w1 && w2 == w3 && w2 == w0 + 2 && w0 <= 1) {
+        // Each even (trn1) or odd (trn2) word twice.
+        if (w0 == 0) {
+          e.trn1(VReg(d).s4, VReg(s).s4, VReg(s).s4);
+        } else {
+          e.trn2(VReg(d).s4, VReg(s).s4, VReg(s).s4);
+        }
+      } else if (w0 == w1 && w2 == w3 && w2 == w0 + 1 && (w0 & 1) == 0) {
+        // Each word of the low (zip1) or high (zip2) half twice.
+        if (w0 == 0) {
+          e.zip1(VReg(d).s4, VReg(s).s4, VReg(s).s4);
+        } else {
+          e.zip2(VReg(d).s4, VReg(s).s4, VReg(s).s4);
+        }
+      } else if (w0 == w2 && w1 == w3 && w1 == w0 + 2 && w0 <= 1) {
+        // The even (uzp1) or odd (uzp2) words, twice.
+        if (w0 == 0) {
+          e.uzp1(VReg(d).s4, VReg(s).s4, VReg(s).s4);
+        } else {
+          e.uzp2(VReg(d).s4, VReg(s).s4, VReg(s).s4);
+        }
+      } else if (w1 == ((w0 + 1) & 3) && w2 == ((w0 + 2) & 3) &&
+                 w3 == ((w0 + 3) & 3)) {
+        // A rotation by w0 words (w0 == 2 and 0 are handled above).
+        e.ext(VReg(d).b16, VReg(s).b16, VReg(s).b16, w0 * 4);
       } else {
         // General case: TBL.
         uint8_t ctrl[16];
@@ -1130,6 +1335,11 @@ EMITTER_OPCODE_TABLE(OPCODE_LOAD_VECTOR_SHR, LOAD_VECTOR_SHR_I8);
 // ============================================================================
 // OPCODE_PACK
 // ============================================================================
+// FMAXNM(x, x) quiets a signalling NaN; x86 MAXPS/MINPS treat any NaN alike.
+static void EmitQuietSnan(A64Emitter& e, int d, int s) {
+  e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(s).s4);
+}
+
 struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     switch (i.instr->flags & hir::PACK_TYPE_MODE) {
@@ -1170,10 +1380,11 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
     // Clamp to [3.0f, 3.0f + 255*2^-22].
-    // fmaxnm/fminnm: NaN operand returns the non-NaN value (pack NaN as zero).
     e.fmov(VReg(0).s4, 3.0f);
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
-    LoadV128Const(e, 0, vec128i(0x404000FFu), 0);  // 3.0f + 255*2^-22
+    // fmaxnm/fminnm: NaN operand returns the non-NaN value (pack NaN as zero).
+    EmitQuietSnan(e, d, s);
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    LoadV128Const(e, 0, vec128i(0x404000FFu));  // 3.0f + 255*2^-22
     e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
     // TBL: extract low byte from each lane, reorder RGBA->ARGB in lane 3.
     // Control: bytes 0-11=0xFF (->0), bytes 12-15={0x08,0x04,0x00,0x0C}
@@ -1187,11 +1398,14 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     assert_true(i.src2.value->IsConstantZero());
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
-    // Clamp to [PackSHORT_Min, PackSHORT_Max].
-    LoadV128Const(e, 0, vec128i(0x403F8001u), 0);
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
-    LoadV128Const(e, 0, vec128i(0x40407FFFu), 0);
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    // Clamp to [PackSHORT_Min, PackSHORT_Max]. FMAX and FMIN keep a NaN, which
+    // FMAXNM then replaces with 0x403F8000 so it packs as 0x8000.
+    LoadV128Const(e, 0, vec128i(0x403F8001u));
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    LoadV128Const(e, 0, vec128i(0x40407FFFu));
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    LoadV128Const(e, 0, vec128i(0x403F8000u));
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
     // TBL: extract low 2 bytes from lanes 0,1 -> pack into lane 3.
     // TBL ctrl for PACK_SHORT_2: bytes 12-15={0x04,0x05,0x00,0x01}, rest=0xFF
     vec128_t ctrl;
@@ -1204,10 +1418,13 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     assert_true(i.src2.value->IsConstantZero());
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
-    LoadV128Const(e, 0, vec128i(0x403F8001u), 0);
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
-    LoadV128Const(e, 0, vec128i(0x40407FFFu), 0);
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    // A NaN packs as 0x8000, as in EmitSHORT_2.
+    LoadV128Const(e, 0, vec128i(0x403F8001u));
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    LoadV128Const(e, 0, vec128i(0x40407FFFu));
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    LoadV128Const(e, 0, vec128i(0x403F8000u));
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
     // TBL ctrl for PACK_SHORT_4: bytes 8-11={0x04,0x05,0x00,0x01},
     // 12-15={0x0C,0x0D,0x08,0x09}
     vec128_t ctrl;
@@ -1218,17 +1435,16 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
   }
   // Inline Xenos float→half conversion for 4 float32 lanes in v0.
   // Xenos half saturates to 0x7FFF instead of producing IEEE inf/NaN.
-  // Denormals flush to zero (preserve_denormal=false).
-  // If round_to_even is true, applies round-to-nearest-even before truncation.
+  // Denormals flush to zero (preserve_denormal=false) and the mantissa is
+  // truncated.
   // Result: 4 halfwords in the low 16 bits of each 32-bit lane in v1.
-  // Clobbers v0-v3, w0.  Sign is spilled to GUEST_SCRATCH.
-  static void EmitFloatToXenosHalf4(A64Emitter& e, bool round_to_even) {
+  // Clobbers v0-v3, w0 and `tmp`, which holds the sign across the conversion
+  // because v0-v3 are all in use. The caller's dest serves: it is written only
+  // once the conversion is done.
+  static void EmitFloatToXenosHalf4(A64Emitter& e, int tmp) {
     // v0 = input float32 bits.  Extract sign, compute abs.
-    e.ushr(VReg(1).s4, VReg(0).s4, 31);
-    e.shl(VReg(1).s4, VReg(1).s4, 15);  // v1 = sign at bit 15
-    // Spill sign to stack (we need all 4 scratch regs).
-    e.str(QReg(1),
-          ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
+    e.ushr(VReg(tmp).s4, VReg(0).s4, 31);
+    e.shl(VReg(tmp).s4, VReg(tmp).s4, 15);  // tmp = sign at bit 15
 
     // v0 = abs (clear sign bit)
     e.shl(VReg(0).s4, VReg(0).s4, 1);
@@ -1236,39 +1452,27 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
 
     // Normal path: rebias exponent and shift.
     // result = abs + 0xC8000000 (subtract 112 from float exponent, unsigned)
-    LoadV128Const(e, 2, vec128i(0xC8000000u), 0);
+    LoadV128Const(e, 2, vec128i(0xC8000000u));
     e.add(VReg(2).s4, VReg(0).s4, VReg(2).s4);  // v2 = rebiased
-
-    if (round_to_even) {
-      // Round to nearest even: result += 0xFFF + ((result >> 13) & 1)
-      e.ushr(VReg(3).s4, VReg(2).s4, 13);
-      e.movi(VReg(1).s4, 1);
-      e.and_(VReg(3).b16, VReg(3).b16, VReg(1).b16);  // (result>>13)&1
-      LoadV128Const(e, 1, vec128i(0xFFFu), 0);
-      e.add(VReg(3).s4, VReg(3).s4, VReg(1).s4);  // 0xFFF + bit
-      e.add(VReg(2).s4, VReg(2).s4, VReg(3).s4);  // rounded
-    }
 
     // Shift and mask to 15 bits.
     e.ushr(VReg(2).s4, VReg(2).s4, 13);
-    LoadV128Const(e, 3, vec128i(0x7FFFu), 0);
+    LoadV128Const(e, 3, vec128i(0x7FFFu));
     e.and_(VReg(2).b16, VReg(2).b16, VReg(3).b16);  // v2 = normal result
 
     // Saturation: where abs >= 0x47FFE000, force to 0x7FFF.
     // v3 already holds 0x7FFF splat = saturation value.
-    LoadV128Const(e, 1, vec128i(0x47FFE000u), 0);
+    LoadV128Const(e, 1, vec128i(0x47FFE000u));
     e.cmhs(VReg(1).s4, VReg(0).s4, VReg(1).s4);    // v1 = sat mask
     e.bsl(VReg(1).b16, VReg(3).b16, VReg(2).b16);  // v1 = sat?7FFF:normal
 
     // Flush: where abs < 0x38800000, force to 0.
-    LoadV128Const(e, 2, vec128i(0x38800000u), 0);
+    LoadV128Const(e, 2, vec128i(0x38800000u));
     e.cmhi(VReg(2).s4, VReg(2).s4, VReg(0).s4);    // v2 = small mask
     e.bic(VReg(1).b16, VReg(1).b16, VReg(2).b16);  // zero where small
 
-    // Restore sign from stack and combine.
-    e.ldr(QReg(0),
-          ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
-    e.orr(VReg(1).b16, VReg(1).b16, VReg(0).b16);
+    // Combine with the sign.
+    e.orr(VReg(1).b16, VReg(1).b16, VReg(tmp).b16);
     // v1 = 4 Xenos halfs in low 16 bits of each 32-bit lane.
   }
   static void EmitFLOAT16_2(A64Emitter& e, const EmitArgType& i) {
@@ -1284,7 +1488,7 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     int s = i.src1.reg().getIdx();
     int d = i.dest.reg().getIdx();
     e.mov(VReg(0).b16, VReg(s).b16);
-    EmitFloatToXenosHalf4(e, false);
+    EmitFloatToXenosHalf4(e, d);
     // v1 has halfs in s[0..3].  FLOAT16_2 uses only lanes 0,1.
     // Output: h[7]=half(f32[0]), h[6]=half(f32[1]), rest=0.
     // Narrow to halfwords, swap within word pairs, place at top of vector.
@@ -1299,7 +1503,7 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
       vec128_t result = {};
       for (int idx = 0; idx < 4; ++idx) {
         result.u16[7 - (idx ^ 2)] =
-            float_to_xenos_half(i.src1.constant().f32[idx], false, true);
+            float_to_xenos_half(i.src1.constant().f32[idx]);
       }
       LoadV128Const(e, i.dest.reg().getIdx(), result);
       return;
@@ -1307,7 +1511,7 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     int s = i.src1.reg().getIdx();
     int d = i.dest.reg().getIdx();
     e.mov(VReg(0).b16, VReg(s).b16);
-    EmitFloatToXenosHalf4(e, true);
+    EmitFloatToXenosHalf4(e, d);
     // v1 has halfs in s[0..3].  Output mapping:
     //   idx0→h[5], idx1→h[4], idx2→h[7], idx3→h[6]
     // = upper 64 bits with within-word swap, lower 64 bits zero.
@@ -1323,21 +1527,27 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
 
-    // Clamp to valid range: fmaxnm(src, min) then fminnm(result, max).
-    // fmaxnm clamps NaN to min (NaN packs as the minimum value).
+    // Clamp to valid range: fmax(src, min) then fmin(result, max).
     // XYZ min=0x403FFE01 (-511), max=0x404001FF (+511)
     // W   min=0x40400000 (0),    max=0x40400003 (+3)
     e.mov(e.x0, 0x403FFE01403FFE01ull);
     e.fmov(DReg(0), e.x0);
     e.mov(e.x0, 0x40400000403FFE01ull);
     e.ins(VReg(0).d2[1], e.x0);
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
 
     e.mov(e.x0, 0x404001FF404001FFull);
     e.fmov(DReg(0), e.x0);
     e.mov(e.x0, 0x40400003404001FFull);
     e.ins(VReg(0).d2[1], e.x0);
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+
+    // A NaN kept by the clamp packs as the minimum, 0x200, and 0 in W.
+    e.mov(e.x0, 0x403FFE00403FFE00ull);
+    e.fmov(DReg(0), e.x0);
+    e.mov(e.x0, 0x40400000403FFE00ull);
+    e.ins(VReg(0).d2[1], e.x0);
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
 
     // Mask to extract encoded integer bits: {0x3FF, 0x3FF, 0x3FF, 0x3}
     e.mov(e.x0, 0x000003FF000003FFull);
@@ -1366,20 +1576,27 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
 
-    // Clamp: fmaxnm(src, min) then fminnm(result, max).
+    // Clamp: fmax(src, min) then fmin(result, max).
     // XYZ min=0x40400000+(-524287)=0x40380001, max=0x40400000+524287=0x4047FFFF
     // W   min=0x40400000+0=0x40400000, max=0x40400000+15=0x4040000F
     e.mov(e.x0, 0x4038000140380001ull);
     e.fmov(DReg(0), e.x0);
     e.mov(e.x0, 0x4040000040380001ull);
     e.ins(VReg(0).d2[1], e.x0);
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
 
     e.mov(e.x0, 0x4047FFFF4047FFFFull);
     e.fmov(DReg(0), e.x0);
     e.mov(e.x0, 0x4040000F4047FFFFull);
     e.ins(VReg(0).d2[1], e.x0);
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+
+    // A NaN kept by the clamp packs as the minimum, 0x80000, and 0 in W.
+    e.mov(e.x0, 0x4038000040380000ull);
+    e.fmov(DReg(0), e.x0);
+    e.mov(e.x0, 0x4040000040380000ull);
+    e.ins(VReg(0).d2[1], e.x0);
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
 
     // Extract clamped values to GPRs: mask low bits from magic float encoding.
     // XYZ: & 0xFFFFF (20 bits), W: & 0xF (4 bits)
@@ -1548,12 +1765,12 @@ struct UNPACK : Sequence<UNPACK, I<OPCODE_UNPACK, V128Op, V128Op>> {
   static void EmitXenosHalfToFloat4(A64Emitter& e, int dest) {
     // v0 = zero-extended halfs (16-bit values in 32-bit lanes).
     // abs = v0 & 0x7FFF
-    LoadV128Const(e, 1, vec128i(0x7FFFu), 0);
+    LoadV128Const(e, 1, vec128i(0x7FFFu));
     e.and_(VReg(2).b16, VReg(0).b16, VReg(1).b16);  // v2 = abs
 
     // value = (abs << 13) + 0x38000000  (bias adjustment: 112 << 23)
     e.shl(VReg(1).s4, VReg(2).s4, 13);
-    LoadV128Const(e, 3, vec128i(0x38000000u), 0);
+    LoadV128Const(e, 3, vec128i(0x38000000u));
     e.add(VReg(1).s4, VReg(1).s4, VReg(3).s4);  // v1 = biased value
 
     // sign = (v0 >> 15) << 31
@@ -1619,9 +1836,9 @@ struct UNPACK : Sequence<UNPACK, I<OPCODE_UNPACK, V128Op, V128Op>> {
   // encoding), replace it with QNaN 0x7FC00000.  Result in v_dest.
   // Clobbers v0-v2, w0.
   static void EmitMagicFloatOverflowCheck(A64Emitter& e, int dest) {
-    LoadV128Const(e, 1, vec128i(0x403F8000u), 0);
+    LoadV128Const(e, 1, vec128i(0x403F8000u));
     e.cmeq(VReg(1).s4, VReg(0).s4, VReg(1).s4);
-    LoadV128Const(e, 2, vec128i(0x7FC00000u), 0);
+    LoadV128Const(e, 2, vec128i(0x7FC00000u));
     e.bsl(VReg(1).b16, VReg(2).b16, VReg(0).b16);
     if (dest != 1) {
       e.mov(VReg(dest).b16, VReg(1).b16);
@@ -1644,7 +1861,7 @@ struct UNPACK : Sequence<UNPACK, I<OPCODE_UNPACK, V128Op, V128Op>> {
     e.ext(VReg(0).b16, VReg(s).b16, VReg(s).b16, 12);
     e.sxtl(VReg(0).s4, VReg(0).h4);
     // v0 = {sext(h[6])=y, sext(h[7])=x, junk, junk}
-    LoadV128Const(e, 1, vec128i(0x40400000u), 0);
+    LoadV128Const(e, 1, vec128i(0x40400000u));
     e.add(VReg(0).s4, VReg(0).s4, VReg(1).s4);
     // Swap low pair to get {magic+x, magic+y, ...}
     e.rev64(VReg(0).s4, VReg(0).s4);
@@ -1669,7 +1886,7 @@ struct UNPACK : Sequence<UNPACK, I<OPCODE_UNPACK, V128Op, V128Op>> {
     int d = i.dest.reg().getIdx();
     // Sign-extend upper halfs: sxtl2 h[4..7] → s[0..3] = {w, z, y, x}
     e.sxtl2(VReg(0).s4, VReg(s).h8);
-    LoadV128Const(e, 1, vec128i(0x40400000u), 0);
+    LoadV128Const(e, 1, vec128i(0x40400000u));
     e.add(VReg(0).s4, VReg(0).s4, VReg(1).s4);
     // Reorder the sign-extended pairs into PPC vector word order.
     e.rev64(VReg(0).s4, VReg(0).s4);
@@ -1722,9 +1939,9 @@ struct UNPACK : Sequence<UNPACK, I<OPCODE_UNPACK, V128Op, V128Op>> {
 
     // Overflow check: XYZ == 0x403FFE00 → QNaN (0x7FC00000).
     // W result (0x3F800000..0x3F800003) never matches, so splat is safe.
-    LoadV128Const(e, 1, vec128i(0x403FFE00u), 0);
+    LoadV128Const(e, 1, vec128i(0x403FFE00u));
     e.cmeq(VReg(1).s4, VReg(0).s4, VReg(1).s4);
-    LoadV128Const(e, 2, vec128i(0x7FC00000u), 0);
+    LoadV128Const(e, 2, vec128i(0x7FC00000u));
     e.bsl(VReg(1).b16, VReg(2).b16, VReg(0).b16);
     if (d != 1) {
       e.mov(VReg(d).b16, VReg(1).b16);
@@ -1772,9 +1989,9 @@ struct UNPACK : Sequence<UNPACK, I<OPCODE_UNPACK, V128Op, V128Op>> {
     e.ins(VReg(d).s4[3], e.w4);
 
     // Overflow: XYZ == 0x40380000 → QNaN.  W can't match.
-    LoadV128Const(e, 0, vec128i(0x40380000u), 0);
+    LoadV128Const(e, 0, vec128i(0x40380000u));
     e.cmeq(VReg(0).s4, VReg(d).s4, VReg(0).s4);
-    LoadV128Const(e, 1, vec128i(0x7FC00000u), 0);
+    LoadV128Const(e, 1, vec128i(0x7FC00000u));
     e.bsl(VReg(0).b16, VReg(1).b16, VReg(d).b16);
     e.mov(VReg(d).b16, VReg(0).b16);
   }
@@ -1838,30 +2055,26 @@ EMITTER_OPCODE_TABLE(OPCODE_UNPACK, UNPACK);
 // ============================================================================
 // OPCODE_LVL (Load Vector Left)
 // ============================================================================
+static constexpr vec128_t kLvBaseControl =
+    vec128i(0x00010203u, 0x04050607u, 0x08090A0Bu, 0x0C0D0E0Fu);
+
 struct LVL_V128 : Sequence<LVL_V128, I<OPCODE_LVL, V128Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // Inline LVL using TBL.  The bswap-within-lanes base pattern plus the
     // address offset gives a TBL control vector.  Indices >= 16 naturally
     // produce zero from TBL, which is the correct LVL behaviour.
-    auto addr = ComputeMemoryAddress(e, i.src1);
     int d = i.dest.reg().getIdx();
 
-    // x0 = host address
-    e.add(e.x0, e.GetMembaseReg(), addr);
+    // x0 = host address. The aligned block never leaves the address's page.
+    ComputeGuestHostAddress(e, e.x0, i.src1, 1, false);
     // w17 = offset within 16-byte block
     e.and_(e.w17, e.w0, 0xF);
     // Align address down to 16-byte boundary and load.
     e.and_(e.x0, e.x0, ~0xFull);
     e.ldr(QReg(0), ptr(e.x0));
 
-    // Build bswap-within-lanes base pattern in v1:
-    //   {3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12}
-    e.mov(e.x0, 0x0405060700010203ull);
-    e.fmov(DReg(1), e.x0);
-    e.mov(e.x0, 0x0C0D0E0F08090A0Bull);
-    e.ins(VReg(1).d2[1], e.x0);
-
     // ctrl = base + offset; TBL gives 0 for ctrl >= 16.
+    LoadV128Const(e, 1, kLvBaseControl);
     e.dup(VReg(2).b16, e.w17);
     e.add(VReg(1).b16, VReg(1).b16, VReg(2).b16);
 
@@ -1880,90 +2093,86 @@ struct LVR_V128 : Sequence<LVR_V128, I<OPCODE_LVR, V128Op, I64Op>> {
     // Indices 0-15 read zeros (from v0), 16-31 read mem (from v1).
     // base + offset produces indices > 15 exactly where LVR should output
     // the memory bytes, and <= 15 where it should output zero.
-    // When offset == 0, all indices are 0-15 → all zeros, which is correct.
-    auto addr = ComputeMemoryAddress(e, i.src1);
     int d = i.dest.reg().getIdx();
+    // Unqualified Label here is hir::Label.
+    Xbyak_aarch64::Label endpoint;
 
-    // x0 = host address
-    e.add(e.x0, e.GetMembaseReg(), addr);
+    // x0 = host address. The aligned block never leaves the address's page.
+    ComputeGuestHostAddress(e, e.x0, i.src1, 1, false);
     // w17 = offset
     e.and_(e.w17, e.w0, 0xF);
+    // An aligned address reads nothing, and it can sit one past a valid page.
+    e.movi(VReg(d).d2, 0);
+    e.cbz(e.w17, endpoint);
     // Align and load.  v0=zeros (table reg 0), v1=mem (table reg 1).
     e.movi(VReg(0).d2, 0);
     e.and_(e.x0, e.x0, ~0xFull);
     e.ldr(QReg(1), ptr(e.x0));
 
-    // Build base pattern in v2.
-    e.mov(e.x0, 0x0405060700010203ull);
-    e.fmov(DReg(2), e.x0);
-    e.mov(e.x0, 0x0C0D0E0F08090A0Bull);
-    e.ins(VReg(2).d2[1], e.x0);
-
     // ctrl = base + offset.
+    LoadV128Const(e, 2, kLvBaseControl);
     e.dup(VReg(3).b16, e.w17);
     e.add(VReg(2).b16, VReg(2).b16, VReg(3).b16);
 
     // 2-register TBL over {v0, v1}.
     e.tbl(VReg(d).b16, VReg(0).b16, 2, VReg(2).b16);
+    e.L(endpoint);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_LVR, LVR_V128);
 
 // Copy count (0..16) bytes from [src] to [dst] with overlapping power-of-two
-// accesses, so nothing outside the range is touched (as in xenia-edge).
-// Baseline NEON has no byte-masked store, and merging a whole 16-byte block
-// back with a blend would lose a concurrent write to the bytes this store is
-// not supposed to reach, and would touch a page the store does not reach at
-// all.
+// accesses, so nothing outside the range is touched. Baseline NEON has no
+// byte-masked store, and merging a whole 16-byte block back with a blend would
+// lose a concurrent write to the bytes this store is not supposed to reach.
+// Exits to done, which the caller binds, or falls through.
 static void EmitPartialVectorStore(A64Emitter& e,
                                    const Xbyak_aarch64::XReg& dst,
                                    const Xbyak_aarch64::XReg& src,
-                                   const Xbyak_aarch64::WReg& count) {
-  using namespace Xbyak_aarch64;
-  auto& from8 = e.NewCachedLabel();
-  auto& from4 = e.NewCachedLabel();
-  auto& from2 = e.NewCachedLabel();
-  auto& from1 = e.NewCachedLabel();
-  auto& done = e.NewCachedLabel();
+                                   const Xbyak_aarch64::WReg& count,
+                                   Xbyak_aarch64::Label& done) {
+  // Unqualified Label here is hir::Label.
+  Xbyak_aarch64::Label from8, from4, from2, from1;
 
+  // Every label below is bound within the calling sequence, so the near forms
+  // are safe. The copy works in scratch registers, so they keep the remap
+  // bound.
   e.cmp(count, 8);
-  e.b(HS, from8);
+  e.b_near(Xbyak_aarch64::HS, from8);
   e.cmp(count, 4);
-  e.b(HS, from4);
+  e.b_near(Xbyak_aarch64::HS, from4);
   e.cmp(count, 2);
-  e.b(HS, from2);
-  e.cbnz(count, from1);
+  e.b_near(Xbyak_aarch64::HS, from2);
+  e.cbnz_near(count, from1);
   e.b(done);
 
   e.L(from8);
-  e.sub(e.w6, count, 8);
+  e.sub(e.w17, count, 8);
   e.ldr(e.x3, ptr(src));
   e.str(e.x3, ptr(dst));
-  e.ldr(e.x3, ptr(src, e.x6));
-  e.str(e.x3, ptr(dst, e.x6));
+  e.ldr(e.x3, ptr(src, e.x17));
+  e.str(e.x3, ptr(dst, e.x17));
   e.b(done);
 
   e.L(from4);
-  e.sub(e.w6, count, 4);
+  e.sub(e.w17, count, 4);
   e.ldr(e.w3, ptr(src));
   e.str(e.w3, ptr(dst));
-  e.ldr(e.w3, ptr(src, e.x6));
-  e.str(e.w3, ptr(dst, e.x6));
+  e.ldr(e.w3, ptr(src, e.x17));
+  e.str(e.w3, ptr(dst, e.x17));
   e.b(done);
 
   e.L(from2);
-  e.sub(e.w6, count, 2);
+  e.sub(e.w17, count, 2);
   e.ldrh(e.w3, ptr(src));
   e.strh(e.w3, ptr(dst));
-  e.ldrh(e.w3, ptr(src, e.x6));
-  e.strh(e.w3, ptr(dst, e.x6));
+  e.ldrh(e.w3, ptr(src, e.x17));
+  e.strh(e.w3, ptr(dst, e.x17));
   e.b(done);
 
   e.L(from1);
   e.ldrb(e.w3, ptr(src));
   e.strb(e.w3, ptr(dst));
-
-  e.L(done);
 }
 
 // ============================================================================
@@ -1971,27 +2180,32 @@ static void EmitPartialVectorStore(A64Emitter& e,
 // ============================================================================
 struct STVL_V128 : Sequence<STVL_V128, I<OPCODE_STVL, VoidOp, I64Op, V128Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    // Store bytes offset..15 of the block holding the address, taking them
-    // from the head of the byte-swapped source: 16 - offset bytes ending at
-    // the block boundary, one contiguous copy. The old blend of the whole
-    // block wrote bytes 0..offset-1 back from a stale read, undoing another
-    // thread's write to them (Assassin's Creed Revelations heap corruption).
-    // A constant source first: LoadV128Const may use x0 as its GPR scratch,
-    // and ComputeMemoryAddress returns the address in x0.
+    // Store bytes offset..15 of the block holding the address, taking them from
+    // the head of the byte-swapped source. That is 16 - offset bytes ending at
+    // the block boundary, so it is one contiguous copy, and at offset 0 the
+    // whole block, which bulk copies to aligned buffers store this way.
     int s = SrcVReg(e, i.src2, 0);
-
-    // Stash rev32(src) so its bytes can be addressed individually.
     e.rev32(VReg(0).b16, VReg(s).b16);
+
+    // The host address has the guest address's alignment within the block.
+    ComputeGuestHostAddress(e, e.x0, i.src1, 1, true);
+    // The partial store stays inline, so an unaligned store only adds the
+    // untaken branch.
+    Xbyak_aarch64::Label aligned, done;
+    e.tst(e.x0, 0xF);
+    e.b_near(Xbyak_aarch64::EQ, aligned);
+    // Stash rev32(src) so its bytes can be addressed individually.
     e.str(QReg(0),
           ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
-
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x0, e.GetMembaseReg(), addr);
     e.and_(e.w2, e.w0, 0xF);
     e.mov(e.w1, 16);
     e.sub(e.w2, e.w1, e.w2);
     e.add(e.x1, e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH));
-    EmitPartialVectorStore(e, e.x0, e.x1, e.w2);
+    EmitPartialVectorStore(e, e.x0, e.x1, e.w2, done);
+    e.b(done);
+    e.L(aligned);
+    e.str(QReg(0), ptr(e.x0));
+    e.L(done);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_STVL, STVL_V128);
@@ -2003,22 +2217,22 @@ struct STVR_V128 : Sequence<STVR_V128, I<OPCODE_STVR, VoidOp, I64Op, V128Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // Store bytes 0..offset-1 of the block from the tail of the byte-swapped
     // source, again contiguous. offset == 0 stores nothing, which matters:
-    // memcpy tails use stvrx on an address that can sit one past a valid page
-    // (the old full-block load and store faulted there with
-    // protect_on_release, and otherwise rewrote another allocation's bytes).
+    // memcpy tails use stvrx on an address that can sit one past a valid page.
     int s = SrcVReg(e, i.src2, 0);
 
+    ComputeGuestHostAddress(e, e.x0, i.src1, 1, true);
+    Xbyak_aarch64::Label done;
+    e.tst(e.x0, 0xF);
+    e.b_near(Xbyak_aarch64::EQ, done);
     e.rev32(VReg(0).b16, VReg(s).b16);
     e.str(QReg(0),
           ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
-
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x0, e.GetMembaseReg(), addr);
     e.and_(e.w2, e.w0, 0xF);
     e.and_(e.x0, e.x0, ~0xFull);
     e.add(e.x1, e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH) + 16);
     e.sub(e.x1, e.x1, e.x2);
-    EmitPartialVectorStore(e, e.x0, e.x1, e.w2);
+    EmitPartialVectorStore(e, e.x0, e.x1, e.w2, done);
+    e.L(done);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_STVR, STVR_V128);

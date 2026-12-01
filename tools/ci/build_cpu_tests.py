@@ -210,13 +210,6 @@ def main():
             cmd = [args.cxx, "-std=c++20", "-fobjc-arc"] + base_flags
         else:
             cmd = [args.cxx, "-std=c++20"] + base_flags
-        if source.replace(os.sep, "/").endswith("cpu/backend/backend.cc"):
-            # memory.cc and backend.cc both define these two cvars on this
-            # branch. Keep memory.cc's and rename this file's copies.
-            cmd += ["-Drecord_mmio_access_exceptions="
-                    "cpu_tests_duplicate_record_mmio_access_exceptions",
-                    "-Demit_mmio_aware_stores_for_recorded_exception_addresses="
-                    "cpu_tests_duplicate_emit_mmio_aware_stores"]
         jobs.append((path, obj, cmd + ["-c", path, "-o", obj]))
 
     print("Compiling %d files for %s/%s with %d jobs" % (

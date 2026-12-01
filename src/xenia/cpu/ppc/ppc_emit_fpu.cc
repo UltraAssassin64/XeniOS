@@ -37,18 +37,29 @@ using xe::cpu::hir::Value;
 
 int InstrEmit_faddx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- (frA) + (frB)
-  Value* v = f.Add(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRB));
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* b = f.LoadFPR(i.A.FRB);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  Value* v = f.Add(a, b);
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCR({a, b}, i.A.Rc);
   return 0;
 }
 
 int InstrEmit_faddsx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- (frA) + (frB)
-  Value* v = f.Add(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRB));
-  v = f.ToSingle(v);
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* b = f.LoadFPR(i.A.FRB);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  uint32_t range_flag = f.SingleRangeFlag(i.A.Rc);
+  Value* v = f.ToSingle(f.Add(a, b, range_flag), TO_SINGLE_KEEP_NAN);
+  Value* out_of_range = nullptr;
+  if (!range_flag) {
+    out_of_range = f.SingleOutOfRangeOperand({a, b});
+    v = f.ApplySingleOutOfRangeOperand(out_of_range, v);
+  }
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCR({a, b}, i.A.Rc, out_of_range);
   return 0;
 }
 
@@ -57,13 +68,19 @@ int InstrEmit_fdivx(PPCHIRBuilder& f, const InstrData& i) {
 #if XE_PLATFORM_LINUX
   // TODO(has207): verify if this is needed on Windows
   // On Linux, fdiv needs to use A format fields instead of X format
-  Value* v = f.Div(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRB));
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* b = f.LoadFPR(i.A.FRB);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  Value* v = f.Div(a, b);
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCR({a, b}, i.A.Rc);
 #else
-  Value* v = f.Div(f.LoadFPR(i.X.RA), f.LoadFPR(i.X.RB));
+  Value* a = f.LoadFPR(i.X.RA);
+  Value* b = f.LoadFPR(i.X.RB);
+  f.BeginFPSCRUpdate(i.X.Rc);
+  Value* v = f.Div(a, b);
   f.StoreFPR(i.X.RT, v);
-  f.UpdateFPSCR(v, i.X.Rc);
+  f.UpdateFPSCR({a, b}, i.X.Rc);
 #endif
   return 0;
 }
@@ -73,71 +90,98 @@ int InstrEmit_fdivsx(PPCHIRBuilder& f, const InstrData& i) {
 #if XE_PLATFORM_LINUX
   // TODO(has207): verify if this is needed on Windows
   // On Linux, fdivs needs to use A format fields instead of X format
-  Value* v = f.Div(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRB));
-  v = f.ToSingle(v);
-  f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  uint32_t fra = i.A.FRA, frb = i.A.FRB, frt = i.A.FRT;
+  bool rc = i.A.Rc;
 #else
-  Value* v = f.Div(f.LoadFPR(i.X.RA), f.LoadFPR(i.X.RB));
-  v = f.ToSingle(v);
-  f.StoreFPR(i.X.RT, v);
-  f.UpdateFPSCR(v, i.X.Rc);
+  uint32_t fra = i.X.RA, frb = i.X.RB, frt = i.X.RT;
+  bool rc = i.X.Rc;
 #endif
+  Value* a = f.LoadFPR(fra);
+  Value* b = f.LoadFPR(frb);
+  f.BeginFPSCRUpdate(rc);
+  Value* v = f.Div(a, b);
+  Value* before_rounding = f.SnapshotFpExceptions(rc);
+  // Right after the quotient, whose NaN test can then serve it too.
+  Value* rounded = f.ToSingle(v, TO_SINGLE_KEEP_NAN);
+  // An operand outside the single range keeps the double quotient, unrounded.
+  Value* out_of_range = f.SingleOutOfRangeOperand({a, b});
+  f.StoreFPR(frt, f.Select(out_of_range, v, rounded));
+  f.UpdateFPSCRForUnroundedSingle({a, b}, rc, out_of_range, before_rounding);
   return 0;
 }
 
 int InstrEmit_fmulx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- (frA) x (frC)
-  Value* v = f.Mul(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRC));
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* c = f.LoadFPR(i.A.FRC);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  Value* v = f.Mul(a, c);
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCR({a, c}, i.A.Rc);
   return 0;
 }
 
 int InstrEmit_fmulsx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- (frA) x (frC)
-  Value* v = f.Mul(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRC));
-  v = f.ToSingle(v);
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* c = f.LoadFPR(i.A.FRC);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  uint32_t range_flag = f.SingleRangeFlag(i.A.Rc);
+  Value* v = f.ToSingle(f.Mul(a, c, range_flag), TO_SINGLE_KEEP_NAN);
+  Value* out_of_range = nullptr;
+  if (!range_flag) {
+    out_of_range = f.SingleOutOfRangeOperand({a, c});
+    v = f.ApplySingleOutOfRangeOperand(out_of_range, v);
+  }
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCR({a, c}, i.A.Rc, out_of_range);
   return 0;
 }
 
 int InstrEmit_fresx(PPCHIRBuilder& f, const InstrData& i) {
-  // frD <- 1.0 / (frB)
-
-  // this actually does seem to require single precision, oddly
-  // more research is needed
-  Value* v = f.Recip(f.Convert(f.LoadFPR(i.A.FRB), FLOAT32_TYPE));
-  v = f.Convert(v, FLOAT64_TYPE);  // f.ToSingle(v);
+  // frD <- estimate of 1.0 / (frB), as single precision
+  Value* b = f.LoadFPR(i.A.FRB);
+  Value* v = f.Recip(b);
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCRForEstimate(b, /*is_sqrt_estimate=*/false, i.A.Rc);
   return 0;
 }
 
 int InstrEmit_frsqrtex(PPCHIRBuilder& f, const InstrData& i) {
   // Double precision:
   // frD <- 1/sqrt(frB)
-  Value* v = f.RSqrt(f.LoadFPR(i.A.FRB));
+  Value* b = f.LoadFPR(i.A.FRB);
+  Value* v = f.RSqrt(b);
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCRForEstimate(b, /*is_sqrt_estimate=*/true, i.A.Rc);
   return 0;
 }
 
 int InstrEmit_fsubx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- (frA) - (frB)
-  Value* v = f.Sub(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRB));
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* b = f.LoadFPR(i.A.FRB);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  Value* v = f.Sub(a, b);
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCR({a, b}, i.A.Rc);
   return 0;
 }
 
 int InstrEmit_fsubsx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- (frA) - (frB)
-  Value* v = f.Sub(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRB));
-  v = f.ToSingle(v);
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* b = f.LoadFPR(i.A.FRB);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  uint32_t range_flag = f.SingleRangeFlag(i.A.Rc);
+  Value* v = f.ToSingle(f.Sub(a, b, range_flag), TO_SINGLE_KEEP_NAN);
+  Value* out_of_range = nullptr;
+  if (!range_flag) {
+    out_of_range = f.SingleOutOfRangeOperand({a, b});
+    v = f.ApplySingleOutOfRangeOperand(out_of_range, v);
+  }
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCR({a, b}, i.A.Rc, out_of_range);
   return 0;
 }
 
@@ -148,17 +192,26 @@ int InstrEmit_fselx(PPCHIRBuilder& f, const InstrData& i) {
   Value* ge = f.CompareSGE(f.LoadFPR(i.A.FRA), f.LoadZeroFloat64());
   Value* v = f.Select(ge, f.LoadFPR(i.A.FRC), f.LoadFPR(i.A.FRB));
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.ClearFPSCRExceptions(i.A.Rc);
   return 0;
 }
 static int InstrEmit_fsqrt(PPCHIRBuilder& f, const InstrData& i, bool single) {
   // frD <- sqrt(frB)
-  Value* v = f.Sqrt(f.LoadFPR(i.A.FRB));
-  if (single) {
-    v = f.ToSingle(v);
+  Value* b = f.LoadFPR(i.A.FRB);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  Value* v = f.Sqrt(b);
+  if (!single) {
+    f.StoreFPR(i.A.FRT, v);
+    f.UpdateFPSCR({b}, i.A.Rc);
+    return 0;
   }
-  f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  Value* before_rounding = f.SnapshotFpExceptions(i.A.Rc);
+  // Right after the root, whose NaN test can then serve it too.
+  Value* rounded = f.ToSingle(v, TO_SINGLE_KEEP_NAN);
+  // An operand outside the single range keeps the double root, unrounded.
+  Value* out_of_range = f.SingleOutOfRangeOperand({b});
+  f.StoreFPR(i.A.FRT, f.Select(out_of_range, v, rounded));
+  f.UpdateFPSCRForUnroundedSingle({b}, i.A.Rc, out_of_range, before_rounding);
   return 0;
 }
 int InstrEmit_fsqrtx(PPCHIRBuilder& f, const InstrData& i) {
@@ -173,13 +226,22 @@ int InstrEmit_fsqrtsx(PPCHIRBuilder& f, const InstrData& i) {
 
 static int InstrEmit_fmadd(PPCHIRBuilder& f, const InstrData& i, bool single) {
   // frD <- (frA x frC) + frB
-  Value* v =
-      f.MulAdd(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRC), f.LoadFPR(i.A.FRB));
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* c = f.LoadFPR(i.A.FRC);
+  Value* b = f.LoadFPR(i.A.FRB);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  uint32_t range_flag = single ? f.SingleRangeFlag(i.A.Rc) : 0;
+  Value* v = f.MulAdd(a, c, b, false, range_flag);
+  Value* out_of_range = nullptr;
   if (single) {
-    v = f.ToSingle(v);
+    v = f.ToSingle(v, TO_SINGLE_KEEP_NAN);
+    if (!range_flag) {
+      out_of_range = f.SingleOutOfRangeOperand({a, c, b});
+      v = f.ApplySingleOutOfRangeOperand(out_of_range, v);
+    }
   }
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCRForMultiplyAdd(a, c, b, i.A.Rc, out_of_range);
   return 0;
 }
 
@@ -193,13 +255,22 @@ int InstrEmit_fmaddsx(PPCHIRBuilder& f, const InstrData& i) {
 
 static int InstrEmit_fmsub(PPCHIRBuilder& f, const InstrData& i, bool single) {
   // frD <- (frA x frC) - frB
-  Value* v =
-      f.MulSub(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRC), f.LoadFPR(i.A.FRB));
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* c = f.LoadFPR(i.A.FRC);
+  Value* b = f.LoadFPR(i.A.FRB);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  uint32_t range_flag = single ? f.SingleRangeFlag(i.A.Rc) : 0;
+  Value* v = f.MulSub(a, c, b, false, range_flag);
+  Value* out_of_range = nullptr;
   if (single) {
-    v = f.ToSingle(v);
+    v = f.ToSingle(v, TO_SINGLE_KEEP_NAN);
+    if (!range_flag) {
+      out_of_range = f.SingleOutOfRangeOperand({a, c, b});
+      v = f.ApplySingleOutOfRangeOperand(out_of_range, v);
+    }
   }
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCRForMultiplyAdd(a, c, b, i.A.Rc, out_of_range);
   return 0;
 }
 int InstrEmit_fmsubx(PPCHIRBuilder& f, const InstrData& i) {
@@ -212,39 +283,65 @@ int InstrEmit_fmsubsx(PPCHIRBuilder& f, const InstrData& i) {
 
 int InstrEmit_fnmaddx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- -([frA x frC] + frB)
-  Value* v = f.Neg(
-      f.MulAdd(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRC), f.LoadFPR(i.A.FRB)));
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* c = f.LoadFPR(i.A.FRC);
+  Value* b = f.LoadFPR(i.A.FRB);
+  // The negation belongs to the opcode: hardware leaves a NaN result's sign
+  // alone, so negating afterwards would flip every NaN this produces.
+  f.BeginFPSCRUpdate(i.A.Rc);
+  Value* v = f.MulAdd(a, c, b, /*negate_result=*/true);
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCRForMultiplyAdd(a, c, b, i.A.Rc);
   return 0;
 }
 
 int InstrEmit_fnmaddsx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- -([frA x frC] + frB)
-  Value* v = f.Neg(
-      f.MulAdd(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRC), f.LoadFPR(i.A.FRB)));
-  v = f.ToSingle(v);
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* c = f.LoadFPR(i.A.FRC);
+  Value* b = f.LoadFPR(i.A.FRB);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  uint32_t range_flag = f.SingleRangeFlag(i.A.Rc);
+  Value* v = f.MulAdd(a, c, b, /*negate_result=*/true, range_flag);
+  v = f.ToSingle(v, TO_SINGLE_KEEP_NAN);
+  Value* out_of_range = nullptr;
+  if (!range_flag) {
+    out_of_range = f.SingleOutOfRangeOperand({a, c, b});
+    v = f.ApplySingleOutOfRangeOperand(out_of_range, v);
+  }
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCRForMultiplyAdd(a, c, b, i.A.Rc, out_of_range);
   return 0;
 }
 
 int InstrEmit_fnmsubx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- -([frA x frC] - frB)
-  Value* v = f.Neg(
-      f.MulSub(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRC), f.LoadFPR(i.A.FRB)));
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* c = f.LoadFPR(i.A.FRC);
+  Value* b = f.LoadFPR(i.A.FRB);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  Value* v = f.MulSub(a, c, b, /*negate_result=*/true);
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCRForMultiplyAdd(a, c, b, i.A.Rc);
   return 0;
 }
 
 int InstrEmit_fnmsubsx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- -([frA x frC] - frB)
-  Value* v = f.Neg(
-      f.MulSub(f.LoadFPR(i.A.FRA), f.LoadFPR(i.A.FRC), f.LoadFPR(i.A.FRB)));
-  v = f.ToSingle(v);
+  Value* a = f.LoadFPR(i.A.FRA);
+  Value* c = f.LoadFPR(i.A.FRC);
+  Value* b = f.LoadFPR(i.A.FRB);
+  f.BeginFPSCRUpdate(i.A.Rc);
+  uint32_t range_flag = f.SingleRangeFlag(i.A.Rc);
+  Value* v = f.MulSub(a, c, b, /*negate_result=*/true, range_flag);
+  v = f.ToSingle(v, TO_SINGLE_KEEP_NAN);
+  Value* out_of_range = nullptr;
+  if (!range_flag) {
+    out_of_range = f.SingleOutOfRangeOperand({a, c, b});
+    v = f.ApplySingleOutOfRangeOperand(out_of_range, v);
+  }
   f.StoreFPR(i.A.FRT, v);
-  f.UpdateFPSCR(v, i.A.Rc);
+  f.UpdateFPSCRForMultiplyAdd(a, c, b, i.A.Rc, out_of_range);
   return 0;
 }
 
@@ -254,26 +351,19 @@ int InstrEmit_fcfidx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- signed_int64_to_double( frB )
   Value* v = f.Convert(f.Cast(f.LoadFPR(i.X.RB), INT64_TYPE), FLOAT64_TYPE);
   f.StoreFPR(i.X.RT, v);
-  f.UpdateFPSCR(v, i.X.Rc);
+  f.ClearFPSCRExceptions(i.X.Rc);
   return 0;
 }
 
 int InstrEmit_fctidxx_(PPCHIRBuilder& f, const InstrData& i,
                        RoundMode round_mode) {
-  auto end = f.NewLabel();
-  auto isnan = f.NewLabel();
-  Value* v;
-  f.BranchTrue(f.IsNan(f.LoadFPR(i.X.RB)), isnan);
-  v = f.Convert(f.LoadFPR(i.X.RB), INT64_TYPE, round_mode);
-  v = f.Cast(v, FLOAT64_TYPE);
-  f.StoreFPR(i.X.RT, v);
-  f.UpdateFPSCR(v, i.X.Rc);
-  f.Branch(end);
-  f.MarkLabel(isnan);
-  v = f.Cast(f.LoadConstantUint64(0x8000000000000000u), FLOAT64_TYPE);
-  f.StoreFPR(i.X.RT, v);
-  f.UpdateFPSCR(v, i.X.Rc);
-  f.MarkLabel(end);
+  // The conversion saturates, and gives 0x8000000000000000 for a NaN, so it
+  // needs no branch (which would end the block)
+  f.BeginFPSCRUpdate(i.X.Rc);
+  Value* b = f.LoadFPR(i.X.RB);
+  f.StoreFPR(i.X.RT,
+             f.Cast(f.Convert(b, INT64_TYPE, round_mode), FLOAT64_TYPE));
+  f.UpdateFPSCRForConvertToInteger(b, round_mode, /*to_int64=*/true, i.X.Rc);
   return 0;
 }
 
@@ -288,20 +378,14 @@ int InstrEmit_fctidzx(PPCHIRBuilder& f, const InstrData& i) {
 
 int InstrEmit_fctiwxx_(PPCHIRBuilder& f, const InstrData& i,
                        RoundMode round_mode) {
-  auto end = f.NewLabel();
-  auto isnan = f.NewLabel();
-  Value* v;
-  f.BranchTrue(f.IsNan(f.LoadFPR(i.X.RB)), isnan);
-  v = f.Convert(f.LoadFPR(i.X.RB), INT32_TYPE, round_mode);
-  v = f.Cast(f.SignExtend(v, INT64_TYPE), FLOAT64_TYPE);
-  f.StoreFPR(i.X.RT, v);
-  f.UpdateFPSCR(v, i.X.Rc);
-  f.Branch(end);
-  f.MarkLabel(isnan);
-  v = f.Cast(f.LoadConstantUint32(0x80000000u), FLOAT64_TYPE);
-  f.StoreFPR(i.X.RT, v);
-  f.UpdateFPSCR(v, i.X.Rc);
-  f.MarkLabel(end);
+  // The conversion saturates, and gives 0x80000000 for a NaN, so it needs no
+  // branch (which would end the block)
+  f.BeginFPSCRUpdate(i.X.Rc);
+  Value* b = f.LoadFPR(i.X.RB);
+  f.StoreFPR(i.X.RT, f.Cast(f.SignExtend(f.Convert(b, INT32_TYPE, round_mode),
+                                         INT64_TYPE),
+                            FLOAT64_TYPE));
+  f.UpdateFPSCRForConvertToInteger(b, round_mode, /*to_int64=*/false, i.X.Rc);
   return 0;
 }
 
@@ -317,10 +401,12 @@ int InstrEmit_fctiwzx(PPCHIRBuilder& f, const InstrData& i) {
 
 int InstrEmit_frspx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- Round_single(frB)
-  Value* v = f.Convert(f.LoadFPR(i.X.RB), FLOAT32_TYPE, ROUND_DYNAMIC);
-  v = f.Convert(v, FLOAT64_TYPE);
+  Value* b = f.LoadFPR(i.X.RB);
+  f.BeginFPSCRUpdate(i.X.Rc);
+  // Unlike the conversions lfs and stfs use, this quiets an SNaN
+  Value* v = f.ToSingle(b);
   f.StoreFPR(i.X.RT, v);
-  f.UpdateFPSCR(v, i.X.Rc);
+  f.UpdateFPSCR({b}, i.X.Rc);
   return 0;
 }
 
@@ -347,6 +433,20 @@ int InstrEmit_fcmpx_(PPCHIRBuilder& f, const InstrData& i, bool ordered) {
   Value* ra = f.LoadFPR(i.X.RA);
   Value* rb = f.LoadFPR(i.X.RB);
 
+  if (f.HasOrderedFloatCompares()) {
+    // The backend's compares are already false for a NaN operand, so they are
+    // the CR bits as they stand, and it shares one host compare among them.
+    f.StoreContext(offsetof(PPCContext, cr0) + (4 * crf) + 0,
+                   f.CompareSLT(ra, rb));
+    f.StoreContext(offsetof(PPCContext, cr0) + (4 * crf) + 1,
+                   f.CompareSGT(ra, rb));
+    f.StoreContext(offsetof(PPCContext, cr0) + (4 * crf) + 2,
+                   f.CompareEQ(ra, rb));
+    f.StoreContext(offsetof(PPCContext, cr0) + (4 * crf) + 3,
+                   f.IsUnordered(ra, rb));
+    return 0;
+  }
+
   Value* nan = f.Or(f.IsNan(ra), f.IsNan(rb));
   f.StoreContext(offsetof(PPCContext, cr0) + (4 * crf) + 3, nan);
   Value* not_nan = f.Xor(nan, f.LoadConstantInt8(0x01));
@@ -368,10 +468,13 @@ int InstrEmit_fcmpu(PPCHIRBuilder& f, const InstrData& i) {
 
 // Floating-point status and control register (A
 
+static Value* UpdateFPSCRSummaryBits(PPCHIRBuilder& f, Value* fpscr);
+
 int InstrEmit_mcrfs(PPCHIRBuilder& f, const InstrData& i) {
   // mcrfs CRFD, CRFS
   // CR[4*CRFD:4*CRFD+3] <- FPSCR[4*CRFS:4*CRFS+3]
-  // FPSCR[4*CRFS:4*CRFS+3] <- 0 (exception bits cleared)
+  // The exception bits of FPSCR[4*CRFS:4*CRFS+3] other than FEX and VX <- 0,
+  // then FEX and VX follow the bits left.
 
   uint32_t crfd = i.X.RT >> 2;  // Destination CR field
   uint32_t crfs = i.X.RA >> 2;  // Source FPSCR field
@@ -387,15 +490,42 @@ int InstrEmit_mcrfs(PPCHIRBuilder& f, const InstrData& i) {
   // Store to CR field (need to shift to proper position in 64-bit CR)
   f.StoreCR(crfd, f.Shl(f.ZeroExtend(fpscr_field, INT64_TYPE), 4 * (7 - crfd)));
 
-  // Clear the FPSCR field (set to 0)
-  uint32_t mask = ~(0xF << shift);
-  f.StoreFPSCR(f.And(fpscr, f.LoadConstantUint32(mask)));
+  // FX, OX, UX, ZX, XX and the VX causes. Status and control bits such as FR,
+  // FI, FPRF and RN stay.
+  uint32_t clear = (0xF << shift) & 0x9FF80700;
+  if (clear) {
+    f.StoreFPSCR(
+        UpdateFPSCRSummaryBits(f, f.And(fpscr, f.LoadConstantUint32(~clear))));
+  }
 
   return 0;
 }
 
+// FEX and VX are summaries of the other bits, which mtfsf and mtfsfi can't
+// set directly: VX is set while any invalid operation bit is, and FEX while
+// any exception bit is set along with its enable bit. NI always reads back as
+// 0 on the console.
+static Value* UpdateFPSCRSummaryBits(PPCHIRBuilder& f, Value* fpscr) {
+  Value* zero = f.LoadZeroInt32();
+  Value* vx = f.ZeroExtend(
+      f.CompareNE(f.And(fpscr, f.LoadConstantUint32(0x01F80700)), zero),
+      INT32_TYPE);
+  // OX, UX, ZX and XX against OE, UE, ZE and XE
+  Value* exceptions = f.And(f.Shr(fpscr, 25), f.LoadConstantUint32(0xF));
+  Value* enables = f.And(f.Shr(fpscr, 3), f.LoadConstantUint32(0xF));
+  Value* fex =
+      f.ZeroExtend(f.CompareNE(f.And(exceptions, enables), zero), INT32_TYPE);
+  Value* ve = f.And(f.Shr(fpscr, 7), f.LoadConstantUint32(1));
+  fex = f.Or(fex, f.And(vx, ve));
+  fpscr = f.And(fpscr, f.LoadConstantUint32(~0x60000004u));
+  return f.Or(fpscr, f.Or(f.Shl(fex, 30), f.Shl(vx, 29)));
+}
+
 int InstrEmit_mffsx(PPCHIRBuilder& f, const InstrData& i) {
-  Value* v = f.Cast(f.ZeroExtend(f.LoadFPSCR(), INT64_TYPE), FLOAT64_TYPE);
+  // The console fills the upper word with 0xFFF80000
+  Value* v = f.Cast(f.Or(f.ZeroExtend(f.LoadFPSCR(), INT64_TYPE),
+                         f.LoadConstantUint64(0xFFF8000000000000ull)),
+                    FLOAT64_TYPE);
   f.StoreFPR(i.X.RT, v);
   if (i.X.Rc) {
     f.CopyFPSCRToCR1();
@@ -403,14 +533,45 @@ int InstrEmit_mffsx(PPCHIRBuilder& f, const InstrData& i) {
   return 0;
 }
 
+// mtfsb can't set the FEX and VX summaries (bits 1 and 2) directly, and they
+// follow their causes and enables both ways. Setting an exception bit that was
+// clear also sets FX.
+static int InstrEmit_mtfsb(PPCHIRBuilder& f, const InstrData& i, bool value) {
+  const uint32_t bit = i.X.RT;
+  if (bit != 1 && bit != 2) {
+    const uint32_t mask = 1u << (31 - bit);
+    Value* fpscr = f.LoadFPSCR();
+    Value* v;
+    if (value) {
+      // OX, UX, ZX, XX and the VX causes (bits 3-12 and 21-23).
+      const bool exception =
+          (bit >= 3 && bit <= 12) || (bit >= 21 && bit <= 23);
+      v = f.Or(fpscr, f.LoadConstantInt32(mask));
+      if (exception) {
+        Value* was_clear = f.Not(f.Shl(fpscr, int8_t(bit)));
+        v = f.Or(v, f.And(was_clear, f.LoadConstantInt32(0x80000000)));
+      }
+    } else {
+      v = f.And(fpscr, f.LoadConstantInt32(~mask));
+    }
+    f.StoreFPSCR(UpdateFPSCRSummaryBits(f, v));
+    // Update the system rounding mode. NI isn't implemented.
+    if (mask & 0x3) {
+      f.SetRoundingMode(f.And(v, f.LoadConstantInt32(3)));
+    }
+  }
+  if (i.X.Rc) {
+    f.CopyFPSCRToCR1();
+  }
+  return 0;
+}
+
 int InstrEmit_mtfsb0x(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return InstrEmit_mtfsb(f, i, false);
 }
 
 int InstrEmit_mtfsb1x(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return InstrEmit_mtfsb(f, i, true);
 }
 
 int InstrEmit_mtfsfx(PPCHIRBuilder& f, const InstrData& i) {
@@ -436,11 +597,11 @@ int InstrEmit_mtfsfx(PPCHIRBuilder& f, const InstrData& i) {
       v = f.And(v, f.LoadConstantInt32(mask));
       v = f.Or(v, f.And(fpscr, f.LoadConstantInt32(~mask)));
     }
-    f.StoreFPSCR(v);
+    f.StoreFPSCR(UpdateFPSCRSummaryBits(f, v));
 
-    // Update the system rounding mode.
-    if (mask & 0x7) {
-      f.SetRoundingMode(f.And(v, f.LoadConstantInt32(7)));
+    // Update the system rounding mode. NI isn't implemented.
+    if (mask & 0x3) {
+      f.SetRoundingMode(f.And(v, f.LoadConstantInt32(3)));
     }
   }
   if (i.XFL.Rc) {
@@ -450,20 +611,20 @@ int InstrEmit_mtfsfx(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_mtfsfix(PPCHIRBuilder& f, const InstrData& i) {
-  // FPSCR[crfD] <- IMM
+  // FPSCR[crfD] <- IMM, the top 4 bits of the RB field.
 
   // Create a mask.
   uint32_t mask = 0xF << (0x1C - (i.X.RT & 0x1C));
-  uint32_t value = i.X.RB << (0x1C - (i.X.RT & 0x1C));
+  uint32_t value = (i.X.RB >> 1) << (0x1C - (i.X.RT & 0x1C));
 
   Value* fpscr = f.LoadFPSCR();
   fpscr = f.And(fpscr, f.LoadConstantInt32(~mask));
   fpscr = f.Or(fpscr, f.LoadConstantInt32(value));
-  f.StoreFPSCR(fpscr);
+  f.StoreFPSCR(UpdateFPSCRSummaryBits(f, fpscr));
 
-  // Update the system rounding mode.
-  if (mask & 0x7) {
-    f.SetRoundingMode(f.And(fpscr, f.LoadConstantInt32(7)));
+  // Update the system rounding mode. NI isn't implemented.
+  if (mask & 0x3) {
+    f.SetRoundingMode(f.And(fpscr, f.LoadConstantInt32(3)));
   }
 
   if (i.X.Rc) {
@@ -486,7 +647,6 @@ That is, the sign bit of a NaN may be altered by fabs. This instruction does not
 alter the FPSCR. Other registers altered: • Condition Register (CR1 field):
 Affected: FX, FEX, VX, OX (if Rc = 1)
   */
-  // f.UpdateFPSCR(v, i.X.Rc);
   if (i.X.Rc) {
     // todo
   }
@@ -497,7 +657,7 @@ int InstrEmit_fmrx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- (frB)
   Value* v = f.LoadFPR(i.X.RB);
   f.StoreFPR(i.X.RT, v);
-  f.UpdateFPSCR(v, i.X.Rc);
+  f.ClearFPSCRExceptions(i.X.Rc);
   return 0;
 }
 
@@ -505,7 +665,6 @@ int InstrEmit_fnabsx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- !abs(frB)
   Value* v = f.Neg(f.Abs(f.LoadFPR(i.X.RB)));
   f.StoreFPR(i.X.RT, v);
-  // f.UpdateFPSCR(v, i.X.Rc);
   if (i.X.Rc) {
     // todo
   }
@@ -516,7 +675,6 @@ int InstrEmit_fnegx(PPCHIRBuilder& f, const InstrData& i) {
   // frD <- ¬ frB[0] || frB[1-63]
   Value* v = f.Neg(f.LoadFPR(i.X.RB));
   f.StoreFPR(i.X.RT, v);
-  // f.UpdateFPSCR(v, i.X.Rc);
   if (i.X.Rc) {
     // todo
   }

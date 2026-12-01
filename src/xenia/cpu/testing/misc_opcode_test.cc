@@ -13,12 +13,16 @@
 
 #include "xenia/cpu/testing/util.h"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <thread>
+
+#include "xenia/cpu/compiler/passes/control_flow_analysis_pass.h"
+#include "xenia/cpu/compiler/passes/simplification_pass.h"
 
 using namespace xe;
 using namespace xe::cpu;
@@ -146,6 +150,183 @@ TEST_CASE("TO_SINGLE", "[convert]") {
            });
 }
 
+// With TO_SINGLE_KEEP_NAN a NaN keeps its whole payload, quieted; without it a
+// NaN rounds to single like any value (frsp).
+TEST_CASE("TO_SINGLE_KEEP_NAN", "[convert]") {
+  TestFunction test([](HIRBuilder& b) {
+    StoreFPR(b, 3, b.ToSingle(LoadFPR(b, 4), TO_SINGLE_KEEP_NAN));
+    StoreFPR(b, 5, b.ToSingle(LoadFPR(b, 4)));
+    b.Return();
+  });
+  auto set = [](double& reg, uint64_t bits) {
+    std::memcpy(&reg, &bits, sizeof(bits));
+  };
+  auto get = [](const double& reg) {
+    uint64_t bits;
+    std::memcpy(&bits, &reg, sizeof(bits));
+    return bits;
+  };
+  // A QNaN whose payload is only below single precision.
+  test.Run([&](PPCContext* ctx) { set(ctx->f[4], 0x7FF8000000000001ull); },
+           [&](PPCContext* ctx) {
+             REQUIRE(get(ctx->f[3]) == 0x7FF8000000000001ull);
+             REQUIRE(get(ctx->f[5]) == 0x7FF8000000000000ull);
+           });
+  // A signaling NaN is quieted either way.
+  test.Run([&](PPCContext* ctx) { set(ctx->f[4], 0xFFF4000000000001ull); },
+           [&](PPCContext* ctx) {
+             REQUIRE(get(ctx->f[3]) == 0xFFFC000000000001ull);
+             REQUIRE(get(ctx->f[5]) == 0xFFFC000000000000ull);
+           });
+  // Anything else still rounds.
+  test.Run([&](PPCContext* ctx) { ctx->f[4] = 1.0 + std::ldexp(1.0, -24); },
+           [&](PPCContext* ctx) {
+             REQUIRE(ctx->f[3] == 1.0);
+             REQUIRE(ctx->f[5] == 1.0);
+           });
+}
+
+// What Value::IsNeverWideNan proves: a single's NaN payload, through
+// arithmetic, and not a double from the context or a NaN constant with low
+// payload bits.
+TEST_CASE("IS_NEVER_WIDE_NAN", "[convert]") {
+  TestFunction test([](HIRBuilder& b) {
+    Value* single = b.UnpackSingle(b.Truncate(LoadGPR(b, 4), INT32_TYPE));
+    Value* wide = LoadFPR(b, 4);
+    REQUIRE(single->IsNeverWideNan());
+    REQUIRE(!wide->IsNeverWideNan());
+    REQUIRE(b.ToSingle(wide)->IsNeverWideNan());
+    REQUIRE(!b.ToSingle(wide, TO_SINGLE_KEEP_NAN)->IsNeverWideNan());
+    Value* sum = b.ToSingle(b.Add(single, single), TO_SINGLE_KEEP_NAN);
+    REQUIRE(sum->IsNeverWideNan());
+    REQUIRE(b.MulAdd(sum, single, b.Neg(sum))->IsNeverWideNan());
+    REQUIRE(!b.Add(sum, wide)->IsNeverWideNan());
+    REQUIRE(b.LoadConstantFloat64(1.5)->IsNeverWideNan());
+    REQUIRE(!b.Cast(b.LoadConstantUint64(0x7FF8000000000001ull), FLOAT64_TYPE)
+                 ->IsNeverWideNan());
+    StoreFPR(b, 3, sum);
+    b.Return();
+  });
+  test.Run([](PPCContext* ctx) { ctx->r[4] = 0x3F800000; },
+           [](PPCContext* ctx) { REQUIRE(ctx->f[3] == 2.0); });
+}
+
+// Whether the last store to a guest FPR stores a value that IsNeverWideNan
+// proves once the simplification pass has run.
+static bool StoresNeverWideNan(void (*emit)(HIRBuilder& b), int reg) {
+  HIRBuilder b;
+  b.MakeCurrent();
+  emit(b);
+  b.Finalize();
+  compiler::passes::ControlFlowAnalysisPass cfa;
+  cfa.Run(&b);
+  compiler::passes::SimplificationPass pass;
+  bool changed = false;
+  pass.Run(&b, changed);
+  bool proven = false;
+  for (hir::Block* block = b.first_block(); block; block = block->next) {
+    for (hir::Instr* i = block->instr_head; i; i = i->next) {
+      if (i->GetOpcodeNum() == hir::OPCODE_STORE_CONTEXT &&
+          i->src1.offset == offsetof(PPCContext, f) + reg * 8) {
+        proven = i->src2.value->IsNeverWideNan();
+      }
+    }
+  }
+  b.RemoveCurrent();
+  return proven;
+}
+
+// The proof follows a guest FPR across blocks and around a loop. f31 is the
+// register asked about.
+TEST_CASE("IS_NEVER_WIDE_NAN_ACROSS_BLOCKS", "[convert]") {
+  // A loop's accumulator, from a single and singles.
+  REQUIRE(StoresNeverWideNan(
+      [](HIRBuilder& b) {
+        StoreFPR(b, 1, b.UnpackSingle(b.Truncate(LoadGPR(b, 4), INT32_TYPE)));
+        auto loop = b.NewLabel();
+        b.MarkLabel(loop);
+        Value* single = b.UnpackSingle(b.Truncate(LoadGPR(b, 5), INT32_TYPE));
+        Value* sum =
+            b.ToSingle(b.Add(LoadFPR(b, 1), single), TO_SINGLE_KEEP_NAN);
+        StoreFPR(b, 1, sum);
+        StoreFPR(b, 31, sum);
+        b.BranchTrue(b.Truncate(LoadGPR(b, 2), INT8_TYPE), loop);
+        b.Return();
+      },
+      31));
+  // Not one that comes in unknown, whatever is in single range: a wide NaN is.
+  REQUIRE_FALSE(StoresNeverWideNan(
+      [](HIRBuilder& b) {
+        auto loop = b.NewLabel();
+        b.MarkLabel(loop);
+        Value* single = b.UnpackSingle(b.Truncate(LoadGPR(b, 5), INT32_TYPE));
+        Value* sum =
+            b.ToSingle(b.Add(LoadFPR(b, 1), single), TO_SINGLE_KEEP_NAN);
+        StoreFPR(b, 1, sum);
+        StoreFPR(b, 31, sum);
+        b.BranchTrue(b.Truncate(LoadGPR(b, 2), INT8_TYPE), loop);
+        b.Return();
+      },
+      31));
+  // Rounding keeps a wide NaN wide, in range as it is.
+  REQUIRE_FALSE(StoresNeverWideNan(
+      [](HIRBuilder& b) {
+        StoreFPR(b, 1, b.ToSingle(LoadFPR(b, 2), TO_SINGLE_KEEP_NAN));
+        auto label = b.NewLabel();
+        b.BranchTrue(b.Truncate(LoadGPR(b, 2), INT8_TYPE), label);
+        b.MarkLabel(label);
+        StoreFPR(b, 31, LoadFPR(b, 1));
+        b.Return();
+      },
+      31));
+  // Nor when one path stores something unproven,
+  REQUIRE_FALSE(StoresNeverWideNan(
+      [](HIRBuilder& b) {
+        StoreFPR(b, 1, b.UnpackSingle(b.Truncate(LoadGPR(b, 4), INT32_TYPE)));
+        auto label = b.NewLabel();
+        b.BranchTrue(b.Truncate(LoadGPR(b, 2), INT8_TYPE), label);
+        StoreFPR(b, 1, LoadFPR(b, 2));
+        b.MarkLabel(label);
+        StoreFPR(b, 31, LoadFPR(b, 1));
+        b.Return();
+      },
+      31));
+  // after a call,
+  REQUIRE_FALSE(StoresNeverWideNan(
+      [](HIRBuilder& b) {
+        StoreFPR(b, 1, b.UnpackSingle(b.Truncate(LoadGPR(b, 4), INT32_TYPE)));
+        b.Call(nullptr);
+        StoreFPR(b, 31, LoadFPR(b, 1));
+        b.Return();
+      },
+      31));
+  // after a store of another shape over the register,
+  REQUIRE_FALSE(StoresNeverWideNan(
+      [](HIRBuilder& b) {
+        StoreFPR(b, 1, b.UnpackSingle(b.Truncate(LoadGPR(b, 4), INT32_TYPE)));
+        b.StoreContext(offsetof(PPCContext, f) + 8, LoadGPR(b, 5));
+        StoreFPR(b, 31, LoadFPR(b, 1));
+        b.Return();
+      },
+      31));
+  // or when a loop swaps in one that comes in unproven.
+  REQUIRE_FALSE(StoresNeverWideNan(
+      [](HIRBuilder& b) {
+        StoreFPR(b, 1, b.UnpackSingle(b.Truncate(LoadGPR(b, 4), INT32_TYPE)));
+        auto loop = b.NewLabel();
+        b.MarkLabel(loop);
+        Value* f1 = LoadFPR(b, 1);
+        Value* f2 = LoadFPR(b, 2);
+        Value* f3 = LoadFPR(b, 3);
+        StoreFPR(b, 1, b.Neg(f2));
+        StoreFPR(b, 2, b.Neg(f3));
+        StoreFPR(b, 31, b.Neg(f1));
+        b.BranchTrue(b.Truncate(LoadGPR(b, 2), INT8_TYPE), loop);
+        b.Return();
+      },
+      31));
+}
+
 // ============================================================================
 // MUL_ADD F64 — fused multiply-add: (1 * 2) + 3
 // ============================================================================
@@ -251,7 +432,7 @@ TEST_CASE("ADD_CARRY_I8", "[arithmetic]") {
 }
 
 // ============================================================================
-// RECIP F32/F64 — exact reciprocal (1/x)
+// RECIP F32/F64 — fres, the console's reciprocal estimate
 // ============================================================================
 TEST_CASE("RECIP_F64", "[arithmetic]") {
   TestFunction test([](HIRBuilder& b) {
@@ -259,11 +440,11 @@ TEST_CASE("RECIP_F64", "[arithmetic]") {
     b.Return();
   });
   test.Run([](PPCContext* ctx) { ctx->f[4] = 2.0; },
-           [](PPCContext* ctx) { REQUIRE(ctx->f[3] == 0.5); });
+           [](PPCContext* ctx) { REQUIRE(ctx->f[3] == 0.498046875); });
   test.Run([](PPCContext* ctx) { ctx->f[4] = -4.0; },
-           [](PPCContext* ctx) { REQUIRE(ctx->f[3] == -0.25); });
+           [](PPCContext* ctx) { REQUIRE(ctx->f[3] == -0.2490234375); });
   test.Run([](PPCContext* ctx) { ctx->f[4] = 1.0; },
-           [](PPCContext* ctx) { REQUIRE(ctx->f[3] == 1.0); });
+           [](PPCContext* ctx) { REQUIRE(ctx->f[3] == 0.99609375); });
 }
 
 // ============================================================================
@@ -489,7 +670,11 @@ TEST_CASE("RESERVED_STORE_I32_NO_RESERVATION", "[atomic]") {
   auto* host_ptr =
       reinterpret_cast<uint32_t*>(test.memory->TranslateVirtual(guest_addr));
 
+  // Catch2 assertions are not thread-safe, so the worker records results here
+  // and the main thread checks them.
   std::atomic<bool> completed{false};
+  std::atomic<bool> store_succeeded{false};
+  std::atomic<bool> memory_changed{false};
   std::thread worker([&]() {
     test.Run(
         [&](PPCContext* ctx) {
@@ -498,8 +683,12 @@ TEST_CASE("RESERVED_STORE_I32_NO_RESERVATION", "[atomic]") {
           ctx->r[5] = 99;
         },
         [&](PPCContext* ctx) {
-          CHECK(ctx->r[3] == 0);   // store must fail
-          CHECK(*host_ptr == 42);  // memory unchanged
+          if (ctx->r[3] != 0) {
+            store_succeeded = true;
+          }
+          if (*host_ptr != 42) {
+            memory_changed = true;
+          }
         });
     completed.store(true);
   });
@@ -514,6 +703,8 @@ TEST_CASE("RESERVED_STORE_I32_NO_RESERVATION", "[atomic]") {
     FAIL("Timed out: no-reservation path likely has an infinite loop");
     std::_Exit(1);
   }
+  CHECK_FALSE(store_succeeded);
+  CHECK_FALSE(memory_changed);
 
   test.memory->SystemHeapFree(guest_addr);
 }
@@ -534,6 +725,8 @@ TEST_CASE("RESERVED_STORE_I64_NO_RESERVATION", "[atomic]") {
       reinterpret_cast<uint64_t*>(test.memory->TranslateVirtual(guest_addr));
 
   std::atomic<bool> completed{false};
+  std::atomic<bool> store_succeeded{false};
+  std::atomic<bool> memory_changed{false};
   std::thread worker([&]() {
     test.Run(
         [&](PPCContext* ctx) {
@@ -542,8 +735,12 @@ TEST_CASE("RESERVED_STORE_I64_NO_RESERVATION", "[atomic]") {
           ctx->r[5] = 99;
         },
         [&](PPCContext* ctx) {
-          CHECK(ctx->r[3] == 0);   // store must fail
-          CHECK(*host_ptr == 42);  // memory unchanged
+          if (ctx->r[3] != 0) {
+            store_succeeded = true;
+          }
+          if (*host_ptr != 42) {
+            memory_changed = true;
+          }
         });
     completed.store(true);
   });
@@ -558,6 +755,8 @@ TEST_CASE("RESERVED_STORE_I64_NO_RESERVATION", "[atomic]") {
     FAIL("Timed out: no-reservation path likely has an infinite loop");
     std::_Exit(1);
   }
+  CHECK_FALSE(store_succeeded);
+  CHECK_FALSE(memory_changed);
 
   test.memory->SystemHeapFree(guest_addr);
 }
@@ -628,4 +827,168 @@ TEST_CASE("LOAD_VECTOR_RIGHT", "[memory]") {
            });
 
   test.memory->SystemHeapFree(guest_addr);
+}
+
+// ============================================================================
+// STVL / STVR - partial vector store left/right
+// These are used by optimized memcpy implementations for unaligned heads/tails.
+// ============================================================================
+constexpr std::array<uint8_t, 16> kStoreVectorSource = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+constexpr uint32_t kPartialStoreOffsets[] = {0, 1, 4, 8, 12, 15};
+
+TEST_CASE("STORE_VECTOR_LEFT", "[memory]") {
+  TestFunction test([](HIRBuilder& b) {
+    b.StoreVectorLeft(LoadGPR(b, 4), LoadVR(b, 5));
+    b.Return();
+  });
+
+  for (const uint32_t offset : kPartialStoreOffsets) {
+    uint32_t guest_addr = test.memory->SystemHeapAlloc(64, 16);
+    REQUIRE(guest_addr != 0);
+    const uint32_t aligned_addr = (guest_addr + 15) & ~15u;
+    auto* host_ptr =
+        reinterpret_cast<uint8_t*>(test.memory->TranslateVirtual(aligned_addr));
+
+    std::array<uint8_t, 16> expected;
+    for (uint32_t i = 0; i < 16; ++i) {
+      host_ptr[i] = static_cast<uint8_t>(0xA0 + i);
+      expected[i] = host_ptr[i];
+    }
+
+    for (uint32_t i = offset; i < 16; ++i) {
+      expected[i] = kStoreVectorSource[i - offset];
+    }
+
+    test.Run(
+        [&](PPCContext* ctx) {
+          ctx->r[4] = aligned_addr + offset;
+          ctx->v[5] =
+              vec128b(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        },
+        [&](PPCContext* ctx) {
+          REQUIRE(std::memcmp(host_ptr, expected.data(), expected.size()) == 0);
+        });
+
+    test.memory->SystemHeapFree(guest_addr);
+  }
+}
+
+TEST_CASE("STORE_VECTOR_RIGHT", "[memory]") {
+  TestFunction test([](HIRBuilder& b) {
+    b.StoreVectorRight(LoadGPR(b, 4), LoadVR(b, 5));
+    b.Return();
+  });
+
+  for (const uint32_t offset : kPartialStoreOffsets) {
+    uint32_t guest_addr = test.memory->SystemHeapAlloc(64, 16);
+    REQUIRE(guest_addr != 0);
+    const uint32_t aligned_addr = (guest_addr + 15) & ~15u;
+    auto* host_ptr =
+        reinterpret_cast<uint8_t*>(test.memory->TranslateVirtual(aligned_addr));
+
+    std::array<uint8_t, 16> expected;
+    for (uint32_t i = 0; i < 16; ++i) {
+      host_ptr[i] = static_cast<uint8_t>(0xA0 + i);
+      expected[i] = host_ptr[i];
+    }
+
+    for (uint32_t i = 0; i < offset; ++i) {
+      expected[i] = kStoreVectorSource[16 - offset + i];
+    }
+
+    test.Run(
+        [&](PPCContext* ctx) {
+          ctx->r[4] = aligned_addr + offset;
+          ctx->v[5] =
+              vec128b(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        },
+        [&](PPCContext* ctx) {
+          REQUIRE(std::memcmp(host_ptr, expected.data(), expected.size()) == 0);
+        });
+
+    test.memory->SystemHeapFree(guest_addr);
+  }
+}
+
+TEST_CASE("STORE_VECTOR_LEFT_MEMCPY_HEAD", "[memory]") {
+  TestFunction test([](HIRBuilder& b) {
+    auto src_addr = LoadGPR(b, 4);
+    auto dest_addr = LoadGPR(b, 5);
+    auto aligned_src =
+        b.And(src_addr, b.LoadConstantInt64(static_cast<int64_t>(~0xFULL)));
+    auto next_src = b.And(b.Add(src_addr, b.LoadConstantInt64(15)),
+                          b.LoadConstantInt64(static_cast<int64_t>(~0xFULL)));
+    auto source_a = b.ByteSwap(b.Load(aligned_src, VEC128_TYPE));
+    auto source_b = b.ByteSwap(b.Load(next_src, VEC128_TYPE));
+    auto control = b.LoadVectorShl(
+        b.Truncate(b.And(src_addr, b.LoadConstantInt64(0xF)), INT8_TYPE));
+    auto head = b.Permute(control, source_a, source_b, INT8_TYPE);
+    b.StoreVectorLeft(dest_addr, head);
+    b.Return();
+  });
+
+  for (const uint32_t source_offset : {0u, 1u, 4u, 12u}) {
+    uint32_t guest_addr = test.memory->SystemHeapAlloc(128, 16);
+    REQUIRE(guest_addr != 0);
+    const uint32_t aligned_addr = (guest_addr + 15) & ~15u;
+    auto* host_ptr =
+        reinterpret_cast<uint8_t*>(test.memory->TranslateVirtual(aligned_addr));
+    auto* src_ptr = host_ptr;
+    auto* dest_block = host_ptr + 64;
+    const uint32_t src_addr = aligned_addr + source_offset;
+    const uint32_t dest_addr = aligned_addr + 64 + 12;
+
+    for (uint32_t i = 0; i < 64; ++i) {
+      src_ptr[i] = static_cast<uint8_t>(i);
+    }
+    for (uint32_t i = 0; i < 16; ++i) {
+      dest_block[i] = static_cast<uint8_t>(0xC0 + i);
+    }
+
+    std::array<uint8_t, 16> expected;
+    std::memcpy(expected.data(), dest_block, expected.size());
+    for (uint32_t i = 0; i < 4; ++i) {
+      expected[12 + i] = src_ptr[source_offset + i];
+    }
+
+    test.Run(
+        [&](PPCContext* ctx) {
+          ctx->r[4] = src_addr;
+          ctx->r[5] = dest_addr;
+        },
+        [&](PPCContext* ctx) {
+          REQUIRE(std::memcmp(dest_block, expected.data(), expected.size()) ==
+                  0);
+        });
+
+    test.memory->SystemHeapFree(guest_addr);
+  }
+}
+
+// Float MAX/MIN are not constant-folded, so both operands can reach the
+// backend as constants.
+TEST_CASE("MAX_MIN_FLOAT_BOTH_CONSTANT", "[instr]") {
+  TestFunction test([](HIRBuilder& b) {
+    StoreFPR(b, 3,
+             b.Max(b.LoadConstantFloat64(1.0), b.LoadConstantFloat64(2.0)));
+    StoreFPR(b, 4,
+             b.Min(b.LoadConstantFloat64(-1.0), b.LoadConstantFloat64(-2.0)));
+    StoreFPR(b, 5,
+             b.Convert(b.Max(b.LoadConstantFloat32(1.0f),
+                             b.LoadConstantFloat32(2.0f)),
+                       FLOAT64_TYPE));
+    StoreFPR(b, 6,
+             b.Convert(b.Min(b.LoadConstantFloat32(-1.0f),
+                             b.LoadConstantFloat32(-2.0f)),
+                       FLOAT64_TYPE));
+    b.Return();
+  });
+  test.Run([](PPCContext* ctx) {},
+           [](PPCContext* ctx) {
+             REQUIRE(ctx->f[3] == 2.0);
+             REQUIRE(ctx->f[4] == -2.0);
+             REQUIRE(ctx->f[5] == 2.0);
+             REQUIRE(ctx->f[6] == -2.0);
+           });
 }

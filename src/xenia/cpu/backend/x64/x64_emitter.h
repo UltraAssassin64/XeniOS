@@ -10,11 +10,13 @@
 #ifndef XENIA_CPU_BACKEND_X64_X64_EMITTER_H_
 #define XENIA_CPU_BACKEND_X64_X64_EMITTER_H_
 
+#include <deque>
 #include <vector>
 
 #include "xenia/base/arena.h"
+#include "xenia/cpu/backend/backend.h"
+#include "xenia/cpu/backend/code_cache_base.h"
 #include "xenia/cpu/function.h"
-#include "xenia/cpu/function_trace_data.h"
 #include "xenia/cpu/hir/hir_builder.h"
 #include "xenia/cpu/hir/instr.h"
 #include "xenia/cpu/hir/value.h"
@@ -37,8 +39,6 @@ namespace x64 {
 using namespace amd64;
 class X64Backend;
 class X64CodeCache;
-
-struct EmitFunctionInfo;
 
 enum RegisterFlags {
   REG_DEST = (1 << 0),
@@ -65,7 +65,9 @@ enum class SimdDomain : uint32_t {
                // CONFLICTING means its used in multiple domains)
 };
 
-enum class MXCSRMode : uint32_t { Unknown, Fpu, Vmx };
+// VmxDaz is Vmx with denormal handling pinned on, for the VMX ops that flush
+// regardless of NJM.
+enum class MXCSRMode : uint32_t { Unknown, Fpu, Vmx, VmxDaz };
 XE_MAYBE_UNUSED
 static SimdDomain PickDomain2(SimdDomain dom1, SimdDomain dom2) {
   if (dom1 == dom2) {
@@ -111,6 +113,7 @@ enum XmmConst {
   XMMUnpackFLOAT16_4,
   XMMPackSHORT_Min,
   XMMPackSHORT_Max,
+  XMMPackSHORT_NaN,
   XMMPackSHORT_2,
   XMMPackSHORT_4,
   XMMUnpackSHORT_2,
@@ -118,12 +121,14 @@ enum XmmConst {
   XMMUnpackSHORT_Overflow,
   XMMPackUINT_2101010_MinUnpacked,
   XMMPackUINT_2101010_MaxUnpacked,
+  XMMPackUINT_2101010_NaN,
   XMMPackUINT_2101010_MaskUnpacked,
   XMMPackUINT_2101010_MaskPacked,
   XMMPackUINT_2101010_Shift,
   XMMUnpackUINT_2101010_Overflow,
   XMMPackULONG_4202020_MinUnpacked,
   XMMPackULONG_4202020_MaxUnpacked,
+  XMMPackULONG_4202020_NaN,
   XMMPackULONG_4202020_MaskUnpacked,
   XMMPackULONG_4202020_PermuteXZ,
   XMMPackULONG_4202020_PermuteYW,
@@ -169,17 +174,53 @@ enum XmmConst {
   XMMXOPByteShiftMask,
   XMMXOPWordShiftMask,
   XMMXOPDwordShiftMask,
-  XMMLVLShuffle,
-  XMMLVRCmp16,
-  XMMSTVLShuffle,
-  XMMSTVRSwapMask,  // swapwordmask with bit 7 set
-  XMMVSRShlByteshuf,
-  XMMVSRMask,
-  XMMVRsqrteTableStart,
+  // For vsl and vsr, see EmitShiftBitsPerByte
+  XMMShiftBitsPowers,
+  XMMShiftBitsInversePowers,
+  XMMShlBitsEvenWindows,
+  XMMShlBitsOddWindows,
+  XMMShrBitsEvenWindows,
+  XMMShiftBitsEvenCounts,
+  XMMShiftBitsOddCounts,
+  XMMShiftBitsHighBytes,
+  XMMQuietBit,  // 0x00400000
+  // Clears the bits of a double below single precision, so converting it to
+  // single rounds toward zero
+  XMMDoubleToSingleTruncateMask,
+  // For ARITHMETIC_SINGLE_RANGE, see EmitSingleRangeCheck
+  XMMSingleRangeBias,
+  XMMSingleRangeLimit,
+  // For vmsum3fp128 and vmsum4fp128, see EmitVectorMultiplySum
+  XMMVmsumInverseGridBase,
+  XMMVmsumGridSum,
+  XMMVmsum3Adjust,  // 4 entries, by the number of negative products
+  XMMVmsum4Adjust = XMMVmsum3Adjust + 4,  // 5 entries
+  // For the inline vrefp, see RECIP_V128
+  XMMVRefpStepMask = XMMVmsum4Adjust + 5,
+  XMMVRefpSlopeMask,
+  XMMVRefpMantissaMask,
+  XMMVRefpExponentBias,
+  XMMVRefpLargeLimit,
+  XMMVRefpSmallestNormal,
+  // For the inline vlogefp and vexptefp, see LOG2_V128 and POW2_V128
+  XMMEstimateIndexMask,
+  XMMEstimateExponentMask,
+  XMMVLogeExponentBias,
+  XMMVLogeScale,
+  XMMVLogeZeroResult,
+  XMMVExpteShiftBase,
+  XMMVExpteExponentBias,
+  XMMVExpteSmallestExponent,
+  XMMVExpteLargestInputExponent,
+  XMMVRefpTable,
+  XMMVRsqrteTableStart = XMMVRefpTable + (32 / 4),
   XMMVRsqrteTableBase =
       XMMVRsqrteTableStart +
       (32 /
        4),  // 32 4-byte elements in table, 4 4-byte elements fit in each xmm
+  // lvlx/lvrx pshufb controls, 16 each, picked by the address low nibble
+  XMMLVLTable,
+  XMMLVRTable = XMMLVLTable + 16,
 
 };
 using amdfx::xopcompare_e;
@@ -212,6 +253,7 @@ class X64Emitter : public Xbyak::CodeGenerator {
 
   Processor* processor() const { return processor_; }
   X64Backend* backend() const { return backend_; }
+  uint32_t current_guest_function() const { return current_guest_function_; }
 
   static uintptr_t PlaceConstData();
   static void FreeConstData(uintptr_t data);
@@ -223,8 +265,10 @@ class X64Emitter : public Xbyak::CodeGenerator {
 
  public:
   // Reserved:  rsp, rsi, rdi
-  // Scratch:   rax/rcx/rdx
-  //            xmm0-2
+  // Scratch:   rax/rcx/rdx, r8/r9
+  //            rdx doubles as the call-site carrier for the resolve-thunk
+  //            guest address (see Call/CallIndirect emission).
+  //            xmm0-3 - the allocator hands out none of these
   // Available: rbx, r10-r15
   //            xmm4-xmm15 (save to get xmm3)
   static constexpr int GPR_COUNT = 7;
@@ -255,11 +299,25 @@ class X64Emitter : public Xbyak::CodeGenerator {
 
   void MarkSourceOffset(const hir::Instr* i);
 
+  // Called from SelectSequence once a sequence has emitted. Cheap no-op unless
+  // this function is being counted.
+  void RecordSequenceSample(const hir::Instr* i, uint32_t backend_key,
+                            uint32_t host_bytes);
+
   void DebugBreak();
   void Trap(uint16_t trap_type = 0);
   void UnimplementedInstr(const hir::Instr* i);
 
   void Call(const hir::Instr* instr, GuestFunction* function);
+  // Emits a PPC __savegprlr_N/__restgprlr_N helper body inline instead of
+  // calling it. Returns false when the callee is not a GPR saverest helper.
+  bool TryInlinePPCGprLrSaveRestore(const hir::Instr* instr,
+                                    const GuestFunction* function);
+  bool InlinesPPCGprLrSaveRestore(const hir::Instr* instr,
+                                  const GuestFunction* function) const;
+  // Whether |instr| calls or branches to guest code, a saverest helper inlined
+  // in place aside, or calls host code, traps included.
+  bool MakesCall(const hir::Instr* instr) const;
   void CallIndirect(const hir::Instr* instr, const Xbyak::Reg64& reg);
   void CallExtern(const hir::Instr* instr, const Function* function);
   void CallNative(void* fn);
@@ -302,17 +360,46 @@ class X64Emitter : public Xbyak::CodeGenerator {
     return (feature_flags_ & feature_flag) == feature_flag;
   }
 
+  // The label stays valid for the whole function, even as more tails are
+  // added, and a tail's callback may add tails of its own.
   Xbyak::Label& AddToTail(TailEmitCallback callback, uint32_t alignment = 0);
   Xbyak::Label& NewCachedLabel();
 
+  // A TO_SINGLE_KEEP_NAN reading the result of the F64 operation right before
+  // it leaves the NaN to that operation, which tests its result anyway: the
+  // operation's NaN exits hand the NaN to the TO_SINGLE's dest and jump to
+  // exit, past the conversion, where the TO_SINGLE binds it. Set by the
+  // operation, taken by the TO_SINGLE.
+  void MarkFusedToSingle(const hir::Instr* to_single, Xbyak::Label* exit) {
+    fused_to_single_ = to_single;
+    fused_to_single_exit_ = exit;
+  }
+  const hir::Instr* fused_to_single() const { return fused_to_single_; }
+  Xbyak::Label* fused_to_single_exit() const { return fused_to_single_exit_; }
+  Xbyak::Label* ConsumeFusedToSingle(const hir::Instr* to_single) {
+    if (!fused_to_single_ || fused_to_single_ != to_single) {
+      return nullptr;
+    }
+    fused_to_single_ = nullptr;
+    return fused_to_single_exit_;
+  }
+
+  // Emits a cooperative-scheduler preemption safepoint: yields the fiber once
+  // the context's preempt_requested flag is raised. Only valid at a block head.
+  // guest_address is stamped into the context for wedge diagnosis when
+  // log_safepoint_pc is on. 0 means unknown.
+  void EmitPreemptCheck(uint32_t guest_address = 0);
+
   void PushStackpoint();
   void PopStackpoint();
+  // Jumps to the dynamic blr target in rax on the caller's frame, or falls
+  // through when the records don't allow that.
+  void EmitDropCallingFrame();
 
   void EnsureSynchronizedGuestAndHostStack();
   FunctionDebugInfo* debug_info() const { return debug_info_; }
 
   size_t stack_size() const { return stack_size_; }
-  Xbyak::RegExp GetLocalsBase() const;
   SimdDomain DeduceSimdDomain(const hir::Value* for_value);
 
   void ForgetMxcsrMode() { mxcsr_mode_ = MXCSRMode::Unknown; }
@@ -325,10 +412,11 @@ class X64Emitter : public Xbyak::CodeGenerator {
       bool already_set = false);  // already_set means that the caller already
                                   // did vldmxcsr, used for SET_ROUNDING_MODE
 
-  void LoadFpuMxcsrDirect();  // unsafe, does not change mxcsr_mode_
-  void LoadVmxMxcsrDirect();  // unsafe, does not change mxcsr_mode_
+  void LoadFpuMxcsrDirect();     // unsafe, does not change mxcsr_mode_
+  void LoadVmxMxcsrDirect();     // unsafe, does not change mxcsr_mode_
+  void LoadVmxDazMxcsrDirect();  // unsafe, does not change mxcsr_mode_
 
-  XexModule* GuestModule() { return guest_module_; }
+  Module* GuestModule() { return guest_module_; }
 
   void EmitProfilerEpilogue();
 
@@ -390,7 +478,6 @@ class X64Emitter : public Xbyak::CodeGenerator {
   void* Emplace(const EmitFunctionInfo& func_info,
                 GuestFunction* function = nullptr);
   bool Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info);
-  void EmitGetCurrentThreadId();
   void EmitTraceUserCallReturn();
   static void HandleStackpointOverflowError(ppc::PPCContext* context);
 
@@ -399,10 +486,8 @@ class X64Emitter : public Xbyak::CodeGenerator {
   X64Backend* backend_ = nullptr;
   X64CodeCache* code_cache_ = nullptr;
   XbyakAllocator* allocator_ = nullptr;
-  XexModule* guest_module_ = nullptr;
+  Module* guest_module_ = nullptr;
   bool synchronize_stack_on_next_instruction_ = false;
-  int locals_page_delta_ = 0;
-  Xbyak::util::Cpu cpu_;
   uint64_t feature_flags_ = 0;
   uint32_t current_guest_function_ = 0;
   Xbyak::Label* epilog_label_ = nullptr;
@@ -411,7 +496,12 @@ class X64Emitter : public Xbyak::CodeGenerator {
 
   FunctionDebugInfo* debug_info_ = nullptr;
   uint32_t debug_info_flags_ = 0;
-  FunctionTraceData* trace_data_ = nullptr;
+  size_t coverage_offset_ = 0;
+  uint32_t coverage_start_address_ = 0;
+  uint32_t coverage_instruction_count_ = 0;
+  uint32_t coverage_current_index_ = UINT32_MAX;
+  bool coverage_out_of_range_ = false;
+  std::vector<SequenceSample> sequence_samples_;
   Arena source_map_arena_;
 
   size_t stack_size_ = 0;
@@ -424,11 +514,20 @@ class X64Emitter : public Xbyak::CodeGenerator {
     which would have to represent 0 as 4 bytes
   */
   bool may_use_membase32_as_zero_reg_;
-  std::vector<TailEmitter> tail_code_;
+  // A deque, so adding a tail doesn't move the labels already handed out
+  std::deque<TailEmitter> tail_code_;
   std::vector<Xbyak::Label*>
       label_cache_;  // for creating labels that need to be referenced much
                      // later by tail emitters
   MXCSRMode mxcsr_mode_ = MXCSRMode::Unknown;
+  // Whether this function records a stackpoint. One that makes no call has no
+  // return sites, so no unwind ever restores its frame, and it is never below
+  // another frame, so a pseudo stack trace, taken from the frames that called
+  // out, has nothing to show for it either. Every tail branch, and so every
+  // dynamic one, leaves from a frame that has its record.
+  bool function_has_stackpoint_ = true;
+  const hir::Instr* fused_to_single_ = nullptr;
+  Xbyak::Label* fused_to_single_exit_ = nullptr;
 };
 
 }  // namespace x64

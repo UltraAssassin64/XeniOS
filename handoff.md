@@ -3629,6 +3629,76 @@ spirv2air (owner: start testing it, a fork may be needed for iOS 16):
   (moves FFmpeg off the game's audio/main thread); next CPU work would be a
   staged port of upstream's A64 backend, pending the owner's go-ahead.
 
+### spirv2air runs on build 9701 (zip "9701 more logs and shaders": logs 10-18-30 .. 10-43-48)
+
+- 10-18-30 and 10-33-42 are short MSL launches. The other four set
+  `metal_shader_compiler = "spirv2air"` (declaration attributes 2, options
+  3): Arkham City 10-34-33 and 10-38-22 at 70-72 ms a frame with the GPU 52%
+  busy, GTA IV 10-41-17 and 10-43-48 at 73 ms with the GPU 62-83% busy. With
+  MSL the same games ran 40-55 ms (Arkham City, GPU 90-100%) and 60-74 ms
+  (GTA IV), so spirv2air is slower in both and leaves Arkham City CPU-bound.
+- CPU hotspots used to judge the port (guest functions holding the busiest
+  threads): GTA IV 829B2650, 8216D90C, 828C2D78, 82990EC0, 828C5AA8;
+  Arkham City 82D4CD80, 82252268, 82CFD8F0.
+
+### CPU sync to XeniOS 0761cac73 (2026-12-01, owner chose a full sync, option A for the names doc)
+
+- `src/xenia/cpu` (frontend, HIR, compiler passes, a64 backend, x64 backend,
+  tests) is now XeniOS `0761cac73`, merged per file against the closest
+  upstream commit. 237 files are identical to upstream; the rest are listed
+  in `docs/ios16_backport_variables.md` ("Files taken from upstream
+  XeniOS") with what this branch keeps. This brings loop register promotion,
+  dynamic call lookup, reserved store helpers with fault sites, the vrsqrte
+  table, preempt and spin-wait injection passes, dead CR store elimination,
+  the JIT corpus recorder and chunked indirection table commits.
+- Kept from this branch: the TrollStore dual mapping in
+  `code_cache_base.h` (upstream's `jit_memory_ios` is not taken; trampolines
+  on iOS go through `PlaceHostCode`/`PatchCode` of that mapping), the
+  `sys_icache_invalidate` flush, the iOS title-stop poll at block heads, the
+  bounds-checked LZX delta patcher, and `xex_module.cc` (upstream's needs
+  mbedtls and rewrites the loader; only `AtomicSetInfoCacheFlags` and the
+  `GetInstructionAddressFlags` override are added).
+- Outside `cpu/`: `SpinPause` (platform.h), constexpr `vec128` makers,
+  `backend_failure.{h,cc}` and `guest_crash_info.{h,cc}` are upstream's.
+  `Memory` gains upstream's `kernel_tlb`, `guest_tlbs_active`,
+  `UserModeKernelAddress`, `TranslateForRead`, `parent_heap` and the
+  `Exception*` argument of the access-violation callback. This branch has no
+  user mode views, so the guest TLBs report inactive and the JIT keeps the
+  membase translation it had.
+- Left out: upstream's profiler dump of trace counts (no dump sections in
+  this profiler), `strip_pii` (not on this branch), and the tests
+  `instr_vupkhsh128`/`instr_vupklsh128`, which need upstream's newer
+  binutils patch.
+- The title-stop poll's tail now stores a promoted loop's registers, calls
+  the exit helper through the guest-to-host thunk and branches to the
+  epilog label taken at the poll: tail code is emitted after the emitter
+  clears `epilog_label_`, so the old `e.epilog_label()` in the tail would
+  have read a null pointer once upstream's emitter came in.
+- Checked on Linux: the CPU, base and memory sources build for
+  aarch64-linux and the PPC tests run under qemu (results below); the
+  iOS-only blocks of a64_emitter.cc and the Apple crash-info block of
+  a64_backend.cc pass a syntax check with the guards forced on; the HIR test
+  files pass a syntax check.
+- PPC instruction tests under qemu (aarch64 Linux build of the a64
+  backend): all 581 suites, 171,580 of 171,580 cases pass, with upstream's
+  empty skip list. Upstream's `instr_lvx128`/`instr_stvx128` fixed their
+  expected values; their v100 cases are written as `.long 0x108428CF` and
+  `.long 0x108401CF` because this branch's binutils can't name v64 and up.
+  The branch before the sync, with its 28,713-case skip list, passed every
+  case it reached in 50 minutes (about 109,000) under the same setup.
+- Kernel, GPU, audio and emulator sources pass a syntax check against the
+  new CPU headers; one call site changed (`XModule::OnUnload` passes the
+  module to `Processor::RemoveModule`, as upstream does).
+- What to watch on device: title stop and relaunch (the poll), MMIO-heavy
+  scenes (the access-violation path changed shape), and the hotspots above.
+  Loop register promotion has no switch upstream. The new cvars keep
+  upstream's defaults and can be set per game: `accurate_vmx_denormal_flush`,
+  `fcmp_ordered_compares`, `fold_single_round_trip`, `fpscr_summary_byte`,
+  `a64_vmx_fma_minmax_nan_in_tail`, `a64_lfs_exponent_test`,
+  `a64_lfs_quiet_unobserved`, `a64_stfs_skip_quiet_test`, `jit_corpus_out`
+  and the `log_lr_*` debug options. Gone with upstream: `log_mmio_recording`
+  and the `trace_function*` options.
+
 ### iOS input and interface (owner's request, 2026-11-28)
 
 Owner asked for XeniOS's custom touch layouts, its lag and repeated-input
