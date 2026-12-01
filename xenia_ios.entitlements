@@ -21,11 +21,14 @@
 
     <!-- Shader cache outside the app's container, so it survives deleting
          and reinstalling the app (src/xenia/ui/shader_cache_paths_ios.h).
-         The folder itself is listed too: creating it is a write to
-         /var/mobile/Library/XeniOS, which the entry with a trailing slash
-         may not cover. -->
+         The sandbox checks the resolved path, and /var is a link to
+         /private/var, so that spelling is listed first. The folder itself
+         is listed too: creating it is a write to the folder path, which the
+         entry with a trailing slash may not cover. -->
     <key>com.apple.security.exception.files.absolute-path.read-write</key>
     <array>
+        <string>/private/var/mobile/Library/XeniOS</string>
+        <string>/private/var/mobile/Library/XeniOS/</string>
         <string>/var/mobile/Library/XeniOS</string>
         <string>/var/mobile/Library/XeniOS/</string>
     </array>

@@ -236,11 +236,11 @@ bool EmulatorAppIOS::OnInitialize() {
   XELOGI("iOS: Shader cache root: {}{}", shader_cache_root,
          xe::ui::ios::IsShaderCachePersistent() ? " (kept when the app is deleted)" : "");
   if (!xe::ui::ios::IsShaderCachePersistent()) {
-    XELOGW("iOS: Shader cache stays in the app's container ({})",
-           xe::ui::ios::PersistentShaderCacheError());
-  if (!xe::ui::ios::PersistentShaderCacheFailure().empty()) {
-    XELOGW("iOS: Shader cache not kept across reinstalls: {}",
-           xe::ui::ios::PersistentShaderCacheFailure());
+    const std::string& failure = xe::ui::ios::PersistentShaderCacheFailure();
+    XELOGW("iOS: Shader cache stays in the app's container, not kept across "
+           "reinstalls ({})",
+           failure.empty() ? std::string("cache_root is set in the config")
+                           : failure);
   }
 
   // Create the emulator instance.
