@@ -20,9 +20,12 @@
     <string>PMAP_CS_APP_STORE</string>
 
     <!-- Shader cache outside the app's container, so it survives deleting
-         and reinstalling the app (src/xenia/ui/shader_cache_paths_ios.h). -->
+         and reinstalling the app (src/xenia/ui/shader_cache_paths_ios.h).
+         The sandbox checks the resolved path, and /var is a link to
+         /private/var, so that spelling is listed first. -->
     <key>com.apple.security.exception.files.absolute-path.read-write</key>
     <array>
+        <string>/private/var/mobile/Library/XeniOS/</string>
         <string>/var/mobile/Library/XeniOS/</string>
     </array>
 </dict>

@@ -235,6 +235,10 @@ bool EmulatorAppIOS::OnInitialize() {
       xe::ui::ios::ResolveShaderCacheRoot(cache_root, cvars::cache_root.empty());
   XELOGI("iOS: Shader cache root: {}{}", shader_cache_root,
          xe::ui::ios::IsShaderCachePersistent() ? " (kept when the app is deleted)" : "");
+  if (!xe::ui::ios::IsShaderCachePersistent()) {
+    XELOGW("iOS: Shader cache stays in the app's container ({})",
+           xe::ui::ios::PersistentShaderCacheError());
+  }
 
   // Create the emulator instance.
   emulator_ =

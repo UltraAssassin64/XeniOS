@@ -19,6 +19,7 @@
 // deleting the app and installing another build keeps it. Builds that can't
 // write there (sandboxed sideloads) keep it in Library/Caches/xenia as before.
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -63,10 +64,26 @@ inline bool IsShaderCachePersistent() {
   return ActiveShaderCacheRoot() == PersistentShaderCacheRoot();
 }
 
-inline bool IsWritableDirectory(const std::filesystem::path& dir) {
+// Why the persistent root was not used, for the start-up log.
+inline std::string& PersistentShaderCacheErrorStorage() {
+  static std::string error;
+  return error;
+}
+
+inline const std::string& PersistentShaderCacheError() {
+  return PersistentShaderCacheErrorStorage();
+}
+
+// error, if not null, receives why the folder can't be written.
+inline bool IsWritableDirectory(const std::filesystem::path& dir,
+                                std::string* error = nullptr) {
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   if (ec || !std::filesystem::is_directory(dir, ec)) {
+    if (error) {
+      *error = "creating " + dir.string() + ": " +
+               (ec ? ec.message() : std::string("not a folder"));
+    }
     return false;
   }
   const std::filesystem::path probe = dir / ".xenios_write_test";
@@ -78,6 +95,10 @@ inline bool IsWritableDirectory(const std::filesystem::path& dir) {
       file.flush();
       ok = file.good();
     }
+  }
+  if (!ok && error) {
+    *error = "writing " + probe.string() + ": " +
+             std::error_code(errno, std::generic_category()).message();
   }
   std::filesystem::remove(probe, ec);
   return ok;
@@ -142,7 +163,11 @@ inline std::filesystem::path ResolveShaderCacheRoot(
     const std::filesystem::path& container_cache_root, bool allow_persistent) {
   std::filesystem::path root = container_cache_root;
   const std::filesystem::path persistent = PersistentShaderCacheRoot();
-  if (allow_persistent && IsWritableDirectory(persistent)) {
+  PersistentShaderCacheErrorStorage().clear();
+  if (!allow_persistent) {
+    PersistentShaderCacheErrorStorage() = "cache_root is set in the config";
+  } else if (IsWritableDirectory(persistent,
+                                 &PersistentShaderCacheErrorStorage())) {
     root = persistent;
     std::error_code ec;
     const std::filesystem::path legacy = container_cache_root / "shaders";
