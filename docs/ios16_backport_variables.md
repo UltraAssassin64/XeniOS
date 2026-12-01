@@ -1617,6 +1617,7 @@ further edits.
 | `confirmDeleteShaderCacheForTitleId` | method of XeniaViewController | Long-press > Delete Shader Cache confirmation. | `src/xenia/ui/windowed_app_main_ios.mm` | 12895, 13002 | 2 |
 | `delete_shader_cache_action` | local in the long-press menu | The Delete Shader Cache item. | `src/xenia/ui/windowed_app_main_ios.mm` | 12890, 12900, 12902, 12908 | 4 |
 | `shader_title_id` | local in the long-press menu | Title ID the item deletes for. | `src/xenia/ui/windowed_app_main_ios.mm` | 12889, 12895, 12898, 12899 | 4 |
+| `probe` | local in the host-wait lambdas of XObject::Wait, WaitMultiple and CooperativeWait's callers | Result of the non-alertable 0 ms check made when a user APC is pending, so a signalled object satisfies the wait before the APC runs. | `src/xenia/kernel/xobject.cc` | 448, 450, 452, 462, 464, 466, 699, 701, 702, 704, 714, 716, 717, 719, 755, 757, 759, 769, 771, 773 | 20 |
 
 ## Files taken from upstream XeniOS (CPU sync, 2026-12-01)
 
@@ -1879,6 +1880,20 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
 | `src/xenia/memory.cc` | `0761cac73` | This branch's file; AccessViolationCallback takes upstream's Exception* argument. |
 | `src/xenia/memory.h` | `0761cac73` | This branch's file; upstream's kernel_tlb, guest_tlbs_active, UserModeKernelAddress, TranslateForRead and PhysicalHeap::parent_heap added. There are no user mode views here, so the TLBs report inactive and the JIT keeps its membase path. |
 | `tools/ci/build_cpu_tests.py` | n/a | This branch's script; the backend.cc cvar renames are dropped, as upstream's backend.cc no longer defines those cvars. |
+| `src/xenia/base/chrono_steady_cast.h` | `3494b56a0` | Upstream (the saturating conversion). |
+| `src/xenia/base/clock.cc`, `clock.h` | `79feeb909` | This branch's files; `guest_system_time_base` and its setter removed as upstream did. |
+| `src/xenia/base/clock_posix.cc` | `a1c2b745b`, `79aee12b4` | This branch's file; upstream's `TicksTo` and the 100 ns QueryHostInterruptTime added. |
+| `src/xenia/base/mutex.cc`, `mutex.h` | `0761cac73` | Upstream (os_unfair_lock global mutex on Apple, `is_held_by_current_thread`), except the global mutex stays heap-allocated and leaked, as on this branch, to avoid static destruction order problems. |
+| `src/xenia/base/threading_timer_queue.cc` | `bfa261b8c` | This branch's file with upstream's change: blocking wait on POSIX, `kIdleWait`. |
+| `src/xenia/emulator.cc` | `79feeb909` | This branch's file; SetGuestSystemTime from QueryHostSystemTime. |
+| `src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc` | `9906014ac`, `56e9596f8` | This branch's file; upstream's XMA work buffer address and XMABlockWhileInUse added. |
+| `src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc` | `f03a9fcfc` | This branch's file; NtOpenFile's sixth argument added. |
+| `src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc` | `391816907`, `e5e9c2484`, `e1d024bac`, `71ac79a03`, `3c7f3c3ab` | This branch's file; upstream's KeDelayExecutionThread, suspend count, ExReleaseReadWriteLock, user APC list entry, semaphore and timer return values and Apple spinlock back-off (`contended_yields`) added. |
+| `src/xenia/kernel/xevent.cc` | `0761cac73` | This branch's file; Set and Reset return the previous state as upstream. |
+| `src/xenia/kernel/xobject.cc` | `5404f19fd` | This branch's file; signalled objects are checked before a pending user APC (the change is this branch's own, see `probe`). |
+| `src/xenia/kernel/xthread.cc`, `xthread.h` | `391816907`, `e5e9c2484`, `54386cbbd`, `01ca7a5ba` | This branch's files; upstream's absolute delay, `kMaxSuspendCount`, `SelfSuspend(uint32_t*)`, TLS slot layout (`TLSSlotAddress`, `tls_dynamic_address_`) and KTHREAD TLS pointer added. |
+| `src/xenia/kernel/xtimer.cc` | `3cd22b4f4` | This branch's file; a due time in the past fires at once. |
+| `src/xenia/xbox.h` | `e5e9c2484` | This branch's file; `X_STATUS_SUSPEND_COUNT_EXCEEDED` added. |
 
 ## Total references per name
 
@@ -3077,9 +3092,19 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
 | `confirmDeleteShaderCacheForTitleId` | 2 |
 | `delete_shader_cache_action` | 4 |
 | `shader_title_id` | 4 |
+| `probe` | 153 (20 in `xobject.cc`; the rest are unrelated locals of that name in other files) |
 | Upstream files recorded per file (section above) | 255 |
 
 ## Checks
+
+- Threading, clock and kernel fixes from XeniOS (2026-12-01): recorded per
+  file in "Files taken from upstream XeniOS". The names they bring
+  (`TicksTo`, `kMaxSuspendCount`, `X_STATUS_SUSPEND_COUNT_EXCEEDED`,
+  `TLSSlotAddress`, `contended_yields`, `kIdleWait`, `WaitStrat`'s POSIX
+  value, `is_held_by_current_thread`, `xe_current_thread_id`, the Apple
+  `xe_global_mutex`/`xe_fast_mutex`, and the locals `work_buffer_guest_ptr`
+  and `work_buffer_physical_address`) have upstream's names and roles, so
+  they are not listed. Only `probe`, which this branch adds, is.
 
 - CPU sync to XeniOS `0761cac73` (2026-12-01): the files are recorded per
   file in "Files taken from upstream XeniOS" (option A). Rows dropped because

@@ -221,15 +221,14 @@ dword_result_t NtResumeThread_entry(dword_t handle,
 DECLARE_XBOXKRNL_EXPORT1(NtResumeThread, kThreading, kImplemented);
 
 dword_result_t KeResumeThread_entry(pointer_t<X_KTHREAD> thread_ptr) {
-  X_STATUS result = X_STATUS_SUCCESS;
+  // Returns the previous suspend count, not a status.
+  uint32_t previous_suspend_count = 0;
   auto thread = XObject::GetNativeObject<XThread>(kernel_state(), thread_ptr);
   if (thread) {
-    result = thread->Resume();
-  } else {
-    result = X_STATUS_INVALID_HANDLE;
+    thread->Resume(&previous_suspend_count);
   }
 
-  return result;
+  return previous_suspend_count;
 }
 DECLARE_XBOXKRNL_EXPORT1(KeResumeThread, kThreading, kImplemented);
 
@@ -259,8 +258,7 @@ dword_result_t NtSuspendThread_entry(dword_t handle,
 
         if (is_self_suspend) {
           XELOGD("Thread {:X} self-suspending", thread->handle());
-          suspend_count = thread->SelfSuspend();
-          result = X_STATUS_SUCCESS;
+          result = thread->SelfSuspend(&suspend_count);
           XELOGD("Thread {:X} resumed", thread->handle());
         } else {
           result = thread->Suspend(&suspend_count);
@@ -276,7 +274,7 @@ dword_result_t NtSuspendThread_entry(dword_t handle,
     return X_STATUS_INVALID_HANDLE;
   }
 
-  if (suspend_count_ptr) {
+  if (suspend_count_ptr && XSUCCEEDED(result)) {
     *suspend_count_ptr = suspend_count;
   }
 
@@ -451,8 +449,8 @@ dword_result_t KeDelayExecutionThread_entry(dword_t processor_mode,
                                             lpqword_t interval_ptr,
                                             const ppc_context_t& context) {
   uint64_t interval = interval_ptr ? static_cast<uint64_t>(*interval_ptr) : 0u;
-  return KeDelayExecutionThread(processor_mode, alertable,
-                                interval_ptr ? &interval : nullptr, context);
+  // A null interval is a zero one (a yield), not a host null dereference.
+  return KeDelayExecutionThread(processor_mode, alertable, &interval, context);
 }
 DECLARE_XBOXKRNL_EXPORT3(KeDelayExecutionThread, kThreading, kImplemented,
                          kBlocking, kHighFrequency);
@@ -802,7 +800,8 @@ dword_result_t NtReleaseSemaphore_entry(dword_t sem_handle,
   } else {
     result = X_STATUS_INVALID_HANDLE;
   }
-  if (previous_count_ptr) {
+  // Left alone when the release fails.
+  if (previous_count_ptr && XSUCCEEDED(result)) {
     *previous_count_ptr = (uint32_t)previous_count;
   }
 
@@ -875,6 +874,9 @@ dword_result_t NtCreateTimer_entry(lpdword_t handle_ptr,
                                    lpvoid_t obj_attributes_ptr,
                                    dword_t timer_type) {
   // timer_type = NotificationTimer (0) or SynchronizationTimer (1)
+  if (timer_type > 1) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
 
   // Check for an existing timer with the same name.
   auto existing_object =
@@ -1161,6 +1163,9 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock,
       ctx->TranslateVirtualGPR<X_KPCR*>(our_pcr)->prcb_data.current_cpu;
 
   // Lock.
+#if XE_PLATFORM_APPLE
+  uint32_t contended_yields = 0;
+#endif  // XE_PLATFORM_APPLE
   while (
       !xe::atomic_cas(0, xe::byte_swap(our_pcr), &lock->prcb_of_owner.value)) {
     // On real hardware, threads sharing a Xenon HW thread are serialized by
@@ -1183,6 +1188,16 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock,
         continue;
       }
     }
+#if XE_PLATFORM_APPLE
+    // A yield keeps the spinner on a core if nothing else is runnable, so once
+    // the holder is clearly not about to release (descheduled mid-hold), sleep
+    // briefly to free the core for it rather than spin hot. Apple only: a
+    // 20 us sleep rounds up to the timer resolution (~1 ms) on Windows.
+    if (++contended_yields > 64) {
+      xe::threading::NanoSleep(20000);
+      continue;
+    }
+#endif  // XE_PLATFORM_APPLE
     xe::threading::MaybeYield();
   }
 
@@ -1380,10 +1395,10 @@ X_STATUS xeProcessUserApcs(PPCContext* ctx) {
   ctx->r[1] = old_stack_pointer - 32;
 
   while (!user_apc_queue.empty(ctx)) {
-    uint32_t apc_ptr = user_apc_queue.flink_ptr;
-
+    // The APC's own address: flink points at its list entry, 8 bytes in.
     XAPC* apc = user_apc_queue.ListEntryObject(
-        ctx->TranslateVirtual<X_LIST_ENTRY*>(apc_ptr));
+        ctx->TranslateVirtual<X_LIST_ENTRY*>(user_apc_queue.flink_ptr));
+    uint32_t apc_ptr = ctx->HostToGuestVirtual(apc);
 
     uint8_t* scratch_ptr = ctx->TranslateVirtual(scratch_address);
     xe::store_and_swap<uint32_t>(scratch_ptr + 0, apc->normal_routine);
@@ -1781,6 +1796,8 @@ void ExReleaseReadWriteLock_entry(pointer_t<X_ERWLOCK> lock_ptr,
   }
 
   if (!lock_ptr->readers_entry_count) {
+    // The exclusive owner is releasing, so hand the lock to the waiting
+    // readers, or else to a waiting writer.
     auto readers_waiting_count = lock_ptr->readers_waiting_count;
     if (readers_waiting_count) {
       lock_ptr->readers_waiting_count = 0;
@@ -1790,10 +1807,8 @@ void ExReleaseReadWriteLock_entry(pointer_t<X_ERWLOCK> lock_ptr,
                            readers_waiting_count, 0);
       return;
     }
-  }
-
-  auto readers_entry_count = --lock_ptr->readers_entry_count;
-  if (readers_entry_count) {
+  } else if (--lock_ptr->readers_entry_count) {
+    // Other readers still hold the lock.
     xeKeKfReleaseSpinLock(ppc_context, &lock_ptr->spin_lock, old_irql);
     return;
   }

@@ -390,6 +390,8 @@ class XThread : public XObject, public cpu::Thread {
 
   static constexpr uint32_t kThreadKernelStackSize = 0xF0;
 
+  static constexpr uint8_t kMaxSuspendCount = 0x7F;
+
   struct CreationParams {
     uint32_t stack_size;
     uint32_t xapi_thread_startup;
@@ -491,6 +493,8 @@ class XThread : public XObject, public cpu::Thread {
   uint8_t active_cpu() const;
   void SetActiveCpu(uint8_t cpu_index);
 
+  // Slot n sits n + 1 words below the TLS pointer.
+  uint32_t TLSSlotAddress(uint32_t slot) const;
   bool GetTLSValue(uint32_t slot, uint32_t* value_out);
   bool SetTLSValue(uint32_t slot, uint32_t value);
 
@@ -506,8 +510,8 @@ class XThread : public XObject, public cpu::Thread {
 #if !XE_PLATFORM_WIN32
   // Performs self-suspension: increments suspend_count and blocks until
   // another thread calls Resume() and suspend_count reaches 0.
-  // Returns the previous suspend_count value.
-  uint32_t SelfSuspend();
+  // Writes the previous suspend_count value.
+  X_STATUS SelfSuspend(uint32_t* out_suspend_count);
 #endif
 
   xe::threading::Thread* thread() { return thread_.get(); }

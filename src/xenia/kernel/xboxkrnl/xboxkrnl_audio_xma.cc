@@ -246,7 +246,14 @@ dword_result_t XMAInitializeContext_entry(
   context.output_buffer_ptr = output_buffer_physical_address;
   context.output_buffer_block_count = context_init->output_buffer_block_count;
 
-  // context.work_buffer = context_init->work_buffer;  // ?
+  uint32_t work_buffer_guest_ptr = context_init->work_buffer;
+  if (work_buffer_guest_ptr) {
+    uint32_t work_buffer_physical_address =
+        kernel_memory()->GetPhysicalAddress(work_buffer_guest_ptr);
+    if (work_buffer_physical_address != UINT32_MAX) {
+      context.work_buffer_ptr = work_buffer_physical_address;
+    }
+  }
   context.subframe_decode_count = context_init->subframe_decode_count;
   // Channel count is 0-based: only bit 0 is used.
   context.is_stereo = context_init->channel_count & 1;
@@ -467,17 +474,11 @@ dword_result_t XMADisableContext_entry(lpvoid_t context_ptr, dword_t wait) {
 DECLARE_XBOXKRNL_EXPORT2(XMADisableContext, kAudio, kImplemented,
                          kHighFrequency);
 
+// Waits only while the decoder is working on the context: a disabled context
+// whose input buffers are still valid returns at once.
 dword_result_t XMABlockWhileInUse_entry(lpvoid_t context_ptr) {
-  do {
-    XMA_CONTEXT_DATA context(context_ptr);
-    if (!context.input_buffer_0_valid && !context.input_buffer_1_valid) {
-      break;
-    }
-    if (!context.work_buffer_ptr) {
-      break;
-    }
-    xe::threading::Sleep(std::chrono::milliseconds(1));
-  } while (true);
+  kernel_state()->emulator()->audio_system()->xma_decoder()->BlockOnContext(
+      context_ptr, false);
   return 0;
 }
 DECLARE_XBOXKRNL_EXPORT2(XMABlockWhileInUse, kAudio, kImplemented,
