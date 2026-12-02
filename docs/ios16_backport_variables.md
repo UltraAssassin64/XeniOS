@@ -3623,3 +3623,16 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `pending`, `Encode`), `dump_pending`, `dump_into_resolve_pass`;
   `PersistentShaderCacheFailure(Storage)` and `IsWritableDirectory`'s
   `failure`, `open_errno`.
+- Build B of the slowdown work (December 2026, owner's logs of build 9721):
+  `KeSetBasePriorityThread`/`KeQueryBasePriorityThread` follow XeniOS
+  0761cac73 (`QueryBasePriority`, `SetBasePriority`, `class_base`,
+  `cur_base`, `sat`, `abs_inc`, `max_dyn`, `new_base`, `new_cur`), behind the
+  own cvar `accurate_base_priority`. Own names: cvar
+  `apu_worker_interactive_qos`; `InitializeMslPipelineArchive`,
+  `SaveMslPipelineArchive`, `ShutdownMslPipelineArchive`,
+  `kMslPipelineArchiveSaveBatch`, `msl_pipeline_archive_mutex_`,
+  `msl_pipeline_archive_`, `msl_pipeline_archive_path_`,
+  `msl_pipeline_archive_unsaved_`, `msl_pipeline_archive_hits_`,
+  `msl_pipeline_archive_misses_`, `archive`, `archive_hit`, `lookup_error`,
+  `add_error`, `compile_queue_idle`, `os_tag`, `create_archive`, `load_path`,
+  `loaded`, `temp_path`, `save_begin`.

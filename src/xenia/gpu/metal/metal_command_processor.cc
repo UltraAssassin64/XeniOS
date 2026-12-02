@@ -1249,8 +1249,49 @@ MTL::RenderPipelineState* MetalCommandProcessor::CreateMslPipelineState(
 
   NS::Error* error = nullptr;
   const auto pipeline_compile_begin = std::chrono::steady_clock::now();
-  MTL::RenderPipelineState* pipeline =
-      device_->newRenderPipelineState(desc, &error);
+  MTL::RenderPipelineState* pipeline = nullptr;
+#if !METAL_SHADER_CONVERTER_AVAILABLE
+  // Look the pipeline up in the archive first; FailOnBinaryArchiveMiss makes
+  // a miss cost only the lookup. On a miss it is compiled as usual and then
+  // added, outside the compile, so compile threads do not wait on each other.
+  MTL::BinaryArchive* archive = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(msl_pipeline_archive_mutex_);
+    archive = msl_pipeline_archive_;
+    if (archive) {
+      archive->retain();
+    }
+  }
+  if (archive) {
+    desc->setBinaryArchives(NS::Array::array(archive));
+    NS::Error* lookup_error = nullptr;
+    pipeline = device_->newRenderPipelineState(
+        desc, MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr,
+        &lookup_error);
+  }
+  bool archive_hit = pipeline != nullptr;
+  if (!pipeline) {
+    pipeline = device_->newRenderPipelineState(desc, &error);
+  }
+  if (archive) {
+    std::lock_guard<std::mutex> lock(msl_pipeline_archive_mutex_);
+    if (archive_hit) {
+      ++msl_pipeline_archive_hits_;
+    } else {
+      ++msl_pipeline_archive_misses_;
+      // Metal's compiler service normally still holds this pipeline's binary
+      // from the compile above, so adding it is much cheaper than compiling.
+      NS::Error* add_error = nullptr;
+      if (pipeline && msl_pipeline_archive_ == archive &&
+          archive->addRenderPipelineFunctions(desc, &add_error)) {
+        ++msl_pipeline_archive_unsaved_;
+      }
+    }
+    archive->release();
+  }
+#else
+  pipeline = device_->newRenderPipelineState(desc, &error);
+#endif  // !METAL_SHADER_CONVERTER_AVAILABLE
   metal_perf_counters.pipeline_compiles.fetch_add(1, std::memory_order_relaxed);
   metal_perf_counters.pipeline_compile_us.fetch_add(
       MetalPerfMicrosecondsSince(pipeline_compile_begin),
@@ -1338,6 +1379,19 @@ void MetalCommandProcessor::MslShaderCompileThread(size_t thread_index) {
         ++msl_compile_completions_;
       }
       msl_compile_done_cv_.notify_all();
+#if !METAL_SHADER_CONVERTER_AVAILABLE
+      // Save when the burst is over, so a later launch keeps the pipelines
+      // even if iOS ends the app without a clean shutdown.
+      bool compile_queue_idle;
+      {
+        std::lock_guard<std::mutex> lock(msl_shader_compile_mutex_);
+        compile_queue_idle = msl_pipeline_compile_queue_.empty() &&
+                             msl_shader_compile_queue_.empty();
+      }
+      if (compile_queue_idle) {
+        SaveMslPipelineArchive(false);
+      }
+#endif  // !METAL_SHADER_CONVERTER_AVAILABLE
       // After the pending entry is gone, so no draw skips for it afterwards.
       metal_compile_stall_tracker.Finished(
           {3, pipeline_request.vertex_shader_hash,
@@ -2389,6 +2443,8 @@ void MetalCommandProcessor::ShutdownContext() {
 
 #if METAL_SHADER_CONVERTER_AVAILABLE
   ShutdownShaderStorage();
+#else
+  ShutdownMslPipelineArchive();
 #endif
 
   CommandProcessor::ShutdownContext();
@@ -2444,6 +2500,9 @@ void MetalCommandProcessor::InitializeShaderStorage(
   } else {
     SetMslShaderSourceCacheDirectory(shader_storage_title_root / "msl_source");
   }
+  if (!ec && ::cvars::metal_pipeline_binary_archive) {
+    InitializeMslPipelineArchive(shader_storage_title_root);
+  }
   if (cvars::metal_spirv2air_self_test) {
     // Before the title runs, so no other compile shares Metal's compiler
     // service with the pipelines it builds.
@@ -2462,6 +2521,144 @@ void MetalCommandProcessor::InitializeShaderStorage(
   }
 }
 #endif  // METAL_SHADER_CONVERTER_AVAILABLE
+
+#if !METAL_SHADER_CONVERTER_AVAILABLE
+void MetalCommandProcessor::InitializeMslPipelineArchive(
+    const std::filesystem::path& title_root) {
+  ShutdownMslPipelineArchive();
+  if (!device_) {
+    return;
+  }
+  // Binaries compiled under one OS version are not reused under another, so
+  // the OS build is in the name and archives from earlier versions are
+  // removed instead of growing with pipelines that never hit again.
+  std::string os_tag = "os";
+  if (NS::String* os_version =
+          NS::ProcessInfo::processInfo()->operatingSystemVersionString()) {
+    os_tag = os_version->utf8String();
+  }
+  for (char& ch : os_tag) {
+    if (!std::isalnum(static_cast<unsigned char>(ch))) {
+      ch = '_';
+    }
+  }
+  std::filesystem::path archive_path =
+      title_root / fmt::format("pipelines.{}.binarchive", os_tag);
+  std::error_code ec;
+  for (const auto& entry :
+       std::filesystem::directory_iterator(title_root, ec)) {
+    const std::filesystem::path& entry_path = entry.path();
+    if (entry_path.extension() == ".binarchive" &&
+        entry_path.filename() != archive_path.filename()) {
+      std::error_code remove_ec;
+      std::filesystem::remove(entry_path, remove_ec);
+    }
+  }
+
+  auto create_archive = [this](const std::filesystem::path* load_path,
+                               NS::Error** error) {
+    MTL::BinaryArchiveDescriptor* desc =
+        MTL::BinaryArchiveDescriptor::alloc()->init();
+    if (load_path) {
+      desc->setUrl(NS::URL::fileURLWithPath(NS::String::string(
+          load_path->string().c_str(), NS::UTF8StringEncoding)));
+    }
+    MTL::BinaryArchive* archive = device_->newBinaryArchive(desc, error);
+    desc->release();
+    return archive;
+  };
+
+  MTL::BinaryArchive* archive = nullptr;
+  NS::Error* error = nullptr;
+  bool loaded = false;
+  if (std::filesystem::exists(archive_path, ec)) {
+    archive = create_archive(&archive_path, &error);
+    if (archive) {
+      loaded = true;
+    } else {
+      XELOGW(
+          "Metal pipeline archive: could not load {} ({}), starting a new "
+          "one",
+          archive_path.string(),
+          error && error->localizedDescription()
+              ? error->localizedDescription()->utf8String()
+              : "no error");
+      std::filesystem::remove(archive_path, ec);
+    }
+  }
+  if (!archive) {
+    error = nullptr;
+    archive = create_archive(nullptr, &error);
+  }
+  if (!archive) {
+    XELOGW("Metal pipeline archive: not available ({})",
+           error && error->localizedDescription()
+               ? error->localizedDescription()->utf8String()
+               : "no error");
+    return;
+  }
+  std::lock_guard<std::mutex> lock(msl_pipeline_archive_mutex_);
+  msl_pipeline_archive_ = archive;
+  msl_pipeline_archive_path_ = archive_path;
+  msl_pipeline_archive_unsaved_ = 0;
+  msl_pipeline_archive_hits_ = 0;
+  msl_pipeline_archive_misses_ = 0;
+  XELOGI("Metal pipeline archive: {} {}", loaded ? "loaded" : "created",
+         archive_path.string());
+}
+
+void MetalCommandProcessor::SaveMslPipelineArchive(bool force) {
+  std::lock_guard<std::mutex> lock(msl_pipeline_archive_mutex_);
+  if (!msl_pipeline_archive_ || !msl_pipeline_archive_unsaved_ ||
+      (!force &&
+       msl_pipeline_archive_unsaved_ < kMslPipelineArchiveSaveBatch)) {
+    return;
+  }
+  const auto save_begin = std::chrono::steady_clock::now();
+  // Write to a temporary file and rename it, so an app killed mid-save keeps
+  // the previous archive rather than a truncated one.
+  std::filesystem::path temp_path = msl_pipeline_archive_path_;
+  temp_path += ".tmp";
+  NS::Error* error = nullptr;
+  if (!msl_pipeline_archive_->serializeToURL(
+          NS::URL::fileURLWithPath(NS::String::string(
+              temp_path.string().c_str(), NS::UTF8StringEncoding)),
+          &error)) {
+    XELOGW("Metal pipeline archive: save failed ({})",
+           error && error->localizedDescription()
+               ? error->localizedDescription()->utf8String()
+               : "no error");
+    // Retry only after another batch, not after every compile.
+    msl_pipeline_archive_unsaved_ = 0;
+    return;
+  }
+  std::error_code ec;
+  std::filesystem::rename(temp_path, msl_pipeline_archive_path_, ec);
+  if (ec) {
+    XELOGW("Metal pipeline archive: could not replace {}: {}",
+           msl_pipeline_archive_path_.string(), ec.message());
+    return;
+  }
+  XELOGI(
+      "Metal pipeline archive: saved {} new pipeline(s) in {} ms ({} looked "
+      "up, {} compiled since launch)",
+      msl_pipeline_archive_unsaved_,
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - save_begin)
+          .count(),
+      msl_pipeline_archive_hits_, msl_pipeline_archive_misses_);
+  msl_pipeline_archive_unsaved_ = 0;
+}
+
+void MetalCommandProcessor::ShutdownMslPipelineArchive() {
+  SaveMslPipelineArchive(true);
+  std::lock_guard<std::mutex> lock(msl_pipeline_archive_mutex_);
+  if (msl_pipeline_archive_) {
+    msl_pipeline_archive_->release();
+    msl_pipeline_archive_ = nullptr;
+  }
+}
+#endif  // !METAL_SHADER_CONVERTER_AVAILABLE
 
 #if METAL_SHADER_CONVERTER_AVAILABLE
 bool MetalCommandProcessor::InitializeShaderStorageInternal(

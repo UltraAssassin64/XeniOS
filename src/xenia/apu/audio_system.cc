@@ -23,6 +23,10 @@
 #include "xenia/cpu/thread_state.h"
 #include "xenia/kernel/kernel_state.h"
 
+#if XE_PLATFORM_APPLE
+#include <pthread/qos.h>
+#endif
+
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
 // decoders. Later games use XAudio*() and direct memory writes to the XMA
@@ -35,6 +39,11 @@
 // and let the normal AudioSystem handling take it, to prevent duplicate
 // implementations. They can be found in xboxkrnl_audio_xma.cc
 
+DEFINE_bool(apu_worker_interactive_qos, true,
+            "Run the audio worker (which calls the game's audio callback) at "
+            "user-interactive QoS on Apple platforms, so it keeps the "
+            "performance cores and a high priority when the device throttles.",
+            "APU");
 DEFINE_uint32(apu_max_queued_frames, 8,
               "Allows changing max buffered audio frames to reduce audio "
               "delay. Lowering this value might cause performance issues. "
@@ -98,6 +107,11 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
 }
 
 void AudioSystem::WorkerThreadMain() {
+#if XE_PLATFORM_APPLE
+  if (cvars::apu_worker_interactive_qos) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  }
+#endif
   // Initialize driver and ringbuffer.
   Initialize();
 

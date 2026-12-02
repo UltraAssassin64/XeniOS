@@ -10,6 +10,7 @@
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/base/atomic.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/platform.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/kernel/guest_scheduler.h"
@@ -19,6 +20,8 @@
 #include "xenia/kernel/xthread.h"
 #include "xenia/kernel/xtimer.h"
 #include "xenia/xbox.h"
+
+DECLARE_bool(accurate_base_priority);
 
 namespace xe {
 namespace kernel {
@@ -356,7 +359,8 @@ dword_result_t KeQueryBasePriorityThread_entry(lpvoid_t thread_ptr) {
 
   auto thread = XObject::GetNativeObject<XThread>(kernel_state(), thread_ptr);
   if (thread) {
-    priority = thread->QueryPriority();
+    priority = cvars::accurate_base_priority ? thread->QueryBasePriority()
+                                             : thread->QueryPriority();
   }
 
   return priority;
@@ -369,8 +373,12 @@ dword_result_t KeSetBasePriorityThread_entry(lpvoid_t thread_ptr,
   auto thread = XObject::GetNativeObject<XThread>(kernel_state(), thread_ptr);
 
   if (thread) {
-    prev_priority = thread->QueryPriority();
-    thread->SetPriority(increment);
+    if (cvars::accurate_base_priority) {
+      prev_priority = thread->SetBasePriority(static_cast<int32_t>(increment));
+    } else {
+      prev_priority = thread->QueryPriority();
+      thread->SetPriority(increment);
+    }
   }
 
   return prev_priority;
