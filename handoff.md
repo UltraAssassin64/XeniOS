@@ -4102,6 +4102,31 @@ Changes:
 - Not done: keeping the render pass open when a draw adds a colour target to
   a depth-only pass (riskier; waits for logs with this build).
 
+## Slowdown build C (owner's logs of build 9725, 2026-12-02)
+
+- Regression from build B's pipeline archive: each save wrote the whole
+  archive under its lock (0.7 s at 57 pipelines, 5.8 s at ~400) and saves
+  came every 32 new pipelines. Compile threads waited on the lock, and so did
+  the GPU thread, which creates depth-only pipelines itself: Black Ops'
+  1.6-2.6 s frames each follow a save. Pipelines took 124-600 ms each.
+- The archive barely helped: Black Ops' second launch looked up 41 of ~250
+  pipelines in it, yet created 210 in 2 s, so iOS's own pipeline cache
+  already serves later launches.
+- Now: own cvar `metal_msl_pipeline_archive` (default off; the shared
+  `metal_pipeline_binary_archive` stays MSC-only), saved only at shutdown,
+  and lookups/adds use try_lock so nothing waits on it.
+- `metal_async_compile_wait_once` (default on): a draw waits for a given
+  compile at most once (Black Ops: 113 waits, 1.8 s per 120 frames, mostly
+  repeats on compiles pending for seconds).
+- `metal_async_depth_only_pipelines` (default off): depth-only pipelines on
+  the compile threads instead of the GPU thread; their draws are skipped
+  until ready (depth/shadow pop-in).
+- Black Ops in play at thermal 0: 31-35 ms frames, GPU 60-69% busy, ~25
+  command buffers a frame; JQ Worker 1/2 ~78%, Server ~73%, GPU Commands
+  44-59%, total ~400% of a core. CPU-bound. Suggested per-game test:
+  `metal_resolve_keep_command_buffer` (fewer command buffers).
+- GTA IV 9725: 33 ms at 120% GPU, then 56-70 ms after the GPU clock drops.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

@@ -212,11 +212,10 @@ class MetalCommandProcessor : public CommandProcessor {
   // in an MTLBinaryArchive per title, so a later launch looks them up instead
   // of compiling them again.
   void InitializeMslPipelineArchive(const std::filesystem::path& title_root);
-  // Saves the archive when it has new pipelines. Unless force, only when at
-  // least kMslPipelineArchiveSaveBatch were added since the last save.
-  void SaveMslPipelineArchive(bool force);
+  // Saves the archive when it has new pipelines. Only at shutdown: a save
+  // writes the whole archive (seconds once it holds a few hundred).
+  void SaveMslPipelineArchive();
   void ShutdownMslPipelineArchive();
-  static constexpr uint32_t kMslPipelineArchiveSaveBatch = 32;
 #endif  // !METAL_SHADER_CONVERTER_AVAILABLE
   bool AcquireSpirvArgumentBufferSlice(uint32_t bytes, uint32_t alignment,
                                        MTL::Buffer** buffer_out,
@@ -667,6 +666,10 @@ class MetalCommandProcessor : public CommandProcessor {
   std::condition_variable msl_compile_done_cv_;
   // Time draws spent waiting for compiles in the current frame.
   uint64_t msl_compile_wait_used_us_ = 0;
+  // Compiles a draw already waited for once (metal_async_compile_wait_once).
+  // GPU thread only.
+  std::unordered_set<const void*> msl_compile_waited_shaders_;
+  std::unordered_set<uint64_t> msl_compile_waited_pipelines_;
   // Waits up to the rest of this frame's metal_async_compile_wait_ms budget
   // for any compile to finish; false when there is no budget (left).
   // With metal_async_compile_wait_started_only, no wait for a shader
