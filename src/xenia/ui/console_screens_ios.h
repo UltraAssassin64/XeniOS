@@ -87,6 +87,10 @@
 @property(nonatomic, copy) void (^onTab)(NSInteger tab);
 // B: nil goes back a page.
 @property(nonatomic, copy) void (^onBack)(void);
+// Builds the page again from what it shows (a profile renamed on the page
+// above it): run when the pages above it close, and by reloadTopPage. The
+// focus carries over.
+@property(nonatomic, copy) XeniaConsolePage* (^reload)(void);
 @end
 
 @interface XeniaConsoleScreenView : UIView
@@ -103,6 +107,8 @@
 // Puts the page in place of the one shown, without a transition (a refresh
 // or a tab change).
 - (void)replaceTopPage:(XeniaConsolePage*)page;
+// The shown page's reload, in place.
+- (void)reloadTopPage;
 // Back a page; closes the screen from the first.
 - (void)popPage;
 - (void)popToFirstPage;

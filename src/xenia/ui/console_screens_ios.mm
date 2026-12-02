@@ -140,6 +140,7 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
   [_onFocus release];
   [_onTab release];
   [_onBack release];
+  [_reload release];
   [super dealloc];
 }
 @end
@@ -277,12 +278,41 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
   [self buildWithTransition:kTransitionNone];
 }
 
+// Puts the shown page's reload in its place, keeping the focus.
+- (void)swapInReloadedTop {
+  XeniaConsolePage* top = pages_.lastObject;
+  XeniaConsolePage* (^reload)(void) = [[top.reload retain] autorelease];
+  if (!reload) {
+    return;
+  }
+  XeniaConsolePage* fresh = reload();
+  if (!fresh) {
+    return;
+  }
+  if (top.focus >= 0 && top.focus < NSInteger(fresh.rows.count)) {
+    fresh.focus = top.focus;
+  }
+  if (!fresh.reload) {
+    fresh.reload = reload;
+  }
+  [pages_ replaceObjectAtIndex:pages_.count - 1 withObject:fresh];
+}
+
+- (void)reloadTopPage {
+  if (!active_ || !pages_.count) {
+    return;
+  }
+  [self swapInReloadedTop];
+  [self buildWithTransition:kTransitionNone];
+}
+
 - (void)popPage {
   if (pages_.count <= 1) {
     [self dismissWithCompletion:nil];
     return;
   }
   [pages_ removeLastObject];
+  [self swapInReloadedTop];
   [self buildWithTransition:kTransitionPop];
 }
 
@@ -291,6 +321,7 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
     return;
   }
   [pages_ removeObjectsInRange:NSMakeRange(1, pages_.count - 1)];
+  [self swapInReloadedTop];
   [self buildWithTransition:kTransitionPop];
 }
 
