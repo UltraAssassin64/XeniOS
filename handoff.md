@@ -4127,6 +4127,46 @@ Changes:
   `metal_resolve_keep_command_buffer` (fewer command buffers).
 - GTA IV 9725: 33 ms at 120% GPU, then 56-70 ms after the GPU clock drops.
 
+## Build 1 overhaul: profiles, achievements, patches, Live, Console theme (owner's go, 2026-12-02)
+
+- Plan and mockups: plan doc "Profile overhaul and XeniOS Guide: design",
+  canvas page "Profiles & Guide". Owner's decisions: Live per profile, the
+  .xeniosprofile format, patch download from GitHub, import stays out of the
+  Guide, Native theme must stay reachable, `ios_console_prompts` stays its own
+  switch.
+- Offline Live: an account's Live flag makes `signin_state` SignedInToLive,
+  with online XUIDs, XnAddr/link/QoS/NAT answers and Live sessions allowed.
+  Nothing connects to a server. Follows upstream XeniOS's Live sign-in work
+  (dfded943e and neighbours), cut down.
+- Profile packages (`profile_package.{h,cc}`, from upstream, zstd) back the
+  .xeniosprofile export/import; Xbox 360 STFS profiles import through the
+  existing content install. `IOSProfileService` (windowed_app_context_ios.h)
+  is what the screens call; `ProfileService` in xenia_main_ios.mm implements
+  it and loads a profile that isn't signed in for the call.
+- Patches: `PatchDB` from upstream reads bundled directories (the app's
+  `patches` folder from CI, then `storage_root/game-patches` once downloaded)
+  merged by name with `storage_root/patches`, where switches are kept.
+  `IOSPatchService`; Update Patch Database downloads the game-patches
+  repository zip and swaps it in on the main thread.
+- UI: `ios_app_theme` (native/console). Console draws Profiles, the profile
+  manager, games/achievements, gamer picture, patches and the XeniOS Guide
+  (Game/Profiles/Library/Settings tabs, replacing the in-game menu) with
+  `XeniaConsoleScreenView` (console_screens_ios.{h,mm}, palette shared with
+  the prompts via console_style_ios.h). A page's `reload` rebuilds it when the
+  pages above close. The new achievement pop-up shows in both themes. The
+  library long-press menu opens Game Patches in either theme; the native
+  profile sheet has Live and Sign Out swipe actions.
+- Upstream compatibility batch: only 92e0483a9 (SDL button repeat) applied.
+  The exception dispatch commits (88aa73642, 605666476, 5bd87fd41) sit on
+  about ten earlier upstream kernel commits (our xboxkrnl_debug.cc is 198
+  lines, upstream's 2,000+); DPC queueing (fefed2fd5, 5ca0c0955), disc
+  packages (ea06ec84a, f0d1be636; fits build 2), GameSir rumble (d80df3857,
+  ARC file, SDL driver diverged) and Storage screen (e9d63e21b, iOS 26 UI)
+  need real ports. Frame rate counter (48f658dcb) and snap_vertices
+  (33d4718ac) skipped: Metal HUD covers the first, the second is an off-by-
+  default validation tool. Not yet built on a Mac: Objective-C was only
+  checked by reading.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

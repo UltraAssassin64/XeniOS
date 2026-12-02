@@ -3640,3 +3640,32 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   cvars `metal_async_compile_wait_once`, `metal_async_depth_only_pipelines`,
   `metal_msl_pipeline_archive`; `msl_compile_waited_shaders_`,
   `msl_compile_waited_pipelines_`, `first_wait`.
+- Build 1 overhaul (December 2026, profiles, achievements, patches, offline
+  Live and the Console theme). Copied from upstream with their names:
+  `profile_package.{h,cc}`, `patch_db`, `patcher`, `patch_file_editor`
+  (without `strip_pii`), `ReadAllBytes`, `WriteAllBytes`, `ReadAllText`,
+  `kFileWriteAttributes`, `to_utf8_lossy`, `GetOnlineXUID`, `GetLogonXUID`,
+  `X_USER_INFO_FLAG_LIVE_ENABLED`, `X_USER_XUID_OFFLINE`, `X_USER_XUID_ONLINE`,
+  `AnyUserSignedInToLive`, `GenerateOnlineXuid`, `SetLiveDefaults`. Own names:
+  cvar `ios_app_theme`; `SetBundledPatchDirectories`, `GetTitleGpd`,
+  `SetGamerPicture`, `UpdateAccount`, `WriteAccount`; `IOSProfileService`,
+  `IOSPatchService`, `IOSPlayedGame`, `IOSAchievement`, `IOSPatchFile`,
+  `profile_service`, `patch_service` and their setters, the
+  `IOSProfileSummary` fields `live_enabled`, `gamerscore`, `games_played`,
+  `picture`; `EmulatorAppIOS::ProfileService` (`WithProfile`, `manager`) and
+  `PatchService` (`UseDirectories`, `local_dir`, `database_dir`,
+  `builtin_dir`); `ReadZipFiles`; console_style_ios.h (`PromptPalette`,
+  `PaletteFor`, `kAccent`, `kAccentText`, `kAccentMuted`, `MakeLabel`,
+  `MakeGlyph`, `TextHeight`, `TextWidth`, `RoundedFont`); `XeniaConsoleRow`,
+  `XeniaConsoleCard`, `XeniaConsolePage` (`reload` and the rest),
+  `XeniaConsoleScreenView` (`reloadTopPage`, `swapInReloadedTop`),
+  `XeniaAchievementToastView`; in windowed_app_main_ios.mm
+  `XeniaConsoleThemeOn`, `XeniaPromptThemeSetting`, `XeniaPlayPromptSound`,
+  `XeniaImageFromBytes`, `XeniaFiletimeDateString`, `XeniaSquarePNG`,
+  `XeniaPickerRelay`, `XeniaActionPage`, `console_screen_view_`,
+  `picker_relay_`, and the `consoleScreenView`, `openConsoleProfiles`,
+  `consoleProfilesPageInGuide`, `consoleManagerPageForXUID`,
+  `consolePicturePageForXUID`, `consoleGamesPageForXUID`,
+  `consoleAchievementsPageForXUID`, `consolePatchesPageForTitleID`,
+  `consoleUpdatePatchDatabase`, `openConsoleGuide`, `consoleGuidePageForTab`
+  family of methods.
