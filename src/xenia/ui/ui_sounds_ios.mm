@@ -455,7 +455,20 @@ fs::path UISoundsDirectory() {
     fs::path documents = paths.count > 0
                              ? fs::path([paths[0] UTF8String])
                              : fs::path([NSHomeDirectory() UTF8String]) / "Documents";
-    return documents / "ui_sounds";
+    const fs::path folder = documents / "ui" / "sounds";
+    // Sounds from before the ui folder (Documents/ui_sounds) move into it,
+    // once.
+    static bool migrated = false;
+    if (!migrated) {
+      migrated = true;
+      const fs::path legacy = documents / "ui_sounds";
+      std::error_code ec;
+      if (fs::is_directory(legacy, ec) && !fs::exists(folder, ec)) {
+        fs::create_directories(folder.parent_path(), ec);
+        fs::rename(legacy, folder, ec);
+      }
+    }
+    return folder;
   }
 }
 

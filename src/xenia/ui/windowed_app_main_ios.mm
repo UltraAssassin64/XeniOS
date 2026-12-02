@@ -105,9 +105,33 @@ DEFINE_bool(ios_console_prompts, false,
             "by touch, in place of the iOS alerts.",
             "UI");
 DEFINE_bool(ios_prompt_sounds, true,
-            "Play the UI sounds (Documents/ui_sounds) in the Xbox-style "
+            "Play the UI sounds (Documents/ui/sounds) in the Xbox-style "
             "prompts.",
             "UI");
+DEFINE_string(ios_library_layout, "cards",
+              "Layout of the Console theme's library: cards (a carousel of game "
+              "cases) or shelf (the focused game's art over a grid of covers).",
+              "UI");
+DEFINE_string(ios_launch_animation, "xbox360",
+              "How a game starts from the Console theme's library: xbox360 (the "
+              "screen fades to black, as on the console), art (the library "
+              "fades away to the game's art, which stays for "
+              "ios_game_art_delay_ms) or off.",
+              "UI");
+DEFINE_int32(ios_game_art_delay_ms, 3000,
+             "With ios_launch_animation = art: how long the game's art stays on "
+             "screen as the game starts, in milliseconds (100 to 5000).",
+             "UI");
+DEFINE_string(ios_library_background, "off",
+              "Custom background art behind the Console theme's library "
+              "(Documents/ui/backgrounds): off, single (bg_library), layout "
+              "(bg_cards and bg_shelf) or orientation (bg_cards_vertical, "
+              "bg_cards_horizontal, bg_shelf_vertical and bg_shelf_horizontal).",
+              "UI");
+DEFINE_int32(ios_library_background_dim, 35,
+             "Percent of black over the library's background art (0 to 80), so "
+             "the games stay readable.",
+             "UI");
 DEFINE_string(ios_prompt_theme, "dark",
               "Look of the console-style prompts: dark or light.", "UI");
 DEFINE_string(ios_prompt_shift_button, "LT",
@@ -624,6 +648,11 @@ enum class IOSConfigAction {
   kChooseUISoundClose,
   kChooseUISoundKeyboard,
   kRemoveUISounds,
+  // Settings > UI & Theme.
+  kOpenUIPage,
+  // action_arg: the XeniaBackgroundSlot.
+  kChooseBackground,
+  kRemoveBackgrounds,
 };
 
 struct IOSConfigChoice {
@@ -646,12 +675,24 @@ struct IOSConfigItem {
   // kText rows with a fixed set of values: each choice's value as TOML text,
   // indexed by the choice's value. Empty for open-ended values.
   std::vector<std::string> text_choice_values;
+  // kAction rows: what the action works on (a background's slot).
+  int action_arg = 0;
+  // kChoiceInt32 rows drawn as a slider from slider_min to slider_max in
+  // slider_step steps, the value shown by slider_format: "seconds" (a value
+  // in milliseconds as "3.0 s") or "percent".
+  bool slider = false;
+  int64_t slider_min = 0;
+  int64_t slider_max = 0;
+  int64_t slider_step = 1;
+  std::string slider_format;
 };
 
 struct IOSConfigSection {
   std::string title;
   std::string footer;
   std::vector<IOSConfigItem> items;
+  // The settings page it's on: "" the main page, "ui" Settings > UI & Theme.
+  std::string page;
 };
 
 using IOSFocusNodeId = xe::ui::apple::FocusNodeId;
@@ -1261,13 +1302,54 @@ void AddStringChoiceSetting(std::vector<IOSConfigItem>& items, const std::string
 }
 
 void AddActionSetting(std::vector<IOSConfigItem>& items, IOSConfigAction action,
-                      const std::string& title, const std::string& subtitle) {
+                      const std::string& title, const std::string& subtitle,
+                      int action_arg = 0) {
   IOSConfigItem item;
   item.title = title;
   item.subtitle = subtitle;
   item.control_type = IOSConfigControlType::kAction;
   item.action = action;
+  item.action_arg = action_arg;
   items.push_back(std::move(item));
+}
+
+// An int32 config variable set with a slider.
+void AddSliderSetting(std::vector<IOSConfigItem>& items, const std::string& key,
+                      const std::string& title, const std::string& subtitle, int64_t fallback,
+                      int64_t min_value, int64_t max_value, int64_t step,
+                      const std::string& format) {
+  if (!HasConfigVar(key)) {
+    return;
+  }
+  IOSConfigItem item;
+  item.key = key;
+  item.title = title;
+  item.subtitle = subtitle;
+  item.control_type = IOSConfigControlType::kChoiceInt32;
+  item.choice_value = fallback;
+  ParseInt64String(GetConfigVarString(key, std::to_string(fallback)), &item.choice_value);
+  item.choice_value = std::clamp(item.choice_value, min_value, max_value);
+  item.slider = true;
+  item.slider_min = min_value;
+  item.slider_max = max_value;
+  item.slider_step = std::max<int64_t>(step, 1);
+  item.slider_format = format;
+  // A one-entry list keeps the choice code paths (per-game values) working.
+  item.choices.push_back({std::to_string(item.choice_value), item.choice_value});
+  items.push_back(std::move(item));
+}
+
+std::string SliderValueText(const IOSConfigItem& item) {
+  char text[32];
+  if (item.slider_format == "seconds") {
+    std::snprintf(text, sizeof(text), "%.1f s", double(item.choice_value) / 1000.0);
+    return text;
+  }
+  if (item.slider_format == "percent") {
+    std::snprintf(text, sizeof(text), "%lld%%", (long long)item.choice_value);
+    return text;
+  }
+  return std::to_string(item.choice_value);
 }
 
 // A setting's value as TOML text, in a form that is the same for equal values:
@@ -1808,6 +1890,199 @@ std::string ToLowerAsciiCopy(std::string value) {
                  [](unsigned char c) { return std::tolower(c); });
   return value;
 }
+
+// ---- Library backgrounds (Settings > UI > Library Background), kept in
+// Documents/ui/backgrounds as bg_<slot>.<png|jpg|jpeg|heic>. A slot with no
+// file of the user's falls back to the art bundled with the app
+// (ui_backgrounds/<slot>.*), if any, then to the broader slot.
+
+enum class XeniaBackgroundSlot : int {
+  kLibrary = 0,
+  kCards,
+  kShelf,
+  kCardsVertical,
+  kCardsHorizontal,
+  kShelfVertical,
+  kShelfHorizontal,
+  kCount,
+};
+
+static const char* XeniaBackgroundSlotName(XeniaBackgroundSlot slot) {
+  static const char* const kNames[] = {
+      "bg_library",          "bg_cards",          "bg_shelf",           "bg_cards_vertical",
+      "bg_cards_horizontal", "bg_shelf_vertical", "bg_shelf_horizontal",
+  };
+  const int index = int(slot);
+  return index >= 0 && index < int(XeniaBackgroundSlot::kCount) ? kNames[index] : "";
+}
+
+static NSString* XeniaBackgroundSlotTitle(XeniaBackgroundSlot slot) {
+  switch (slot) {
+    case XeniaBackgroundSlot::kLibrary:
+      return @"Library";
+    case XeniaBackgroundSlot::kCards:
+      return @"Cards";
+    case XeniaBackgroundSlot::kShelf:
+      return @"Shelf";
+    case XeniaBackgroundSlot::kCardsVertical:
+      return @"Cards, Upright";
+    case XeniaBackgroundSlot::kCardsHorizontal:
+      return @"Cards, Wide";
+    case XeniaBackgroundSlot::kShelfVertical:
+      return @"Shelf, Upright";
+    case XeniaBackgroundSlot::kShelfHorizontal:
+      return @"Shelf, Wide";
+    default:
+      return @"";
+  }
+}
+
+static std::filesystem::path XeniaUIDirectory() {
+  NSArray* paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+  std::filesystem::path documents = paths.count > 0
+                                        ? std::filesystem::path([paths[0] UTF8String])
+                                        : std::filesystem::path([NSHomeDirectory() UTF8String]) /
+                                              "Documents";
+  return documents / "ui";
+}
+
+static std::filesystem::path XeniaBackgroundsDirectory() {
+  return XeniaUIDirectory() / "backgrounds";
+}
+
+static NSArray<NSString*>* XeniaBackgroundExtensions() {
+  return @[ @"png", @"jpg", @"jpeg", @"heic", @"webp" ];
+}
+
+// The user's file for the slot, else the bundled one; nil if neither.
+static NSString* XeniaBackgroundPath(XeniaBackgroundSlot slot) {
+  NSString* name = [NSString stringWithUTF8String:XeniaBackgroundSlotName(slot)];
+  NSString* folder = [NSString stringWithUTF8String:XeniaBackgroundsDirectory().c_str()];
+  NSFileManager* files = [NSFileManager defaultManager];
+  for (NSString* extension in XeniaBackgroundExtensions()) {
+    NSString* path =
+        [folder stringByAppendingPathComponent:[name stringByAppendingPathExtension:extension]];
+    if ([files fileExistsAtPath:path]) {
+      return path;
+    }
+  }
+  for (NSString* extension in XeniaBackgroundExtensions()) {
+    NSString* path = [[NSBundle mainBundle] pathForResource:name
+                                                     ofType:extension
+                                                inDirectory:@"ui_backgrounds"];
+    if (path) {
+      return path;
+    }
+  }
+  return nil;
+}
+
+static NSString* XeniaBackgroundFitKey(XeniaBackgroundSlot slot) {
+  return [NSString stringWithFormat:@"XeniaBackgroundFit.%s", XeniaBackgroundSlotName(slot)];
+}
+
+// Scaled to fit (else cropped to fill), as chosen when the art was picked.
+static BOOL XeniaBackgroundFits(XeniaBackgroundSlot slot) {
+  return [[NSUserDefaults standardUserDefaults] boolForKey:XeniaBackgroundFitKey(slot)];
+}
+
+// Bumped whenever a background changes, so the library loads it again.
+static NSUInteger g_xenia_background_generation = 1;
+
+static NSString* XeniaBackgroundDescription(XeniaBackgroundSlot slot) {
+  NSString* path = XeniaBackgroundPath(slot);
+  if (!path) {
+    return @"None";
+  }
+  NSString* folder = [NSString stringWithUTF8String:XeniaBackgroundsDirectory().c_str()];
+  const BOOL bundled = ![path hasPrefix:folder];
+  return [NSString stringWithFormat:@"%@%@ · %@", path.lastPathComponent,
+                                    bundled ? @" (built in)" : @"",
+                                    XeniaBackgroundFits(slot) ? @"Scaled to fit"
+                                                              : @"Cropped to fill"];
+}
+
+// Copies the art into the slot (removing the slot's other file types) and
+// records how it's fitted.
+static bool XeniaInstallBackground(XeniaBackgroundSlot slot, const std::filesystem::path& source,
+                                   NSString* extension, BOOL fit, std::string* error) {
+  std::error_code ec;
+  const std::filesystem::path folder = XeniaBackgroundsDirectory();
+  std::filesystem::create_directories(folder, ec);
+  const std::string name = XeniaBackgroundSlotName(slot);
+  for (NSString* other in XeniaBackgroundExtensions()) {
+    std::filesystem::remove(folder / (name + "." + std::string([other UTF8String])), ec);
+  }
+  NSString* ext = extension.length ? extension.lowercaseString : @"png";
+  if (![XeniaBackgroundExtensions() containsObject:ext]) {
+    ext = @"png";
+  }
+  const std::filesystem::path destination = folder / (name + "." + std::string([ext UTF8String]));
+  ec.clear();
+  std::filesystem::copy_file(source, destination,
+                             std::filesystem::copy_options::overwrite_existing, ec);
+  if (ec) {
+    if (error) {
+      *error = ec.message();
+    }
+    return false;
+  }
+  [[NSUserDefaults standardUserDefaults] setBool:fit forKey:XeniaBackgroundFitKey(slot)];
+  ++g_xenia_background_generation;
+  return true;
+}
+
+static void XeniaRemoveBackgrounds() {
+  std::error_code ec;
+  std::filesystem::remove_all(XeniaBackgroundsDirectory(), ec);
+  for (int i = 0; i < int(XeniaBackgroundSlot::kCount); ++i) {
+    [[NSUserDefaults standardUserDefaults]
+        removeObjectForKey:XeniaBackgroundFitKey(XeniaBackgroundSlot(i))];
+  }
+  ++g_xenia_background_generation;
+}
+
+// The slots the library looks in for a layout and orientation, most
+// specific first, under the Library Background setting.
+static std::vector<XeniaBackgroundSlot> XeniaBackgroundSlotsFor(BOOL shelf, BOOL vertical) {
+  const std::string mode = ToLowerAsciiCopy(cvars::ios_library_background);
+  std::vector<XeniaBackgroundSlot> slots;
+  if (mode == "orientation") {
+    slots.push_back(shelf ? (vertical ? XeniaBackgroundSlot::kShelfVertical
+                                      : XeniaBackgroundSlot::kShelfHorizontal)
+                          : (vertical ? XeniaBackgroundSlot::kCardsVertical
+                                      : XeniaBackgroundSlot::kCardsHorizontal));
+  }
+  if (mode == "orientation" || mode == "layout") {
+    slots.push_back(shelf ? XeniaBackgroundSlot::kShelf : XeniaBackgroundSlot::kCards);
+  }
+  if (mode == "orientation" || mode == "layout" || mode == "single") {
+    slots.push_back(XeniaBackgroundSlot::kLibrary);
+  }
+  return slots;
+}
+
+// The decoded art, kept while its file and the generation stay the same.
+static UIImage* XeniaLoadBackground(NSString* path) {
+  static NSMutableDictionary<NSString*, UIImage*>* cache = nil;
+  static NSUInteger cache_generation = 0;
+  if (!cache) {
+    cache = [[NSMutableDictionary alloc] init];
+  }
+  if (cache_generation != g_xenia_background_generation) {
+    [cache removeAllObjects];
+    cache_generation = g_xenia_background_generation;
+  }
+  UIImage* image = cache[path];
+  if (!image) {
+    image = [UIImage imageWithContentsOfFile:path];
+    if (image) {
+      cache[path] = image;
+    }
+  }
+  return image;
+}
+
 
 bool LooksLikeHexIdentifier(const std::string& value, size_t min_length = 8,
                             size_t max_length = 32) {
@@ -4258,46 +4533,111 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
     sections.push_back(std::move(accuracy));
   }
 
+  // The app's look and its menus have a page of their own (Settings > UI &
+  // Theme); the main page links to it.
   IOSConfigSection interface;
   interface.title = "Interface";
-  AddStringChoiceSetting(interface.items, "ios_app_theme", "App Theme",
-                         "Console: profiles, achievements, patches and the XeniOS Guide "
-                         "(in place of the in-game menu) are drawn console style, in the "
-                         "Xbox-style prompts' theme, and the prompts are switched on. "
-                         "Native: the iOS screens.",
-                         "native", {{"Native", "native"}, {"Console", "console"}});
-  AddBoolSetting(interface.items, "ios_tap_to_open_menu", "Tap To Open Menu",
-                 "Tapping the game away from the on-screen controls opens the in-game "
-                 "menu. The on-screen menu button and a controller's Home button open "
-                 "it either way. Applies at once.",
-                 true);
-  AddBoolSetting(interface.items, "show_achievement_notification", "Achievement Pop-Up",
-                 "Shows a pop-up at the bottom of the screen when an achievement "
-                 "unlocks, in the Xbox-style prompts' theme. Applies at once.",
-                 true);
-  AddActionSetting(interface.items, IOSConfigAction::kChooseAchievementSound,
-                   "Choose Achievement Sound…",
-                   "Plays with the pop-up. Pick an audio file; a copy is kept by the app. "
-                   "It plays alongside the game's audio and doesn't change it.");
-  AddActionSetting(interface.items, IOSConfigAction::kClearAchievementSound,
-                   "Remove Achievement Sound", "The pop-up shows without a sound.");
+  AddActionSetting(interface.items, IOSConfigAction::kOpenUIPage, "UI & Theme",
+                   "The app theme, the library and its backgrounds, how games start, "
+                   "the Xbox-style prompts, UI sounds and pop-ups.");
   sections.push_back(std::move(interface));
 
-  // The Xbox-style prompts: the switch, their look and the keyboard's
-  // buttons.
+  const bool console_theme = ToLowerAsciiCopy(cvars::ios_app_theme) == "console";
+
+  IOSConfigSection theme;
+  theme.page = "ui";
+  theme.title = "Theme";
+  AddStringChoiceSetting(theme.items, "ios_app_theme", "App Theme",
+                         "Console: the library, profiles, achievements, patches and the "
+                         "XeniOS Guide (in place of the in-game menu) are drawn console "
+                         "style, and the Xbox-style prompts are switched on. Native: the iOS "
+                         "screens, as before.",
+                         "native", {{"Native", "native"}, {"Console", "console"}});
+  AddStringChoiceSetting(theme.items, "ios_prompt_theme", "Colours",
+                         "Dark or light, for the console screens, the library and the "
+                         "Xbox-style prompts.",
+                         "dark", {{"Dark", "dark"}, {"Light", "light"}});
+  sections.push_back(std::move(theme));
+
+  IOSConfigSection library;
+  library.page = "ui";
+  library.title = "Library";
+  library.footer = console_theme ? "LB and RB switch the layout in the library too."
+                                 : "The Console theme's library. Native shows the iOS library.";
+  AddStringChoiceSetting(library.items, "ios_library_layout", "Layout",
+                         "Cards: a carousel of game cases. Shelf: the focused game's art "
+                         "over a grid of covers.",
+                         "cards", {{"Cards", "cards"}, {"Shelf", "shelf"}});
+  sections.push_back(std::move(library));
+
+  IOSConfigSection backgrounds;
+  backgrounds.page = "ui";
+  backgrounds.title = "Library Background";
+  backgrounds.footer =
+      "Kept in Files > XeniOS > ui > backgrounds. Wide art: 2880 x 1620; upright: 1620 x "
+      "2880; one image for both: 2880 x 2880 with what matters in the middle. PNG or JPEG. "
+      "After changing Background, save to see its rows.";
+  AddStringChoiceSetting(backgrounds.items, "ios_library_background", "Background",
+                         "Art behind the library: one image, one per layout (Cards and "
+                         "Shelf), or one per layout and orientation. Off: the theme's "
+                         "gradient.",
+                         "off",
+                         {{"Off", "off"},
+                          {"One for the Library", "single"},
+                          {"One per Layout", "layout"},
+                          {"Per Layout and Orientation", "orientation"}});
+  AddSliderSetting(backgrounds.items, "ios_library_background_dim", "Background Dim",
+                   "Darkens the art so the games stay readable.", 35, 0, 80, 5, "percent");
+  {
+    const std::string mode = ToLowerAsciiCopy(cvars::ios_library_background);
+    std::vector<XeniaBackgroundSlot> slots;
+    if (mode == "single") {
+      slots = {XeniaBackgroundSlot::kLibrary};
+    } else if (mode == "layout") {
+      slots = {XeniaBackgroundSlot::kCards, XeniaBackgroundSlot::kShelf};
+    } else if (mode == "orientation") {
+      slots = {XeniaBackgroundSlot::kCardsHorizontal, XeniaBackgroundSlot::kCardsVertical,
+               XeniaBackgroundSlot::kShelfHorizontal, XeniaBackgroundSlot::kShelfVertical};
+    }
+    for (XeniaBackgroundSlot slot : slots) {
+      AddActionSetting(backgrounds.items, IOSConfigAction::kChooseBackground,
+                       std::string("Choose ") + [XeniaBackgroundSlotTitle(slot) UTF8String] +
+                           " Background…",
+                       [XeniaBackgroundDescription(slot) UTF8String], int(slot));
+    }
+    if (!slots.empty()) {
+      AddActionSetting(backgrounds.items, IOSConfigAction::kRemoveBackgrounds,
+                       "Remove All Backgrounds", "Back to the theme's gradient.");
+    }
+  }
+  sections.push_back(std::move(backgrounds));
+
+  IOSConfigSection launch;
+  launch.page = "ui";
+  launch.title = "Game Launch";
+  launch.footer = "How a game starts from the Console theme's library.";
+  AddStringChoiceSetting(launch.items, "ios_launch_animation", "Launch Animation",
+                         "Xbox 360: the game dips, the screen fades to black and the game "
+                         "starts, as on the console. Game Art: the library fades away to "
+                         "the game's art, which stays for the delay below.",
+                         "xbox360",
+                         {{"Xbox 360", "xbox360"}, {"Game Art", "art"}, {"Off", "off"}});
+  AddSliderSetting(launch.items, "ios_game_art_delay_ms", "Game Art Delay",
+                   "How long the game's art stays on screen at startup, when not using the "
+                   "Xbox 360-style launch.",
+                   3000, 100, 5000, 100, "seconds");
+  sections.push_back(std::move(launch));
+
+  // The Xbox-style prompts: the switch and the keyboard's buttons.
   IOSConfigSection ui;
-  ui.title = "UI";
-  ui.footer =
-      "Shift works while held; Caps and Symbols toggle. Pick a different button for each. "
-      "UI Sounds shows up here once Xbox-Style Prompts is on and saved.";
+  ui.page = "ui";
+  ui.title = "Prompts & Keyboard";
+  ui.footer = "Shift works while held; Caps and Symbols toggle. Pick a different button for each.";
   AddBoolSetting(ui.items, "ios_console_prompts", "Xbox-Style Prompts",
                  "Shows a game's sign-in, keyboard, storage device and message prompts "
                  "as console-style menus drawn in the app, navigable with a controller "
                  "or by touch. Off: iOS alerts. Applies to the next prompt.",
                  false);
-  AddStringChoiceSetting(ui.items, "ios_prompt_theme", "Theme",
-                         "The look of the Xbox-style prompts.", "dark",
-                         {{"Dark", "dark"}, {"Light", "light"}});
   const std::vector<std::pair<std::string, std::string>> prompt_buttons = {
       {"LT", "LT"}, {"RT", "RT"}, {"L3", "L3"}, {"R3", "R3"}};
   AddStringChoiceSetting(ui.items, "ios_prompt_shift_button", "Keyboard Shift Button",
@@ -4306,26 +4646,25 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                          "Turns capitals on or off.", "L3", prompt_buttons);
   AddStringChoiceSetting(ui.items, "ios_prompt_symbols_button", "Keyboard Symbols Button",
                          "Switches the keys to symbols and back.", "RT", prompt_buttons);
-  if (!ui.items.empty()) {
-    sections.push_back(std::move(ui));
-  }
+  sections.push_back(std::move(ui));
 
-  // Their sounds, kept in Documents/ui_sounds.
-  if (cvars::ios_console_prompts) {
-    IOSConfigSection ui_sounds;
-    ui_sounds.title = "UI Sounds";
+  // Their sounds, kept in Documents/ui/sounds.
+  IOSConfigSection ui_sounds;
+  ui_sounds.page = "ui";
+  ui_sounds.title = "Sounds";
+  if (cvars::ios_console_prompts || console_theme) {
     ui_sounds.footer =
-        "Kept in Files > XeniOS > ui_sounds as open, navigate, input, close and keyboard "
+        "Kept in Files > XeniOS > ui > sounds as open, navigate, input, close and keyboard "
         "(any audio type). Numbered copies such as keyboard_1 and keyboard_2 play in turn. "
         "A sounds.toml in the folder can name the files instead, under [sounds], as a path "
         "or a list of paths relative to the folder. A sound with no file is silent.";
-    AddBoolSetting(ui_sounds.items, "ios_prompt_sounds", "Prompt Sounds",
-                   "Plays the sounds below in the Xbox-style prompts. Muting audio mutes "
-                   "them too.",
+    AddBoolSetting(ui_sounds.items, "ios_prompt_sounds", "UI Sounds",
+                   "Plays the sounds below in the Xbox-style prompts, the Guide and the "
+                   "library. Muting audio mutes them too.",
                    true);
     AddActionSetting(ui_sounds.items, IOSConfigAction::kImportUISoundPack,
                      "Import Sound Pack…",
-                     "A .zip or a folder laid out like ui_sounds. Replaces the sounds "
+                     "A .zip or a folder laid out like ui/sounds. Replaces the sounds "
                      "below.");
     const std::pair<IOSConfigAction, xe::ui::ios::UISound> sound_rows[] = {
         {IOSConfigAction::kChooseUISoundOpen, xe::ui::ios::UISound::kOpen},
@@ -4342,6 +4681,26 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                      "Every prompt goes silent.");
     sections.push_back(std::move(ui_sounds));
   }
+
+  IOSConfigSection popups;
+  popups.page = "ui";
+  popups.title = "Pop-Ups & Menus";
+  AddBoolSetting(popups.items, "show_achievement_notification", "Achievement Pop-Up",
+                 "Shows a pop-up at the bottom of the screen when an achievement "
+                 "unlocks, in the Xbox-style prompts' theme. Applies at once.",
+                 true);
+  AddActionSetting(popups.items, IOSConfigAction::kChooseAchievementSound,
+                   "Choose Achievement Sound…",
+                   "Plays with the pop-up. Pick an audio file; a copy is kept by the app. "
+                   "It plays alongside the game's audio and doesn't change it.");
+  AddActionSetting(popups.items, IOSConfigAction::kClearAchievementSound,
+                   "Remove Achievement Sound", "The pop-up shows without a sound.");
+  AddBoolSetting(popups.items, "ios_tap_to_open_menu", "Tap To Open Menu",
+                 "Tapping the game away from the on-screen controls opens the in-game "
+                 "menu (the Guide in the Console theme). The on-screen menu button and a "
+                 "controller's Home button open it either way. Applies at once.",
+                 true);
+  sections.push_back(std::move(popups));
 
   IOSConfigSection audio;
   audio.title = "Audio";
@@ -8710,9 +9069,12 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
 
 @end
 
-@interface XeniaConfigViewController () <UISearchBarDelegate, UIDocumentPickerDelegate>
+@interface XeniaConfigViewController () <UISearchBarDelegate, UIDocumentPickerDelegate,
+                                         PHPickerViewControllerDelegate>
 // The settings of one game (its config/<title id>.config.toml overrides).
 - (instancetype)initWithGameTitleId:(uint32_t)title_id title:(NSString*)title;
+// A page of its own (IOSConfigSection::page): "ui" is Settings > UI & Theme.
+- (instancetype)initWithPage:(NSString*)page;
 @end
 
 @implementation XeniaConfigViewController {
@@ -8729,8 +9091,12 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   NSString* game_title_;
   std::vector<IOSConfigSection> global_sections_;
   // The row whose document picker is open: the achievement sound, a UI
-  // sound or a UI sound pack.
+  // sound or a UI sound pack, or a background (its slot in
+  // picker_action_arg_).
   IOSConfigAction picker_action_;
+  int picker_action_arg_;
+  // The page shown: "" the main page.
+  std::string page_;
 }
 
 - (instancetype)initWithGameTitleId:(uint32_t)title_id title:(NSString*)title {
@@ -8740,6 +9106,35 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
     game_title_ = [title copy];
   }
   return self;
+}
+
+- (instancetype)initWithPage:(NSString*)page {
+  self = [super initWithStyle:UITableViewStyleInsetGrouped];
+  if (self) {
+    page_ = page.length ? std::string([page UTF8String]) : std::string();
+  }
+  return self;
+}
+
+// The sections of the page shown, with their saved values.
+- (std::vector<IOSConfigSection>)sectionsForPage {
+  std::vector<IOSConfigSection> sections = BuildIOSConfigSections();
+  const std::string page = game_title_id_ ? std::string() : page_;
+  sections.erase(std::remove_if(sections.begin(), sections.end(),
+                                [&page](const IOSConfigSection& section) {
+                                  return section.page != page;
+                                }),
+                 sections.end());
+  return sections;
+}
+
+// Back a page from a page of its own, else out of Settings.
+- (void)leaveSettingsPage {
+  if (!page_.empty() && self.navigationController.viewControllers.count > 1) {
+    [self.navigationController popViewControllerAnimated:YES];
+  } else {
+    [self dismissViewControllerAnimated:YES completion:nil];
+  }
 }
 
 // In a game's settings, whether the row at the index path differs from the
@@ -8871,7 +9266,10 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   if (@available(iOS 15.0, *)) {
     self.tableView.sectionHeaderTopPadding = 0;
   }
-  sections_ = BuildIOSConfigSections();
+  sections_ = [self sectionsForPage];
+  if (page_ == "ui") {
+    self.title = @"UI & Theme";
+  }
   if (game_title_id_) {
     // Only config variables can be set per game; the rows start from the
     // global values with the game's overrides on top.
@@ -8899,10 +9297,21 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   self.tableView.tableFooterView = [self versionFooterView];
   [self updateTableHeaderAndFooterLayout];
 
-  self.navigationItem.leftBarButtonItem =
-      [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
-                                                    target:self
-                                                    action:@selector(cancelTapped:)];
+  if (page_.empty()) {
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+                                                      target:self
+                                                      action:@selector(cancelTapped:)];
+  } else {
+    // Back, asking first when there are unsaved changes.
+    self.navigationItem.hidesBackButton = YES;
+    self.navigationItem.leftBarButtonItem = [[[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"chevron.backward"]
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(cancelTapped:)] autorelease];
+    self.navigationItem.leftBarButtonItem.accessibilityLabel = @"Back";
+  }
   saveButton_ = [[UIBarButtonItem alloc] initWithTitle:@"Save"
                                                  style:UIBarButtonItemStyleDone
                                                 target:self
@@ -8922,7 +9331,7 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   // presented by this controller while active and block its alerts.
   UISearchBar* search = [[[UISearchBar alloc] init] autorelease];
   search.delegate = self;
-  search.placeholder = @"Search Settings";
+  search.placeholder = page_.empty() ? @"Search Settings" : @"Search UI & Theme";
   search.searchBarStyle = UISearchBarStyleMinimal;
   search.autocorrectionType = UITextAutocorrectionTypeNo;
   search.autocapitalizationType = UITextAutocapitalizationTypeNone;
@@ -9193,7 +9602,21 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   content.prefersSideBySideTextAndSecondaryText = NO;
   content.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(12.0, 0.0, 12.0, 0.0);
 
-  if (item->control_type == IOSConfigControlType::kToggle) {
+  if (item->slider) {
+    content.secondaryText = ToNSString(SliderValueText(*item) + " · " + item->subtitle);
+    UISlider* slider = [[[UISlider alloc] initWithFrame:CGRectMake(0, 0, 150, 34)] autorelease];
+    slider.minimumValue = float(item->slider_min);
+    slider.maximumValue = float(item->slider_max);
+    slider.value = float(item->choice_value);
+    slider.accessibilityLabel = ToNSString(item->title);
+    [slider addTarget:self
+                  action:@selector(sliderChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    cell.contentConfiguration = content;
+    cell.accessoryView = slider;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+  } else if (item->control_type == IOSConfigControlType::kToggle) {
     content.secondaryText = ToNSString(item->subtitle);
     if ([self isGameOverrideAtIndexPath:indexPath]) {
       content.secondaryText =
@@ -9241,6 +9664,36 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   return cell;
 }
 
+// A slider row: snaps to its steps and shows the value as it moves.
+- (void)sliderChanged:(UISlider*)sender {
+  CGPoint point = [sender convertPoint:CGPointZero toView:self.tableView];
+  NSIndexPath* indexPath = [self.tableView indexPathForRowAtPoint:point];
+  IOSConfigItem* item = indexPath ? [self itemAtIndexPath:indexPath] : nullptr;
+  if (!item || !item->slider) {
+    return;
+  }
+  const int64_t step = std::max<int64_t>(item->slider_step, 1);
+  int64_t value = item->slider_min +
+                  int64_t(std::llround((double(sender.value) - double(item->slider_min)) /
+                                       double(step))) *
+                      step;
+  value = std::clamp(value, item->slider_min, item->slider_max);
+  sender.value = float(value);
+  if (value == item->choice_value) {
+    return;
+  }
+  item->choice_value = value;
+  item->choices.assign(1, IOSConfigChoice{std::to_string(value), value});
+  UITableViewCell* cell = [self.tableView cellForRowAtIndexPath:indexPath];
+  if ([cell.contentConfiguration isKindOfClass:[UIListContentConfiguration class]]) {
+    UIListContentConfiguration* content =
+        [[(UIListContentConfiguration*)cell.contentConfiguration copy] autorelease];
+    content.secondaryText = ToNSString(SliderValueText(*item) + " · " + item->subtitle);
+    cell.contentConfiguration = content;
+  }
+  [self markPendingChanges];
+}
+
 - (void)toggleChanged:(UISwitch*)sender {
   CGPoint point = [sender convertPoint:CGPointZero toView:self.tableView];
   NSIndexPath* indexPath = [self.tableView indexPathForRowAtPoint:point];
@@ -9266,6 +9719,149 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
     }
   }
   [self.tableView reloadData];
+}
+
+// Shows the background rows' current files after a change.
+- (void)refreshBackgroundRows {
+  for (IOSConfigSection& section : sections_) {
+    for (IOSConfigItem& item : section.items) {
+      if (item.action == IOSConfigAction::kChooseBackground) {
+        item.subtitle =
+            [XeniaBackgroundDescription(XeniaBackgroundSlot(item.action_arg)) UTF8String];
+      }
+    }
+  }
+  [self.tableView reloadData];
+}
+
+// A background from Photos or Files.
+- (void)chooseBackgroundForSlot:(int)slot sourceView:(UIView*)source_view {
+  UIAlertController* sheet = [UIAlertController
+      alertControllerWithTitle:[NSString stringWithFormat:@"%@ Background",
+                                                          XeniaBackgroundSlotTitle(
+                                                              XeniaBackgroundSlot(slot))]
+                       message:nil
+                preferredStyle:UIAlertControllerStyleActionSheet];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Photos"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(__unused UIAlertAction* action) {
+                                            picker_action_ = IOSConfigAction::kChooseBackground;
+                                            picker_action_arg_ = slot;
+                                            PHPickerConfiguration* configuration =
+                                                [[[PHPickerConfiguration alloc] init]
+                                                    autorelease];
+                                            configuration.filter = [PHPickerFilter imagesFilter];
+                                            configuration.selectionLimit = 1;
+                                            PHPickerViewController* picker =
+                                                [[[PHPickerViewController alloc]
+                                                    initWithConfiguration:configuration]
+                                                    autorelease];
+                                            picker.delegate = self;
+                                            [self presentViewController:picker
+                                                               animated:YES
+                                                             completion:nil];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Files"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(__unused UIAlertAction* action) {
+                                            picker_action_arg_ = slot;
+                                            [self presentPickerForAction:IOSConfigAction::
+                                                                             kChooseBackground
+                                                                   types:@[ UTTypeImage ]];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  sheet.popoverPresentationController.sourceView = source_view ?: self.view;
+  sheet.popoverPresentationController.sourceRect =
+      source_view ? source_view.bounds : CGRectMake(self.view.bounds.size.width / 2, 80, 1, 1);
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// Asks how the art fits the screen, then copies it into the slot.
+- (void)installBackgroundFrom:(const std::filesystem::path&)source
+                    extension:(NSString*)extension
+                         slot:(int)slot {
+  const std::filesystem::path held_source = source;
+  NSString* held_extension = [[extension copy] autorelease];
+  void (^install)(BOOL) = ^(BOOL fit) {
+    std::string error;
+    const bool ok = XeniaInstallBackground(XeniaBackgroundSlot(slot), held_source,
+                                           held_extension, fit, &error);
+    std::error_code ec;
+    // The picker's copy, in the app's temporary folder.
+    if (held_source.string().find("/tmp/") != std::string::npos) {
+      std::filesystem::remove(held_source, ec);
+    }
+    [self refreshBackgroundRows];
+    if (!ok) {
+      xe_present_ok_alert(self, @"Library Background",
+                          ToNSString("The image could not be copied: " + error));
+    }
+  };
+  void (^held_install)(BOOL) = [[install copy] autorelease];
+  UIAlertController* fit = [UIAlertController
+      alertControllerWithTitle:@"Fit the Background"
+                       message:@"Crop to Fill covers the whole screen, cutting the edges that "
+                               @"don't fit. Scale to Fit shows the whole image, with the theme's "
+                               @"colour around it."
+                preferredStyle:UIAlertControllerStyleAlert];
+  [fit addAction:[UIAlertAction actionWithTitle:@"Crop to Fill"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(__unused UIAlertAction* action) {
+                                          held_install(NO);
+                                        }]];
+  [fit addAction:[UIAlertAction actionWithTitle:@"Scale to Fit"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(__unused UIAlertAction* action) {
+                                          held_install(YES);
+                                        }]];
+  [self presentViewController:fit animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController*)picker didFinishPicking:(NSArray<PHPickerResult*>*)results {
+  const int slot = picker_action_arg_;
+  picker_action_ = IOSConfigAction::kNone;
+  [picker dismissViewControllerAnimated:YES completion:nil];
+  NSItemProvider* provider = results.firstObject.itemProvider;
+  if (!provider || ![provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
+    return;
+  }
+  [provider
+      loadFileRepresentationForTypeIdentifier:UTTypeImage.identifier
+                            completionHandler:^(NSURL* url, NSError* error) {
+                              // The file is gone once this returns: copy it now.
+                              NSString* copy = nil;
+                              NSString* extension = url.pathExtension.lowercaseString;
+                              if (url && !error) {
+                                copy = [NSTemporaryDirectory()
+                                    stringByAppendingPathComponent:
+                                        [NSString stringWithFormat:@"background-%@.%@",
+                                                                   [NSUUID UUID].UUIDString,
+                                                                   extension.length ? extension
+                                                                                    : @"png"]];
+                                if (![[NSFileManager defaultManager] copyItemAtPath:url.path
+                                                                             toPath:copy
+                                                                              error:nil]) {
+                                  copy = nil;
+                                }
+                              }
+                              NSString* held_copy = [copy retain];
+                              NSString* held_extension = [extension retain];
+                              dispatch_async(dispatch_get_main_queue(), ^{
+                                if (held_copy) {
+                                  [self installBackgroundFrom:std::filesystem::path(
+                                                                  [held_copy UTF8String])
+                                                    extension:held_extension
+                                                         slot:slot];
+                                } else {
+                                  xe_present_ok_alert(self, @"Library Background",
+                                                      @"The photo could not be read.");
+                                }
+                                [held_copy release];
+                                [held_extension release];
+                              });
+                            }];
 }
 
 - (void)presentPickerForAction:(IOSConfigAction)action types:(NSArray<UTType*>*)types {
@@ -9329,6 +9925,14 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   NSURL* url = urls[0];
   const IOSConfigAction picker_action = picker_action_;
   picker_action_ = IOSConfigAction::kNone;
+  if (picker_action == IOSConfigAction::kChooseBackground) {
+    // The picker's copy (asCopy) is in the app's inbox; it's copied again
+    // into the slot.
+    [self installBackgroundFrom:std::filesystem::path([url.path UTF8String])
+                      extension:url.pathExtension
+                           slot:picker_action_arg_];
+    return;
+  }
   if (picker_action == IOSConfigAction::kImportUISoundPack ||
       UISoundForAction(picker_action) != xe::ui::ios::UISound::kCount) {
     [self handlePickedUISoundURL:url action:picker_action];
@@ -9365,7 +9969,7 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
 
 - (void)tableView:(UITableView*)tableView didSelectRowAtIndexPath:(NSIndexPath*)indexPath {
   IOSConfigItem* item = [self itemAtIndexPath:indexPath];
-  if (!item || item->control_type == IOSConfigControlType::kToggle) {
+  if (!item || item->control_type == IOSConfigControlType::kToggle || item->slider) {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     return;
   }
@@ -9376,6 +9980,21 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
       case IOSConfigAction::kViewRecentLog: {
         XeniaLogViewController* log_vc = [[XeniaLogViewController alloc] init];
         [self.navigationController pushViewController:log_vc animated:YES];
+      } break;
+      case IOSConfigAction::kOpenUIPage: {
+        XeniaConfigViewController* page =
+            [[[XeniaConfigViewController alloc] initWithPage:@"ui"] autorelease];
+        [self.navigationController pushViewController:page animated:YES];
+      } break;
+      case IOSConfigAction::kChooseBackground: {
+        [self chooseBackgroundForSlot:item->action_arg
+                           sourceView:[tableView cellForRowAtIndexPath:indexPath]];
+      } break;
+      case IOSConfigAction::kRemoveBackgrounds: {
+        XeniaRemoveBackgrounds();
+        [self refreshBackgroundRows];
+        xe_present_ok_alert(self, @"Library Background",
+                            @"The library shows the theme's gradient again.");
       } break;
       case IOSConfigAction::kChooseAchievementSound: {
         [self presentPickerForAction:item->action types:@[ UTTypeAudio ]];
@@ -9580,7 +10199,7 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
 
 - (void)cancelTapped:(id)sender {
   if (!hasPendingChanges_) {
-    [self dismissViewControllerAnimated:YES completion:nil];
+    [self leaveSettingsPage];
     return;
   }
 
@@ -9594,8 +10213,7 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   [confirm addAction:[UIAlertAction actionWithTitle:@"Discard"
                                               style:UIAlertActionStyleDestructive
                                             handler:^(__unused UIAlertAction* action) {
-                                              [self dismissViewControllerAnimated:YES
-                                                                       completion:nil];
+                                              [self leaveSettingsPage];
                                             }]];
   [self presentViewController:confirm animated:YES completion:nil];
 }
@@ -9634,6 +10252,20 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
                                                                             completion:nil];
                                                  }]];
     [self presentViewController:game_alert animated:YES completion:nil];
+    return;
+  }
+  if (!page_.empty()) {
+    // A page of its own stays open, showing the rows its new values bring
+    // (a background's slots, the sounds).
+    BOOL page_saved = ApplyIOSConfigSections(sections_) ? YES : NO;
+    ++g_xenia_background_generation;
+    hasPendingChanges_ = NO;
+    saveButton_.enabled = NO;
+    sections_ = [self sectionsForPage];
+    [self applySettingsSearch:nil];
+    xe_present_ok_alert(self, page_saved ? @"Saved" : @"Save Completed With Warnings",
+                        page_saved ? @"The UI and theme settings apply now."
+                                   : @"Some settings could not be applied. Check xenia.log.");
     return;
   }
   BOOL only_frame_detail_log = OnlyFrameDetailLogChanged(sections_) ? YES : NO;
@@ -10519,6 +11151,8 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
   XeniaPickerRelay* picker_relay_;
   // The Console theme's library over the launcher (while that theme is on).
   XeniaConsoleLibraryView* console_library_view_;
+  NSUInteger console_library_background_generation_;
+  BOOL console_launching_;
 }
 
 - (void)setGameRunning:(BOOL)game_running {
@@ -11406,6 +12040,12 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
   // like a XAM dialog, so the presses that navigate and close it don't reach
   // the game.
   [self syncConsoleLibrary];
+  // A game is starting from the library (its launch animation): no input
+  // until it has.
+  if (console_launching_) {
+    controller_navigation_mapper_.Reset();
+    return;
+  }
   const BOOL prompt_active = [self consolePromptActive];
   const BOOL screen_active = [self consoleScreenActive];
   const BOOL library_active = [self consoleLibraryActive] && !self.presentedViewController;
@@ -14357,10 +14997,13 @@ static XeniaConsolePage* XeniaActionPage(NSArray<XeniaConsoleRow*>* rows,
 // Console theme is on (Cards carousel or Shelf); Native shows the launcher
 // as it always was.
 
-static NSString* const kXeniaConsoleLibraryLayoutKey = @"XeniaConsoleLibraryLayout";
+static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
+  return ToLowerAsciiCopy(cvars::ios_library_layout) == "shelf" ? XeniaConsoleLibraryLayoutShelf
+                                                                : XeniaConsoleLibraryLayoutCards;
+}
 
-// Adds or removes the library to match the theme, and keeps its look and
-// status line current. Run on every controller poll.
+// Adds or removes the library to match the theme, and keeps its look,
+// background and status line current. Run on every controller poll.
 - (void)syncConsoleLibrary {
   if (!XeniaConsoleThemeOn() || !self.launcherOverlay) {
     if (console_library_view_) {
@@ -14374,19 +15017,27 @@ static NSString* const kXeniaConsoleLibraryLayoutKey = @"XeniaConsoleLibraryLayo
     console_library_view_ =
         [[XeniaConsoleLibraryView alloc] initWithFrame:self.launcherOverlay.bounds];
     console_library_view_.theme = XeniaPromptThemeSetting();
-    console_library_view_.layout =
-        [[NSUserDefaults standardUserDefaults] integerForKey:kXeniaConsoleLibraryLayoutKey] == 1
-            ? XeniaConsoleLibraryLayoutShelf
-            : XeniaConsoleLibraryLayoutCards;
+    console_library_view_.layout = XeniaLibraryLayoutSetting();
     console_library_view_.soundHandler = ^(XeniaPromptSound sound) {
       XeniaPlayPromptSound(sound);
     };
-    console_library_view_.onPlay = ^(NSInteger index) {
-      if (index < 0 || size_t(index) >= discovered_games_.size()) {
-        return;
+    console_library_view_.backgroundProvider =
+        ^UIImage*(XeniaConsoleLibraryLayout layout, BOOL vertical, BOOL* fit) {
+      for (XeniaBackgroundSlot slot :
+           XeniaBackgroundSlotsFor(layout == XeniaConsoleLibraryLayoutShelf, vertical)) {
+        NSString* path = XeniaBackgroundPath(slot);
+        UIImage* image = path ? XeniaLoadBackground(path) : nil;
+        if (image) {
+          if (fit) {
+            *fit = XeniaBackgroundFits(slot);
+          }
+          return image;
+        }
       }
-      const IOSDiscoveredGame& game = discovered_games_[size_t(index)];
-      [self launchGameAtPath:game.path displayName:ToNSString(game.title)];
+      return nil;
+    };
+    console_library_view_.onPlay = ^(NSInteger index) {
+      [self consoleLaunchGameAtIndex:index];
     };
     console_library_view_.onOptions = ^(NSInteger index) {
       [self openConsoleGameOptionsForIndex:index];
@@ -14407,14 +15058,29 @@ static NSString* const kXeniaConsoleLibraryLayoutKey = @"XeniaConsoleLibraryLayo
       [self openSettingsTapped:nil];
     };
     console_library_view_.onLayout = ^(XeniaConsoleLibraryLayout layout) {
-      [[NSUserDefaults standardUserDefaults] setInteger:layout
-                                                 forKey:kXeniaConsoleLibraryLayoutKey];
+      SetConfigVarString("ios_library_layout",
+                         layout == XeniaConsoleLibraryLayoutShelf ? "shelf" : "cards");
+      config::SaveConfig();
     };
+    console_library_background_generation_ = 0;
     [self.launcherOverlay addSubview:console_library_view_];
     [self refreshConsoleLibrary];
     [self refreshConsoleLibraryProfile];
+    [console_library_view_ playEntrance];
   }
   console_library_view_.theme = XeniaPromptThemeSetting();
+  console_library_view_.layout = XeniaLibraryLayoutSetting();
+  // The background setting, its dim, or a picked file changed.
+  const NSUInteger background_generation =
+      g_xenia_background_generation * 1000003u +
+      std::hash<std::string>()(ToLowerAsciiCopy(cvars::ios_library_background)) * 131u +
+      NSUInteger(std::clamp(cvars::ios_library_background_dim, 0, 80));
+  if (background_generation != console_library_background_generation_) {
+    console_library_background_generation_ = background_generation;
+    console_library_view_.backgroundDim =
+        CGFloat(std::clamp(cvars::ios_library_background_dim, 0, 80)) / 100;
+    [console_library_view_ reloadBackground];
+  }
   console_library_view_.statusText =
       self.jitAcquired ? self.statusLabel.text : self.jitStatusLabel.text;
 }
@@ -14423,8 +15089,10 @@ static NSString* const kXeniaConsoleLibraryLayoutKey = @"XeniaConsoleLibraryLayo
   return console_library_view_ != nil && !self.launcherOverlay.hidden && !self.gameRunning;
 }
 
-// The library's games, from the launcher's list; gamerscore from the
-// signed-in profile.
+// The library's games, from the launcher's list: the box art the native
+// library downloads (else the game's own icon), the compatibility badge,
+// and gamerscore from the signed-in profile. Art not downloaded yet is
+// fetched and put in place when it arrives.
 - (void)refreshConsoleLibrary {
   if (!console_library_view_) {
     return;
@@ -14435,16 +15103,31 @@ static NSString* const kXeniaConsoleLibraryLayoutKey = @"XeniaConsoleLibraryLayo
     played = service->ListGames(xuid);
   }
   NSMutableArray<XeniaConsoleLibraryGame*>* games = [NSMutableArray array];
+  std::vector<std::pair<uint32_t, xe::ui::IOSGameSystem>> missing_covers;
+  std::vector<uint32_t> missing_art;
   for (const IOSDiscoveredGame& game : discovered_games_) {
     XeniaConsoleLibraryGame* item = [[[XeniaConsoleLibraryGame alloc] init] autorelease];
     NSString* name = ToNSString(game.title) ?: @"Game";
     item.title = name;
-    item.image = XeniaImageFromBytes(game.icon_data);
+    const bool remote_art = game.title_id && xe_game_system_supports_remote_art(game.system);
+    UIImage* cover = remote_art ? xe_cached_game_art(game.title_id) : nil;
+    if (!cover && remote_art) {
+      missing_covers.emplace_back(game.title_id, game.system);
+    }
+    item.image = cover ?: XeniaImageFromBytes(game.icon_data);
+    UIImage* art = remote_art ? xe_cached_game_background_art(game.title_id) : nil;
+    if (!art && remote_art) {
+      missing_art.push_back(game.title_id);
+    }
+    item.art = art;
     item.initials = XeniaProfileInitials(name);
     item.tileRGB = XeniaProfileTileRGB(game.title_id ? game.title_id : std::hash<std::string>()(game.title));
-    NSString* compat = game.compat_status.empty() ? nil : ToNSString(game.compat_status);
-    item.status = compat ? [@"Compatibility: " stringByAppendingString:compat] : nil;
-    item.subtitle = compat ?: @"Not played yet";
+    if (game.has_compat_info) {
+      NSString* status = ToNSString(game.compat_status);
+      item.compatText = xe_compat_status_label(status);
+      item.compatColor = xe_compat_status_color(status);
+    }
+    item.subtitle = @"Not played yet";
     for (const auto& entry : played) {
       if (game.title_id && entry.title_id == game.title_id) {
         item.subtitle = [NSString stringWithFormat:@"%u / %u G", entry.gamerscore_earned,
@@ -14462,6 +15145,84 @@ static NSString* const kXeniaConsoleLibraryLayoutKey = @"XeniaConsoleLibraryLayo
     [games addObject:item];
   }
   [console_library_view_ setGames:games focus:std::max<NSInteger>(focused_game_index_, 0)];
+
+  for (const auto& [title_id, system] : missing_covers) {
+    const uint32_t fetch_title_id = title_id;
+    xe_fetch_game_art(fetch_title_id, ^(UIImage* fetched) {
+      [self putConsoleLibraryCover:fetched art:nil forTitleID:fetch_title_id];
+    });
+  }
+  // The wide art once a session per game: the site has none for many.
+  static NSMutableSet<NSNumber*>* asked_for_art = [[NSMutableSet alloc] init];
+  for (uint32_t title_id : missing_art) {
+    NSNumber* key = @(title_id);
+    if ([asked_for_art containsObject:key]) {
+      continue;
+    }
+    [asked_for_art addObject:key];
+    const uint32_t fetch_title_id = title_id;
+    xe_fetch_game_background_art(fetch_title_id, ^(UIImage* fetched) {
+      [self putConsoleLibraryCover:nil art:fetched forTitleID:fetch_title_id];
+    });
+  }
+}
+
+- (void)putConsoleLibraryCover:(UIImage*)cover art:(UIImage*)art forTitleID:(uint32_t)title_id {
+  if (!console_library_view_ || (!cover && !art)) {
+    return;
+  }
+  for (size_t i = 0; i < discovered_games_.size(); ++i) {
+    if (discovered_games_[i].title_id == title_id) {
+      [console_library_view_ setCover:cover art:art forGameAtIndex:NSInteger(i)];
+    }
+  }
+}
+
+// A: the game starts with the launch animation (Settings > UI > Game
+// Launch). Nothing plays when the launch can't go ahead (no JIT, a game
+// already running), so its alert shows as before.
+- (void)consoleLaunchGameAtIndex:(NSInteger)index {
+  if (index < 0 || size_t(index) >= discovered_games_.size() || console_launching_) {
+    return;
+  }
+  const IOSDiscoveredGame& game = discovered_games_[size_t(index)];
+  const std::filesystem::path path = game.path;
+  NSString* name = ToNSString(game.title);
+  const std::string style = ToLowerAsciiCopy(cvars::ios_launch_animation);
+  if (style == "off" || !self.jitAcquired || self.gameRunning || self.gameStopInProgress ||
+      !console_library_view_ || self.launcherOverlay.hidden) {
+    [self launchGameAtPath:path displayName:name];
+    return;
+  }
+  const bool remote_art = game.title_id && xe_game_system_supports_remote_art(game.system);
+  UIImage* art = remote_art ? xe_cached_game_background_art(game.title_id) : nil;
+  if (!art && remote_art) {
+    art = xe_cached_game_art(game.title_id);
+  }
+  if (!art) {
+    art = XeniaImageFromBytes(game.icon_data);
+  }
+  const BOOL vertical = console_library_view_.vertical;
+  console_launching_ = YES;
+  [console_library_view_ pressFocusedGameWithCompletion:^{
+    XeniaGameLaunchCurtain* curtain = [XeniaGameLaunchCurtain curtainInView:self.view];
+    void (^start)(void) = ^{
+      console_launching_ = NO;
+      [self launchGameAtPath:path displayName:name];
+      if (style == "art") {
+        const int delay_ms = std::clamp(cvars::ios_game_art_delay_ms, 100, 5000);
+        [curtain liftAfter:NSTimeInterval(delay_ms) / 1000.0];
+      } else {
+        // The game's own first frames come up out of the black.
+        [curtain liftAfter:0.35];
+      }
+    };
+    if (style == "art") {
+      [curtain revealArt:art title:name vertical:vertical completion:start];
+    } else {
+      [curtain fadeToBlackWithCompletion:start];
+    }
+  }];
 }
 
 - (void)refreshConsoleLibraryProfile {
@@ -14497,7 +15258,6 @@ static NSString* const kXeniaConsoleLibraryLayoutKey = @"XeniaConsoleLibraryLayo
   const size_t game_index = size_t(index);
   const uint32_t title_id = game.title_id;
   NSString* name = ToNSString(game.title) ?: @"Game";
-  const std::filesystem::path path = game.path;
   NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
   NSMutableArray* actions = [NSMutableArray array];
   auto add = [&](NSString* title, NSString* subtitle, void (^action)(void)) {
@@ -14506,7 +15266,7 @@ static NSString* const kXeniaConsoleLibraryLayoutKey = @"XeniaConsoleLibraryLayo
   };
   add(@"Play", nil, ^{
     [self closeConsoleScreenThen:^{
-      [self launchGameAtPath:path displayName:name];
+      [self consoleLaunchGameAtIndex:NSInteger(game_index)];
     }];
   });
   if (title_id) {

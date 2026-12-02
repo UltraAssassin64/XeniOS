@@ -3683,3 +3683,25 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `consoleManagerAchievementsPageForXUID`; profile import's
   `ImportStfsProfile`, `ImportProfileFolder`, `ReadStfsProfileXuid`,
   `InstallProfilePackage`.
+- Build 1, third pass (owner's requests, 2026-12-02): own names cvars
+  `ios_library_layout` (replaces `kXeniaConsoleLibraryLayoutKey`),
+  `ios_launch_animation`, `ios_game_art_delay_ms`, `ios_library_background`,
+  `ios_library_background_dim`; `XeniaGameLaunchCurtain`
+  (`fadeToBlackWithCompletion`, `revealArt`, `liftAfter`),
+  `XeniaConsoleLibraryView` additions (`backgroundProvider`, `backgroundDim`,
+  `vertical`, `setCover:art:forGameAtIndex:`, `reloadBackground`,
+  `playEntrance`, `pressFocusedGameWithCompletion`, `FillCover`, `MakePill`,
+  `WrapByWord`, `CaseRGB`), `XeniaConsoleLibraryGame` (`art`, `compatText`,
+  `compatColor`); `XeniaConsoleScreenView` (`stageContent`, `isChrome`,
+  `header_height_`, `pending_tab_step_`, `kTransitionTabNext/Prev`);
+  backgrounds (`XeniaBackgroundSlot`, `XeniaBackgroundPath`,
+  `XeniaInstallBackground`, `XeniaRemoveBackgrounds`,
+  `XeniaBackgroundSlotsFor`, `XeniaLoadBackground`,
+  `g_xenia_background_generation`, `XeniaUIDirectory`); settings
+  (`IOSConfigSection::page`, `IOSConfigItem::slider*`, `action_arg`,
+  `AddSliderSetting`, `SliderValueText`, `kOpenUIPage`, `kChooseBackground`,
+  `kRemoveBackgrounds`, `initWithPage`, `sectionsForPage`,
+  `leaveSettingsPage`, `sliderChanged`, `chooseBackgroundForSlot`,
+  `installBackgroundFrom`); `consoleLaunchGameAtIndex`,
+  `putConsoleLibraryCover`, `XeniaLibraryLayoutSetting`. UI sounds moved from
+  Documents/ui_sounds to Documents/ui/sounds (moved on first use).

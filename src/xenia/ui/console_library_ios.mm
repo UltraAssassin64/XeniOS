@@ -13,6 +13,8 @@
 #import "xenia/ui/console_library_ios.h"
 #import "xenia/ui/console_style_ios.h"
 
+#import <QuartzCore/QuartzCore.h>
+
 #include <algorithm>
 #include <cmath>
 
@@ -22,28 +24,92 @@ namespace {
 constexpr NSInteger kCover = 40001;
 constexpr NSInteger kTitle = 40002;
 constexpr NSInteger kMeta = 40003;
+constexpr NSInteger kPill = 40004;
 constexpr NSInteger kLayoutButtonBase = 41000;
 
 constexpr CGFloat kPad = 22;
 constexpr CGFloat kGap = 16;
-constexpr CGFloat kLabelArea = 46;
-constexpr NSInteger kShelfColumns = 4;
+// A case: the cover inset in it, the title and meta under it.
+constexpr CGFloat kCaseInset = 5;
+constexpr CGFloat kLabelArea = 50;
+// Box art is about 1:1.4.
+constexpr CGFloat kCoverAspect = 1.4;
 
-// A cover: the image, else a tile with the initials.
-UIView* MakeCover(XeniaConsoleLibraryGame* game) {
-  if (game.image) {
-    UIImageView* view = [[[UIImageView alloc] initWithImage:game.image] autorelease];
-    view.contentMode = UIViewContentModeScaleAspectFill;
-    view.clipsToBounds = YES;
-    return view;
+// Moves: the dashboard's glide, quick then settling.
+constexpr NSTimeInterval kMoveDuration = 0.32;
+
+// The cover's contents: the image, else a tile with the initials.
+void FillCover(UIView* container, XeniaConsoleLibraryGame* game) {
+  for (UIView* view in [[container.subviews copy] autorelease]) {
+    [view removeFromSuperview];
   }
-  UILabel* tile =
-      MakeLabel(game.initials.length ? game.initials : @"?",
-                RoundedFont(22, UIFontWeightBold), 0xFFFFFF);
-  tile.textAlignment = NSTextAlignmentCenter;
-  tile.backgroundColor = Color(game.tileRGB ? game.tileRGB : 0x3A4554);
-  tile.clipsToBounds = YES;
-  return tile;
+  UIView* content = nil;
+  if (game.image) {
+    UIImageView* image = [[[UIImageView alloc] initWithImage:game.image] autorelease];
+    image.contentMode = UIViewContentModeScaleAspectFill;
+    content = image;
+  } else {
+    UILabel* tile = MakeLabel(game.initials.length ? game.initials : @"?",
+                              RoundedFont(22, UIFontWeightBold), 0xFFFFFF);
+    tile.textAlignment = NSTextAlignmentCenter;
+    tile.backgroundColor = Color(game.tileRGB ? game.tileRGB : 0x3A4554);
+    tile.adjustsFontSizeToFitWidth = YES;
+    tile.minimumScaleFactor = 0.5;
+    content = tile;
+  }
+  content.frame = container.bounds;
+  content.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  content.userInteractionEnabled = NO;
+  [container addSubview:content];
+}
+
+UIView* MakeCover(XeniaConsoleLibraryGame* game, CGFloat radius) {
+  UIView* container = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 14)] autorelease];
+  container.clipsToBounds = YES;
+  container.layer.cornerRadius = radius;
+  container.userInteractionEnabled = NO;
+  container.tag = kCover;
+  FillCover(container, game);
+  return container;
+}
+
+// The compatibility badge as the native library draws it: the status colour's
+// text on a tint of it, in a rounded pill.
+UILabel* MakePill(XeniaConsoleLibraryGame* game) {
+  if (!game.compatText.length) {
+    return nil;
+  }
+  UIColor* color = game.compatColor ?: Color(0x8A94A3);
+  UIFont* font = [UIFont systemFontOfSize:10 weight:UIFontWeightMedium];
+  UILabel* pill = [[[UILabel alloc] init] autorelease];
+  pill.text = game.compatText;
+  pill.font = font;
+  pill.textColor = color;
+  pill.backgroundColor = [color colorWithAlphaComponent:0.12];
+  pill.textAlignment = NSTextAlignmentCenter;
+  pill.layer.cornerRadius = 6;
+  pill.clipsToBounds = YES;
+  pill.tag = kPill;
+  pill.bounds = CGRectMake(0, 0, TextWidth(game.compatText, font) + 12, 17);
+  return pill;
+}
+
+// Wraps by word, and shrinks a word too long for the line rather than
+// breaking it.
+void WrapByWord(UILabel* label, NSInteger lines) {
+  label.numberOfLines = lines;
+  label.lineBreakMode = NSLineBreakByWordWrapping;
+  label.adjustsFontSizeToFitWidth = YES;
+  label.minimumScaleFactor = 0.75;
+}
+
+// A label's height for its text at |width|, at most |lines| lines.
+CGFloat WrappedHeight(NSString* text, UIFont* font, CGFloat width, NSInteger lines) {
+  return std::min<CGFloat>(TextHeight(text, font, width), std::ceil(font.lineHeight * lines));
+}
+
+uint32_t CaseRGB(XeniaPromptTheme theme) {
+  return theme == XeniaPromptThemeLight ? 0xFFFFFF : 0x2A313C;
 }
 
 }  // namespace
@@ -61,6 +127,9 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   [_subtitle release];
   [_status release];
   [_image release];
+  [_art release];
+  [_compatText release];
+  [_compatColor release];
   [_initials release];
   [super dealloc];
 }
@@ -69,16 +138,24 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
 @implementation XeniaConsoleLibraryView {
   NSArray<XeniaConsoleLibraryGame*>* games_;
   NSInteger focus_;
+  // Behind everything: the theme's gradient, the custom background over it,
+  // and the dim over that.
+  UIView* backdrop_;
+  CAGradientLayer* backdrop_gradient_;
+  UIImageView* background_view_;
+  UIView* dim_view_;
   UIView* header_;
   UIView* body_;
   UIView* footer_;
   UILabel* status_label_;
-  // Cards: one view per game, laid out by layoutCards:.
+  UILabel* counter_label_;
+  // Cards: one case per game, laid out by layoutCards:.
   NSMutableArray<UIControl*>* card_views_;
-  // Shelf: the large game and the grid.
+  // Shelf: the focused game's art and the grid.
   UIView* hero_;
   UIScrollView* grid_;
   NSMutableArray<UIControl*>* grid_views_;
+  NSInteger columns_;
   NSString* profile_name_;
   NSString* profile_score_;
   UIImage* profile_image_;
@@ -87,6 +164,7 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   NSInteger pan_start_focus_;
   uint16_t prev_buttons_;
   CGSize built_for_size_;
+  BOOL pressing_;
 }
 
 @synthesize focus = focus_;
@@ -98,12 +176,33 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
     grid_views_ = [[NSMutableArray alloc] init];
     games_ = [[NSArray alloc] init];
     _emptyText = [@"No games yet. Press X or + to add one." copy];
+    _backgroundDim = 0.35;
+    columns_ = 4;
+
+    backdrop_ = [[UIView alloc] initWithFrame:self.bounds];
+    backdrop_.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    backdrop_gradient_ = [[CAGradientLayer alloc] init];
+    [backdrop_.layer addSublayer:backdrop_gradient_];
+    background_view_ = [[UIImageView alloc] initWithFrame:self.bounds];
+    background_view_.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    background_view_.clipsToBounds = YES;
+    [backdrop_ addSubview:background_view_];
+    dim_view_ = [[UIView alloc] initWithFrame:self.bounds];
+    dim_view_.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    dim_view_.backgroundColor = [UIColor blackColor];
+    [backdrop_ addSubview:dim_view_];
+    [self addSubview:backdrop_];
   }
   return self;
 }
 
 - (void)dealloc {
   [games_ release];
+  [backdrop_ release];
+  [backdrop_gradient_ release];
+  [background_view_ release];
+  [dim_view_ release];
   [header_ release];
   [body_ release];
   [footer_ release];
@@ -124,11 +223,16 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   [_onSettings release];
   [_onGuide release];
   [_onLayout release];
+  [_backgroundProvider release];
   [super dealloc];
 }
 
 - (NSUInteger)gameCount {
   return games_.count;
+}
+
+- (BOOL)vertical {
+  return self.bounds.size.height > self.bounds.size.width;
 }
 
 - (PromptPalette)palette {
@@ -168,6 +272,36 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   [self rebuild];
 }
 
+- (void)setCover:(UIImage*)cover art:(UIImage*)art forGameAtIndex:(NSInteger)index {
+  if (index < 0 || index >= NSInteger(games_.count)) {
+    return;
+  }
+  XeniaConsoleLibraryGame* game = games_[index];
+  BOOL cover_changed = NO;
+  if (cover && cover != game.image) {
+    game.image = cover;
+    cover_changed = YES;
+  }
+  BOOL art_changed = NO;
+  if (art && art != game.art) {
+    game.art = art;
+    art_changed = YES;
+  }
+  if (cover_changed) {
+    for (NSArray<UIControl*>* views in @[ card_views_, grid_views_ ]) {
+      if (index < NSInteger(views.count)) {
+        UIView* container = [views[index] viewWithTag:kCover];
+        if (container) {
+          FillCover(container, game);
+        }
+      }
+    }
+  }
+  if ((cover_changed || art_changed) && index == focus_ && hero_) {
+    [self updateShelf:NO];
+  }
+}
+
 - (void)setTheme:(XeniaPromptTheme)theme {
   if (theme == _theme) {
     return;
@@ -182,6 +316,11 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   }
   _layout = layout;
   [self rebuild];
+}
+
+- (void)setBackgroundDim:(CGFloat)dim {
+  _backgroundDim = std::clamp<CGFloat>(dim, 0, 1);
+  [self reloadBackground];
 }
 
 - (void)setStatusText:(NSString*)status_text {
@@ -210,8 +349,15 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   [self rebuildHeader];
 }
 
+- (void)updateCounter {
+  counter_label_.text =
+      games_.count && focus_ >= 0
+          ? [NSString stringWithFormat:@"%ld of %lu", long(focus_ + 1), (unsigned long)games_.count]
+          : @"";
+}
+
 - (void)setFocusIndex:(NSInteger)focus animated:(BOOL)animated {
-  if (!games_.count) {
+  if (!games_.count || pressing_) {
     return;
   }
   focus = std::clamp<NSInteger>(focus, 0, NSInteger(games_.count) - 1);
@@ -225,6 +371,7 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   } else {
     [self updateShelf:animated];
   }
+  [self updateCounter];
   void (^handler)(NSInteger) = [[_onFocus retain] autorelease];
   if (handler) {
     handler(focus_);
@@ -252,10 +399,42 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   [self rebuild];
 }
 
+// The theme's gradient (the dashboard's silver, or a deep slate), with the
+// custom background over it.
+- (void)reloadBackground {
+  backdrop_.frame = self.bounds;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  backdrop_gradient_.frame = backdrop_.bounds;
+  if (self.theme == XeniaPromptThemeLight) {
+    backdrop_gradient_.colors =
+        @[ (id)Color(0xF5F6F8).CGColor, (id)Color(0xDDE0E5).CGColor, (id)Color(0xBFC4CB).CGColor ];
+  } else {
+    backdrop_gradient_.colors =
+        @[ (id)Color(0x1D2430).CGColor, (id)Color(0x121821).CGColor, (id)Color(0x0A0D12).CGColor ];
+  }
+  backdrop_gradient_.locations = @[ @0, @0.55, @1 ];
+  [CATransaction commit];
+
+  BOOL fit = NO;
+  UIImage* image = nil;
+  UIImage* (^provider)(XeniaConsoleLibraryLayout, BOOL, BOOL*) =
+      [[_backgroundProvider retain] autorelease];
+  if (provider) {
+    image = provider(self.layout, self.vertical, &fit);
+  }
+  background_view_.image = image;
+  background_view_.contentMode =
+      fit ? UIViewContentModeScaleAspectFit : UIViewContentModeScaleAspectFill;
+  background_view_.hidden = image == nil;
+  dim_view_.alpha = image ? self.backgroundDim : 0;
+}
+
 - (void)rebuild {
   built_for_size_ = self.bounds.size;
   PromptPalette p = [self palette];
-  self.backgroundColor = Color(self.theme == XeniaPromptThemeLight ? 0xE9ECF0 : 0x10151D);
+  self.backgroundColor = Color(self.theme == XeniaPromptThemeLight ? 0xDDE0E5 : 0x10151D);
+  [self reloadBackground];
   [self rebuildHeader];
   [self rebuildFooter];
 
@@ -271,12 +450,12 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   body_ = [[UIView alloc]
       initWithFrame:CGRectMake(0, top, self.bounds.size.width, std::max<CGFloat>(bottom - top, 0))];
   body_.clipsToBounds = YES;
-  [self insertSubview:body_ atIndex:0];
+  [self insertSubview:body_ aboveSubview:backdrop_];
 
   if (!games_.count) {
     UILabel* empty = MakeLabel(self.emptyText, [UIFont systemFontOfSize:15], p.muted);
     empty.textAlignment = NSTextAlignmentCenter;
-    empty.numberOfLines = 0;
+    WrapByWord(empty, 0);
     empty.frame = CGRectMake(CGRectGetMinX(safe) + kPad, 0, safe.size.width - kPad * 2,
                              body_.bounds.size.height);
     [body_ addSubview:empty];
@@ -294,7 +473,7 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   UIButton* button = [UIButton buttonWithType:UIButtonTypeSystem];
   [button setImage:[UIImage systemImageNamed:symbol] forState:UIControlStateNormal];
   button.tintColor = Color(p.text);
-  button.backgroundColor = Color(p.row);
+  button.backgroundColor = Color(p.row, 0.92);
   button.layer.cornerRadius = 10;
   button.layer.borderWidth = 1;
   button.layer.borderColor = Color(p.border).CGColor;
@@ -313,10 +492,11 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   [self addSubview:header_];
   const CGFloat y = CGRectGetMinY(safe) + 10;
   CGFloat right = CGRectGetMaxX(safe) - kPad;
+  const BOOL narrow = safe.size.width < 560;
 
   // Profile chip.
   UIControl* chip = [[[UIControl alloc] init] autorelease];
-  chip.backgroundColor = Color(p.row);
+  chip.backgroundColor = Color(p.row, 0.92);
   chip.layer.borderWidth = 1;
   chip.layer.borderColor = Color(p.border).CGColor;
   chip.accessibilityLabel = profile_name_.length ? profile_name_ : @"Profiles";
@@ -340,19 +520,23 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   art.clipsToBounds = YES;
   art.userInteractionEnabled = NO;
   [chip addSubview:art];
-  UIFont* name_font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-  NSString* name = profile_name_.length ? profile_name_ : @"Sign In";
-  UILabel* name_label = MakeLabel(name, name_font, p.text);
-  const CGFloat name_width = std::min<CGFloat>(TextWidth(name, name_font), 150);
-  name_label.frame = CGRectMake(40, 0, name_width, 36);
-  [chip addSubview:name_label];
-  CGFloat chip_width = 40 + name_width + 10;
-  if (profile_score_.length) {
-    UIFont* score_font = [UIFont systemFontOfSize:12];
-    UILabel* score = MakeLabel(profile_score_, score_font, p.muted);
-    score.frame = CGRectMake(chip_width - 2, 0, TextWidth(profile_score_, score_font), 36);
-    [chip addSubview:score];
-    chip_width += score.frame.size.width + 8;
+  CGFloat chip_width = 36;
+  if (!narrow) {
+    UIFont* name_font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    NSString* name = profile_name_.length ? profile_name_ : @"Sign In";
+    UILabel* name_label = MakeLabel(name, name_font, p.text);
+    name_label.lineBreakMode = NSLineBreakByTruncatingTail;
+    const CGFloat name_width = std::min<CGFloat>(TextWidth(name, name_font), 150);
+    name_label.frame = CGRectMake(40, 0, name_width, 36);
+    [chip addSubview:name_label];
+    chip_width = 40 + name_width + 10;
+    if (profile_score_.length) {
+      UIFont* score_font = [UIFont systemFontOfSize:12];
+      UILabel* score = MakeLabel(profile_score_, score_font, p.muted);
+      score.frame = CGRectMake(chip_width - 2, 0, TextWidth(profile_score_, score_font), 36);
+      [chip addSubview:score];
+      chip_width += score.frame.size.width + 8;
+    }
   }
   chip.frame = CGRectMake(right - chip_width, y, chip_width, 36);
   chip.layer.cornerRadius = 18;
@@ -370,11 +554,12 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
 
   // Cards / Shelf.
   UIView* toggle = [[[UIView alloc] init] autorelease];
-  toggle.backgroundColor = Color(p.row);
+  toggle.backgroundColor = Color(p.row, 0.92);
   toggle.layer.cornerRadius = 8;
   toggle.layer.borderWidth = 1;
   toggle.layer.borderColor = Color(p.border).CGColor;
   NSArray<NSString*>* names = @[ @"Cards", @"Shelf" ];
+  const CGFloat button_width = narrow ? 50 : 58;
   CGFloat x = 2;
   for (NSUInteger i = 0; i < names.count; ++i) {
     const BOOL on = NSInteger(i) == self.layout;
@@ -386,22 +571,32 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
     button.layer.cornerRadius = 6;
     button.tag = kLayoutButtonBase + NSInteger(i);
     button.accessibilityTraits = UIAccessibilityTraitButton | (on ? UIAccessibilityTraitSelected : 0);
-    button.frame = CGRectMake(x, 2, 58, 28);
+    button.frame = CGRectMake(x, 2, button_width, 28);
     [button addTarget:self
                   action:@selector(layoutTapped:)
         forControlEvents:UIControlEventTouchUpInside];
     [toggle addSubview:button];
-    x += 58;
+    x += button_width;
   }
   toggle.frame = CGRectMake(right - (x + 2), y + 2, x + 2, 32);
   [header_ addSubview:toggle];
   right = CGRectGetMinX(toggle.frame) - 12;
 
-  UILabel* title = MakeLabel(@"Library", RoundedFont(26, UIFontWeightBold), p.text);
+  // "Library", and the dashboard's "3 of 24" beside it.
+  const CGFloat left = CGRectGetMinX(safe) + kPad;
+  UIFont* title_font = RoundedFont(narrow ? 22 : 26, UIFontWeightBold);
+  UILabel* title = MakeLabel(@"Library", title_font, p.text);
   title.accessibilityTraits = UIAccessibilityTraitHeader;
-  title.frame = CGRectMake(CGRectGetMinX(safe) + kPad, y - 2,
-                           std::max<CGFloat>(right - CGRectGetMinX(safe) - kPad, 0), 40);
+  const CGFloat title_width =
+      std::min<CGFloat>(TextWidth(@"Library", title_font), std::max<CGFloat>(right - left, 0));
+  title.frame = CGRectMake(left, y - 2, title_width, 40);
   [header_ addSubview:title];
+  counter_label_ = MakeLabel(@"", [UIFont systemFontOfSize:13 weight:UIFontWeightMedium], p.muted);
+  const CGFloat counter_x = CGRectGetMaxX(title.frame) + 10;
+  counter_label_.frame =
+      CGRectMake(counter_x, y + 12, std::max<CGFloat>(right - counter_x, 0), 20);
+  [header_ addSubview:counter_label_];
+  [self updateCounter];
 }
 
 - (void)rebuildFooter {
@@ -412,7 +607,7 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   const CGFloat height = 40 + (self.bounds.size.height - CGRectGetMaxY(safe));
   footer_ = [[UIView alloc] initWithFrame:CGRectMake(0, self.bounds.size.height - height,
                                                      self.bounds.size.width, height)];
-  footer_.backgroundColor = Color(p.footer);
+  footer_.backgroundColor = Color(p.footer, 0.94);
   UIView* line = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, footer_.bounds.size.width, 1)]
       autorelease];
   line.backgroundColor = Color(p.border);
@@ -420,6 +615,7 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   [self addSubview:footer_];
 
   CGFloat x = CGRectGetMinX(safe) + kPad;
+  const CGFloat right = CGRectGetMaxX(safe) - kPad;
   NSArray<NSArray<NSString*>*>* legend = @[
     @[ @"A", @"Play" ], @[ @"START", @"Game Options" ], @[ @"X", @"Add Game" ],
     @[ @"Y", @"Profiles" ], @[ @"LB RB", @"Layout" ]
@@ -427,43 +623,57 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   UIFont* font = [UIFont systemFontOfSize:13];
   for (NSArray<NSString*>* item in legend) {
     UIView* glyph = MakeGlyph(item[0], p, 22);
+    const CGFloat label_width = TextWidth(item[1], font);
+    if (x + glyph.bounds.size.width + 6 + label_width > right) {
+      break;
+    }
     glyph.center = CGPointMake(x + glyph.bounds.size.width / 2, 20);
     [footer_ addSubview:glyph];
     x += glyph.bounds.size.width + 6;
     UILabel* label = MakeLabel(item[1], font, p.foot_text);
-    label.frame = CGRectMake(x, 0, TextWidth(item[1], font), 40);
+    label.frame = CGRectMake(x, 0, label_width, 40);
     [footer_ addSubview:label];
-    x += label.frame.size.width + 16;
+    x += label_width + 16;
   }
   status_label_ = MakeLabel(self.statusText, [UIFont systemFontOfSize:12], p.muted);
   status_label_.textAlignment = NSTextAlignmentRight;
   status_label_.lineBreakMode = NSLineBreakByTruncatingTail;
-  const CGFloat right = CGRectGetMaxX(safe) - kPad;
   status_label_.frame = CGRectMake(x, 0, std::max<CGFloat>(right - x, 0), 40);
   [footer_ addSubview:status_label_];
 }
 
-// A game's view: the cover over its title and meta.
-- (UIControl*)gameViewAt:(NSInteger)index {
+// ---------------------------------------------------------------------------
+// Cards: a carousel of game cases.
+// ---------------------------------------------------------------------------
+// A case: the cover, with the title (and the compatibility badge at the end
+// of its line) and the meta under it.
+- (UIControl*)caseViewAt:(NSInteger)index {
   XeniaConsoleLibraryGame* game = games_[index];
+  PromptPalette p = [self palette];
   UIControl* view = [[[UIControl alloc] init] autorelease];
   view.tag = index;
-  view.layer.cornerRadius = 12;
-  view.layer.borderWidth = 2;
-  view.clipsToBounds = YES;
+  view.backgroundColor = Color(CaseRGB(self.theme));
+  view.layer.cornerRadius = 8;
+  view.layer.borderColor = Color(kAccent).CGColor;
+  view.layer.shadowColor = [UIColor blackColor].CGColor;
+  view.layer.shadowOffset = CGSizeMake(0, 4);
   view.isAccessibilityElement = YES;
   view.accessibilityLabel = game.title;
-  view.accessibilityValue = game.subtitle;
-  UIView* cover = MakeCover(game);
-  cover.tag = kCover;
-  cover.userInteractionEnabled = NO;
-  [view addSubview:cover];
+  view.accessibilityValue = game.compatText.length
+                                ? [NSString stringWithFormat:@"%@, %@", game.compatText,
+                                                             game.subtitle ?: @""]
+                                : game.subtitle;
+  [view addSubview:MakeCover(game, 4)];
   UILabel* title = MakeLabel(game.title, [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold],
-                             0);
+                             p.text);
   title.tag = kTitle;
-  title.numberOfLines = 2;
+  WrapByWord(title, 2);
   [view addSubview:title];
-  UILabel* meta = MakeLabel(game.subtitle, [UIFont systemFontOfSize:11], 0);
+  UILabel* pill = MakePill(game);
+  if (pill) {
+    [view addSubview:pill];
+  }
+  UILabel* meta = MakeLabel(game.subtitle, [UIFont systemFontOfSize:11], p.muted);
   meta.tag = kMeta;
   meta.lineBreakMode = NSLineBreakByTruncatingTail;
   [view addSubview:meta];
@@ -475,29 +685,36 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   return view;
 }
 
-- (void)styleGameView:(UIControl*)view focused:(BOOL)focused {
-  PromptPalette p = [self palette];
-  view.backgroundColor = Color(focused ? kAccent : p.row);
-  view.layer.borderColor = Color(focused ? kAccent : p.border).CGColor;
+- (void)layoutCase:(UIControl*)view width:(CGFloat)width focused:(BOOL)focused {
+  const CGFloat cover_width = width - kCaseInset * 2;
+  const CGFloat cover_height = std::round(cover_width * kCoverAspect);
+  [view viewWithTag:kCover].frame = CGRectMake(kCaseInset, kCaseInset, cover_width, cover_height);
+  const CGFloat text_y = kCaseInset + cover_height + 6;
+  CGFloat title_right = width - 8;
+  UIView* pill = [view viewWithTag:kPill];
+  if (pill) {
+    // At the end of the title's first line; hidden if the case is too
+    // narrow for both.
+    const CGFloat pill_width = pill.bounds.size.width;
+    pill.hidden = pill_width > width * 0.55;
+    if (!pill.hidden) {
+      pill.frame = CGRectMake(width - 7 - pill_width, text_y, pill_width, 17);
+      title_right = CGRectGetMinX(pill.frame) - 5;
+    }
+  }
+  UILabel* title = (UILabel*)[view viewWithTag:kTitle];
+  title.frame = CGRectMake(8, text_y, std::max<CGFloat>(title_right - 8, 0), 30);
+  [view viewWithTag:kMeta].frame = CGRectMake(8, text_y + 30, width - 16, 14);
+  view.layer.borderWidth = focused ? 3 : 0;
+  view.layer.shadowOpacity = focused ? 0.38 : 0.16;
+  view.layer.shadowRadius = focused ? 12 : 4;
   view.accessibilityTraits =
       UIAccessibilityTraitButton | (focused ? UIAccessibilityTraitSelected : 0);
-  ((UILabel*)[view viewWithTag:kTitle]).textColor = Color(focused ? kAccentText : p.text);
-  ((UILabel*)[view viewWithTag:kMeta]).textColor = Color(focused ? kAccentMuted : p.muted);
 }
 
-- (void)layoutGameView:(UIControl*)view width:(CGFloat)width {
-  const CGFloat cover_height = std::round(width * 4 / 3);
-  [view viewWithTag:kCover].frame = CGRectMake(0, 0, width, cover_height);
-  [view viewWithTag:kTitle].frame = CGRectMake(8, cover_height + 4, width - 16, 30);
-  [view viewWithTag:kMeta].frame = CGRectMake(8, cover_height + 30, width - 16, 14);
-}
-
-// ---------------------------------------------------------------------------
-// Cards: a carousel.
-// ---------------------------------------------------------------------------
 - (void)buildCards {
   for (NSInteger i = 0; i < NSInteger(games_.count); ++i) {
-    UIControl* view = [self gameViewAt:i];
+    UIControl* view = [self caseViewAt:i];
     [body_ addSubview:view];
     [card_views_ addObject:view];
   }
@@ -508,14 +725,19 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   [self layoutCards:NO];
 }
 
+- (CGFloat)bigCardWidth {
+  const CGFloat height = body_.bounds.size.height;
+  const CGRect safe = [self safeBounds];
+  const CGFloat by_height = (height - 30 - kLabelArea - kCaseInset) / kCoverAspect + kCaseInset * 2;
+  return std::floor(std::clamp<CGFloat>(std::min(by_height, safe.size.width * 0.46), 90, 230));
+}
+
 - (void)layoutCards:(BOOL)animated {
   const CGRect safe = [self safeBounds];
   const CGFloat height = body_.bounds.size.height;
-  // The focused card fills most of the height; the others are three
-  // quarters of it.
-  const CGFloat big =
-      std::clamp<CGFloat>(std::floor((height - 36 - kLabelArea) * 3 / 4), 80, 170);
-  const CGFloat small = std::floor(big * 0.75);
+  // The focused case is the largest; the others are four fifths of it.
+  const CGFloat big = [self bigCardWidth];
+  const CGFloat small = std::floor(big * 0.8);
   const NSInteger n = NSInteger(card_views_.count);
   const CGFloat left = CGRectGetMinX(safe) + kPad;
   const CGFloat visible = safe.size.width - kPad * 2;
@@ -525,27 +747,31 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   CGFloat offset = visible / 2 - focus_center;
   offset = std::min<CGFloat>(offset, 0);
   offset = std::max<CGFloat>(offset, std::min<CGFloat>(visible - row_width, 0));
+  const CGFloat big_height = std::round((big - kCaseInset * 2) * kCoverAspect) + kCaseInset + kLabelArea;
+  // The cases share a top line, as on the dashboard; the focused one rises
+  // a little above it.
+  const CGFloat row_top = std::max<CGFloat>(std::round((height - 10 - big_height) / 2), 8);
   void (^apply)(void) = ^{
     CGFloat x = left + offset;
     for (NSInteger i = 0; i < n; ++i) {
       UIControl* view = card_views_[i];
       const BOOL focused = i == focus_;
       const CGFloat width = focused ? big : small;
-      const CGFloat card_height = std::round(width * 4 / 3) + kLabelArea;
-      view.frame = CGRectMake(x, std::round((height - 16 - card_height) / 2), width, card_height);
-      [self layoutGameView:view width:width];
-      [self styleGameView:view focused:focused];
-      view.alpha = focused ? 1.0 : 0.82;
+      const CGFloat card_height =
+          std::round((width - kCaseInset * 2) * kCoverAspect) + kCaseInset + kLabelArea;
+      const CGFloat y = focused ? row_top : row_top + std::round((big_height - card_height) / 2);
+      view.frame = CGRectMake(x, y, width, card_height);
+      [self layoutCase:view width:width focused:focused];
+      view.alpha = focused ? 1.0 : 0.86;
       x += width + kGap;
     }
   };
   if (animated) {
-    [UIView animateWithDuration:0.3
+    [UIView animateWithDuration:kMoveDuration
                           delay:0
-         usingSpringWithDamping:0.86
-          initialSpringVelocity:0
                         options:UIViewAnimationOptionBeginFromCurrentState |
-                                UIViewAnimationOptionAllowUserInteraction
+                                UIViewAnimationOptionAllowUserInteraction |
+                                UIViewAnimationOptionCurveEaseOut
                      animations:apply
                      completion:nil];
   } else {
@@ -561,48 +787,63 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   if (pan.state != UIGestureRecognizerStateChanged && pan.state != UIGestureRecognizerStateEnded) {
     return;
   }
-  const CGFloat big = card_views_.count ? card_views_[0].bounds.size.width : 100;
-  const CGFloat step = std::max<CGFloat>(big * 0.75 + kGap, 40);
+  const CGFloat step = std::max<CGFloat>([self bigCardWidth] * 0.8 + kGap, 40);
   const NSInteger delta = NSInteger(std::lround(-[pan translationInView:body_].x / step));
   [self setFocusIndex:pan_start_focus_ + delta animated:YES];
 }
 
 // ---------------------------------------------------------------------------
-// Shelf: the focused game large, beside a grid of all of them.
+// Shelf: the focused game's art, with its title, details and Play over the
+// art's foot, above the grid (upright) or beside it (wide).
 // ---------------------------------------------------------------------------
 - (void)buildShelf {
   const CGRect safe = [self safeBounds];
   const CGFloat height = body_.bounds.size.height;
   const CGFloat left = CGRectGetMinX(safe) + kPad;
-  const CGFloat hero_width = std::min<CGFloat>(300, safe.size.width * 0.38);
-  hero_ = [[[UIView alloc] initWithFrame:CGRectMake(left, 6, hero_width, height - 18)]
-      autorelease];
+  const CGFloat width = safe.size.width - kPad * 2;
+  const BOOL vertical = self.vertical;
+  CGRect grid_frame;
+  if (vertical) {
+    const CGFloat hero_height = std::round(std::clamp<CGFloat>(height * 0.44, 200, 460));
+    hero_ = [[[UIView alloc] initWithFrame:CGRectMake(left, 6, width, hero_height)] autorelease];
+    grid_frame = CGRectMake(left, hero_height + 18, width, std::max<CGFloat>(height - hero_height - 18, 0));
+    // Larger covers when upright: three across.
+    columns_ = width >= 600 ? 4 : 3;
+  } else {
+    const CGFloat hero_width = std::round(std::min<CGFloat>(400, width * 0.42));
+    hero_ = [[[UIView alloc] initWithFrame:CGRectMake(left, 6, hero_width, height - 18)]
+        autorelease];
+    const CGFloat grid_x = left + hero_width + kPad;
+    grid_frame = CGRectMake(grid_x, 6, CGRectGetMaxX(safe) - kPad - grid_x, height - 12);
+    columns_ = grid_frame.size.width >= 560 ? 5 : 4;
+  }
+  hero_.layer.cornerRadius = 14;
+  hero_.clipsToBounds = YES;
   [body_ addSubview:hero_];
 
-  const CGFloat grid_x = left + hero_width + kPad;
-  const CGFloat grid_width = CGRectGetMaxX(safe) - kPad - grid_x;
-  grid_ = [[[UIScrollView alloc] initWithFrame:CGRectMake(grid_x, 6, grid_width, height - 12)]
-      autorelease];
+  grid_ = [[[UIScrollView alloc] initWithFrame:grid_frame] autorelease];
   grid_.showsVerticalScrollIndicator = NO;
   grid_.alwaysBounceVertical = YES;
+  grid_.clipsToBounds = NO;
   [body_ addSubview:grid_];
   const CGFloat gap = 12;
-  const CGFloat cell = std::floor((grid_width - gap * (kShelfColumns - 1)) / kShelfColumns);
-  const CGFloat cell_height = std::round(cell * 4 / 3);
+  const CGFloat cell =
+      std::floor((grid_frame.size.width - gap * (columns_ - 1)) / columns_);
+  const CGFloat cell_height = std::round(cell * kCoverAspect);
   for (NSInteger i = 0; i < NSInteger(games_.count); ++i) {
     UIControl* view = [[[UIControl alloc] init] autorelease];
     view.tag = i;
-    view.layer.cornerRadius = 10;
+    view.layer.cornerRadius = 8;
     view.layer.borderWidth = 3;
-    view.clipsToBounds = YES;
+    view.layer.shadowColor = [UIColor blackColor].CGColor;
+    view.layer.shadowOffset = CGSizeMake(0, 3);
     view.isAccessibilityElement = YES;
     view.accessibilityLabel = games_[i].title;
-    UIView* cover = MakeCover(games_[i]);
-    cover.frame = CGRectMake(0, 0, cell, cell_height);
-    cover.userInteractionEnabled = NO;
-    [view addSubview:cover];
-    view.frame = CGRectMake((i % kShelfColumns) * (cell + gap), (i / kShelfColumns) * (cell_height + gap),
+    view.frame = CGRectMake((i % columns_) * (cell + gap), 6 + (i / columns_) * (cell_height + gap),
                             cell, cell_height);
+    UIView* cover = MakeCover(games_[i], 8);
+    cover.frame = view.bounds;
+    [view addSubview:cover];
     [view addTarget:self action:@selector(gameTapped:) forControlEvents:UIControlEventTouchUpInside];
     UILongPressGestureRecognizer* hold = [[[UILongPressGestureRecognizer alloc]
         initWithTarget:self
@@ -611,9 +852,30 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
     [grid_ addSubview:view];
     [grid_views_ addObject:view];
   }
-  const NSInteger rows = (NSInteger(games_.count) + kShelfColumns - 1) / kShelfColumns;
-  grid_.contentSize = CGSizeMake(grid_width, rows * (cell_height + gap));
+  const NSInteger rows = (NSInteger(games_.count) + columns_ - 1) / columns_;
+  grid_.contentSize = CGSizeMake(grid_frame.size.width, 12 + rows * (cell_height + gap));
+  grid_.contentInset = UIEdgeInsetsMake(0, 0, 8, 0);
   [self updateShelf:NO];
+}
+
+- (UIButton*)shelfButton:(NSString*)title primary:(BOOL)primary action:(SEL)action {
+  PromptPalette p = [self palette];
+  UIButton* button = [UIButton buttonWithType:UIButtonTypeCustom];
+  [button setTitle:title forState:UIControlStateNormal];
+  button.titleLabel.font = [UIFont systemFontOfSize:primary ? 15 : 13
+                                             weight:primary ? UIFontWeightBold
+                                                            : UIFontWeightSemibold];
+  button.titleLabel.adjustsFontSizeToFitWidth = YES;
+  button.titleLabel.minimumScaleFactor = 0.8;
+  [button setTitleColor:Color(primary ? kAccentText : p.text) forState:UIControlStateNormal];
+  button.backgroundColor = primary ? Color(kAccent) : Color(p.row, 0.9);
+  button.layer.cornerRadius = 10;
+  if (!primary) {
+    button.layer.borderWidth = 1;
+    button.layer.borderColor = Color(p.border).CGColor;
+  }
+  [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+  return button;
 }
 
 - (void)updateShelf:(BOOL)animated {
@@ -621,89 +883,235 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   for (UIControl* view in grid_views_) {
     const BOOL focused = view.tag == focus_;
     view.layer.borderColor = (focused ? Color(kAccent) : [UIColor clearColor]).CGColor;
+    view.layer.shadowOpacity = focused ? 0.35 : 0.12;
+    view.layer.shadowRadius = focused ? 10 : 3;
     view.accessibilityTraits =
         UIAccessibilityTraitButton | (focused ? UIAccessibilityTraitSelected : 0);
   }
   if (focus_ >= 0 && focus_ < NSInteger(grid_views_.count)) {
-    CGRect frame = CGRectInset(grid_views_[focus_].frame, 0, -8);
+    CGRect frame = CGRectInset(grid_views_[focus_].frame, 0, -10);
     [grid_ scrollRectToVisible:frame animated:animated];
   }
 
-  for (UIView* view in [[hero_.subviews copy] autorelease]) {
-    [view removeFromSuperview];
-  }
-  if (focus_ < 0) {
+  NSArray<UIView*>* old_views = [[hero_.subviews copy] autorelease];
+  if (focus_ < 0 || !hero_) {
+    for (UIView* view in old_views) {
+      [view removeFromSuperview];
+    }
     return;
   }
   XeniaConsoleLibraryGame* game = games_[focus_];
-  const CGFloat width = hero_.bounds.size.width;
-  const CGFloat cover_width = std::min<CGFloat>(130, width * 0.45);
-  const CGFloat cover_height = std::round(cover_width * 4 / 3);
-  UIView* cover = MakeCover(game);
-  cover.frame = CGRectMake(0, 0, cover_width, cover_height);
-  cover.layer.cornerRadius = 12;
-  [hero_ addSubview:cover];
-  const CGFloat text_x = cover_width + 14;
-  const CGFloat text_width = width - text_x;
-  UIFont* title_font = RoundedFont(19, UIFontWeightBold);
-  UILabel* title = MakeLabel(game.title, title_font, p.text);
-  title.numberOfLines = 3;
-  const CGFloat title_height = std::min<CGFloat>(TextHeight(game.title, title_font, text_width), 72);
-  title.frame = CGRectMake(text_x, 0, text_width, title_height);
-  [hero_ addSubview:title];
-  CGFloat y = title_height + 6;
-  for (NSString* line in @[ game.subtitle ?: @"", game.status ?: @"" ]) {
-    if (!line.length) {
-      continue;
-    }
-    UILabel* label = MakeLabel(line, [UIFont systemFontOfSize:12], p.muted);
-    label.numberOfLines = 2;
-    label.frame = CGRectMake(text_x, y, text_width, 32);
-    [label sizeToFit];
-    label.frame = CGRectMake(text_x, y, text_width, label.frame.size.height);
-    [hero_ addSubview:label];
-    y += label.frame.size.height + 4;
+  const BOOL vertical = self.vertical;
+  const CGSize size = hero_.bounds.size;
+  hero_.backgroundColor = Color(game.tileRGB ? game.tileRGB : p.row);
+
+  // The art across the panel (the cover when there's no art).
+  UIView* art_layer = [[[UIView alloc] initWithFrame:hero_.bounds] autorelease];
+  art_layer.userInteractionEnabled = NO;
+  UIImage* art_image = game.art ?: game.image;
+  if (art_image) {
+    UIImageView* art = [[[UIImageView alloc] initWithImage:art_image] autorelease];
+    art.contentMode = UIViewContentModeScaleAspectFill;
+    art.clipsToBounds = YES;
+    art.frame = art_layer.bounds;
+    [art_layer addSubview:art];
+  }
+  // Fading into the panel's colour at the foot, where the text sits.
+  UIView* fade = [[[UIView alloc] initWithFrame:art_layer.bounds] autorelease];
+  CAGradientLayer* gradient = [CAGradientLayer layer];
+  gradient.frame = fade.bounds;
+  const uint32_t base = self.theme == XeniaPromptThemeLight ? 0xF4F5F7 : 0x10151D;
+  gradient.colors = @[
+    (id)Color(base, 0).CGColor, (id)Color(base, 0.55).CGColor, (id)Color(base, 0.92).CGColor,
+    (id)Color(base, 0.97).CGColor
+  ];
+  gradient.locations = @[ @0.2, @0.5, @0.78, @1 ];
+  [fade.layer addSublayer:gradient];
+  [art_layer addSubview:fade];
+  [hero_ addSubview:art_layer];
+
+  // Bottom up: the buttons, the progress, the details, the badge, the title.
+  UIView* text_layer = [[[UIView alloc] initWithFrame:hero_.bounds] autorelease];
+  const CGFloat inner_x = 16;
+  const CGFloat inner = size.width - inner_x * 2;
+  CGFloat y = size.height - 16;
+  const CGFloat button_height = 40;
+  if (size.height >= 170) {
+    y -= button_height;
+    const CGFloat play_width = std::round((inner - 10) * 0.45);
+    UIButton* play = [self shelfButton:@"Play" primary:YES action:@selector(playTapped)];
+    play.frame = CGRectMake(inner_x, y, play_width, button_height);
+    [text_layer addSubview:play];
+    UIButton* options = [self shelfButton:@"Game Options"
+                                  primary:NO
+                                   action:@selector(optionsTapped)];
+    options.frame = CGRectMake(inner_x + play_width + 10, y, inner - play_width - 10,
+                               button_height);
+    [text_layer addSubview:options];
+    y -= 12;
   }
   if (game.progress >= 0) {
-    UIView* track = [[[UIView alloc] initWithFrame:CGRectMake(text_x, y + 4, text_width, 4)]
-        autorelease];
+    y -= 4;
+    UIView* track = [[[UIView alloc] initWithFrame:CGRectMake(inner_x, y, inner, 4)] autorelease];
     track.backgroundColor = Color(p.track);
     track.layer.cornerRadius = 2;
     track.clipsToBounds = YES;
     UIView* fill = [[[UIView alloc]
-        initWithFrame:CGRectMake(0, 0, text_width * std::min<CGFloat>(game.progress, 1), 4)]
+        initWithFrame:CGRectMake(0, 0, inner * std::clamp<CGFloat>(game.progress, 0, 1), 4)]
         autorelease];
     fill.backgroundColor = Color(kAccent);
     [track addSubview:fill];
-    [hero_ addSubview:track];
+    [text_layer addSubview:track];
+    y -= 8;
   }
+  UIFont* detail_font = [UIFont systemFontOfSize:12];
+  for (NSString* line in @[ game.status ?: @"", game.subtitle ?: @"" ]) {
+    if (!line.length) {
+      continue;
+    }
+    const CGFloat h = WrappedHeight(line, detail_font, inner, 2);
+    y -= h;
+    UILabel* label = MakeLabel(line, detail_font, p.muted);
+    WrapByWord(label, 2);
+    label.frame = CGRectMake(inner_x, y, inner, h);
+    [text_layer addSubview:label];
+    y -= 3;
+  }
+  UILabel* pill = MakePill(game);
+  if (pill) {
+    y -= 21;
+    pill.frame = CGRectMake(inner_x, y + 2, pill.bounds.size.width, 17);
+    [text_layer addSubview:pill];
+  }
+  UIFont* title_font = RoundedFont(vertical || size.width >= 320 ? 22 : 19, UIFontWeightBold);
+  const CGFloat title_height = WrappedHeight(game.title, title_font, inner, 3);
+  y -= title_height + 2;
+  UILabel* title = MakeLabel(game.title, title_font, p.text);
+  WrapByWord(title, 3);
+  title.frame = CGRectMake(inner_x, std::max<CGFloat>(y, 10), inner, title_height);
+  [text_layer addSubview:title];
+  [hero_ addSubview:text_layer];
 
-  // Play and Game Options under the cover.
-  const CGFloat buttons_y = std::max<CGFloat>(cover_height + 14, 0);
-  if (buttons_y + 84 <= hero_.bounds.size.height) {
-    UIButton* play = [UIButton buttonWithType:UIButtonTypeCustom];
-    [play setTitle:@"Play" forState:UIControlStateNormal];
-    play.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
-    [play setTitleColor:Color(kAccentText) forState:UIControlStateNormal];
-    play.backgroundColor = Color(kAccent);
-    play.layer.cornerRadius = 10;
-    play.frame = CGRectMake(0, buttons_y, width, 40);
-    [play addTarget:self action:@selector(playTapped) forControlEvents:UIControlEventTouchUpInside];
-    [hero_ addSubview:play];
-    UIButton* options = [UIButton buttonWithType:UIButtonTypeCustom];
-    [options setTitle:@"Game Options" forState:UIControlStateNormal];
-    options.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    [options setTitleColor:Color(p.text) forState:UIControlStateNormal];
-    options.backgroundColor = Color(p.row);
-    options.layer.cornerRadius = 10;
-    options.layer.borderWidth = 1;
-    options.layer.borderColor = Color(p.border).CGColor;
-    options.frame = CGRectMake(0, buttons_y + 46, width, 36);
-    [options addTarget:self
-                  action:@selector(optionsTapped)
-        forControlEvents:UIControlEventTouchUpInside];
-    [hero_ addSubview:options];
+  if (!animated) {
+    for (UIView* view in old_views) {
+      [view removeFromSuperview];
+    }
+    return;
   }
+  // The new art fades in rising from the foot (upright) or from the left
+  // (wide), over the old, and the text follows it.
+  const CGAffineTransform from = vertical ? CGAffineTransformMakeTranslation(0, 28)
+                                          : CGAffineTransformMakeTranslation(-28, 0);
+  art_layer.alpha = 0;
+  art_layer.transform = from;
+  text_layer.alpha = 0;
+  text_layer.transform = CGAffineTransformMakeTranslation(0, 10);
+  [UIView animateWithDuration:0.38
+      delay:0
+      options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
+      animations:^{
+        art_layer.alpha = 1;
+        art_layer.transform = CGAffineTransformIdentity;
+      }
+      completion:^(__unused BOOL finished) {
+        for (UIView* view in old_views) {
+          [view removeFromSuperview];
+        }
+      }];
+  [UIView animateWithDuration:0.28
+                        delay:0.1
+                      options:UIViewAnimationOptionCurveEaseOut |
+                              UIViewAnimationOptionAllowUserInteraction
+                   animations:^{
+                     text_layer.alpha = 1;
+                     text_layer.transform = CGAffineTransformIdentity;
+                   }
+                   completion:nil];
+}
+
+// ---------------------------------------------------------------------------
+// Motion.
+// ---------------------------------------------------------------------------
+- (void)playEntrance {
+  if (!body_) {
+    return;
+  }
+  // The header and footer fade up; the games slide in from the right one
+  // after another and settle, slightly larger at first.
+  for (UIView* view in @[ header_, footer_ ]) {
+    view.alpha = 0;
+  }
+  [UIView animateWithDuration:0.3
+                   animations:^{
+                     header_.alpha = 1;
+                     footer_.alpha = 1;
+                   }];
+  NSMutableArray<UIView*>* views = [NSMutableArray array];
+  if (hero_) {
+    [views addObject:hero_];
+  }
+  [views addObjectsFromArray:card_views_.count ? card_views_ : grid_views_];
+  const CGRect visible = [body_ convertRect:body_.bounds toView:nil];
+  NSInteger order = 0;
+  for (UIView* view in views) {
+    const CGRect frame = [view.superview convertRect:view.frame toView:nil];
+    if (!CGRectIntersectsRect(frame, CGRectInset(visible, -40, -40))) {
+      continue;
+    }
+    const CGFloat target_alpha = view.alpha;
+    view.alpha = 0;
+    view.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(1.06, 1.06),
+                                             CGAffineTransformMakeTranslation(70, 0));
+    [UIView animateWithDuration:0.5
+                          delay:0.08 + std::min<NSInteger>(order, 12) * 0.035
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+                       view.alpha = target_alpha;
+                       view.transform = CGAffineTransformIdentity;
+                     }
+                     completion:nil];
+    ++order;
+  }
+}
+
+- (void)pressFocusedGameWithCompletion:(void (^)(void))completion {
+  void (^done)(void) = [[completion copy] autorelease];
+  UIView* view = nil;
+  if (focus_ >= 0 && focus_ < NSInteger(card_views_.count)) {
+    view = card_views_[focus_];
+  } else if (focus_ >= 0 && focus_ < NSInteger(grid_views_.count)) {
+    view = grid_views_[focus_];
+  }
+  if (!view || pressing_) {
+    if (done && !pressing_) {
+      done();
+    }
+    return;
+  }
+  pressing_ = YES;
+  [UIView animateWithDuration:0.09
+      delay:0
+      options:UIViewAnimationOptionCurveEaseIn
+      animations:^{
+        view.transform = CGAffineTransformMakeScale(0.93, 0.93);
+      }
+      completion:^(__unused BOOL finished) {
+        [UIView animateWithDuration:0.16
+            delay:0
+            usingSpringWithDamping:0.6
+            initialSpringVelocity:0
+            options:0
+            animations:^{
+              view.transform = CGAffineTransformIdentity;
+            }
+            completion:^(__unused BOOL finished_back) {
+              pressing_ = NO;
+              if (done) {
+                done();
+              }
+            }];
+      }];
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +1159,7 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   }
   [self playSound:XeniaPromptSoundNavigate];
   self.layout = layout;
+  [self playEntrance];
   void (^handler)(XeniaConsoleLibraryLayout) = [[_onLayout retain] autorelease];
   if (handler) {
     handler(layout);
@@ -768,15 +1177,18 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
                       actions:(const xe::ui::apple::ControllerActionSet&)actions {
   const uint16_t pressed = state.gamepad.buttons & ~prev_buttons_;
   prev_buttons_ = state.gamepad.buttons;
+  if (pressing_) {
+    return;
+  }
   const BOOL shelf = self.layout == XeniaConsoleLibraryLayoutShelf;
   if (actions.navigate_left) {
     [self setFocusIndex:focus_ - 1 animated:YES];
   } else if (actions.navigate_right) {
     [self setFocusIndex:focus_ + 1 animated:YES];
   } else if (shelf && actions.navigate_up) {
-    [self setFocusIndex:focus_ - kShelfColumns animated:YES];
+    [self setFocusIndex:focus_ - columns_ animated:YES];
   } else if (shelf && actions.navigate_down) {
-    [self setFocusIndex:focus_ + kShelfColumns animated:YES];
+    [self setFocusIndex:focus_ + columns_ animated:YES];
   }
   if (actions.section_prev) {
     [self switchLayoutTo:XeniaConsoleLibraryLayoutCards];
@@ -796,6 +1208,129 @@ UIView* MakeCover(XeniaConsoleLibraryGame* game) {
   } else if (pressed & xe::hid::X_INPUT_GAMEPAD_BACK) {
     [self run:_onSettings];
   }
+}
+
+@end
+
+// ---------------------------------------------------------------------------
+// The launch curtain.
+// ---------------------------------------------------------------------------
+@implementation XeniaGameLaunchCurtain
+
++ (instancetype)curtainInView:(UIView*)host {
+  XeniaGameLaunchCurtain* curtain =
+      [[[XeniaGameLaunchCurtain alloc] initWithFrame:host.bounds] autorelease];
+  curtain.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  curtain.backgroundColor = [UIColor clearColor];
+  // Holds the touches while the game starts.
+  curtain.userInteractionEnabled = YES;
+  [host addSubview:curtain];
+  return curtain;
+}
+
+- (void)fadeToBlackWithCompletion:(void (^)(void))completion {
+  void (^done)(void) = [[completion copy] autorelease];
+  self.backgroundColor = [UIColor blackColor];
+  self.alpha = 0;
+  // The dashboard's launch: everything dims to black over most of a second.
+  [UIView animateWithDuration:0.75
+      delay:0.05
+      options:UIViewAnimationOptionCurveEaseIn
+      animations:^{
+        self.alpha = 1;
+      }
+      completion:^(__unused BOOL finished) {
+        if (done) {
+          done();
+        }
+      }];
+}
+
+- (void)revealArt:(UIImage*)art
+            title:(NSString*)title
+         vertical:(BOOL)vertical
+       completion:(void (^)(void))completion {
+  void (^done)(void) = [[completion copy] autorelease];
+  self.alpha = 1;
+  UIView* stage = [[[UIView alloc] initWithFrame:self.bounds] autorelease];
+  stage.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  stage.backgroundColor = [UIColor blackColor];
+  if (art) {
+    UIImageView* image = [[[UIImageView alloc] initWithImage:art] autorelease];
+    image.frame = stage.bounds;
+    image.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    // A wide piece of art fills the screen; a cover shows whole.
+    image.contentMode = art.size.width >= art.size.height ? UIViewContentModeScaleAspectFill
+                                                          : UIViewContentModeScaleAspectFit;
+    image.clipsToBounds = YES;
+    [stage addSubview:image];
+  } else if (title.length) {
+    UILabel* label = MakeLabel(title, RoundedFont(28, UIFontWeightBold), 0xFFFFFF);
+    label.textAlignment = NSTextAlignmentCenter;
+    WrapByWord(label, 3);
+    label.frame = CGRectInset(stage.bounds, 40, 40);
+    label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [stage addSubview:label];
+  }
+  [self addSubview:stage];
+
+  // A soft edge sweeps across: the library fades away from the bottom (from
+  // the left when wide) and the art takes its place.
+  const CGSize size = self.bounds.size;
+  CAGradientLayer* mask = [CAGradientLayer layer];
+  CGPoint from;
+  CGPoint to;
+  if (vertical) {
+    mask.bounds = CGRectMake(0, 0, size.width, size.height * 2);
+    mask.anchorPoint = CGPointMake(0, 0);
+    mask.colors = @[ (id)[UIColor clearColor].CGColor, (id)[UIColor blackColor].CGColor,
+                     (id)[UIColor blackColor].CGColor ];
+    mask.locations = @[ @0, @0.25, @1 ];
+    mask.startPoint = CGPointMake(0.5, 0);
+    mask.endPoint = CGPointMake(0.5, 1);
+    from = CGPointMake(0, size.height);
+    to = CGPointMake(0, -size.height * 0.5);
+  } else {
+    mask.bounds = CGRectMake(0, 0, size.width * 2, size.height);
+    mask.anchorPoint = CGPointMake(0, 0);
+    mask.colors = @[ (id)[UIColor blackColor].CGColor, (id)[UIColor blackColor].CGColor,
+                     (id)[UIColor clearColor].CGColor ];
+    mask.locations = @[ @0, @0.75, @1 ];
+    mask.startPoint = CGPointMake(0, 0.5);
+    mask.endPoint = CGPointMake(1, 0.5);
+    from = CGPointMake(-size.width * 2, 0);
+    to = CGPointMake(-size.width * 0.5, 0);
+  }
+  mask.position = to;
+  stage.layer.mask = mask;
+  [CATransaction begin];
+  [CATransaction setCompletionBlock:^{
+    // Done sweeping: no mask, so a rotation keeps the art whole.
+    stage.layer.mask = nil;
+    if (done) {
+      done();
+    }
+  }];
+  CABasicAnimation* sweep = [CABasicAnimation animationWithKeyPath:@"position"];
+  sweep.fromValue = [NSValue valueWithCGPoint:from];
+  sweep.toValue = [NSValue valueWithCGPoint:to];
+  sweep.duration = 0.7;
+  sweep.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+  [mask addAnimation:sweep forKey:@"sweep"];
+  [CATransaction commit];
+}
+
+- (void)liftAfter:(NSTimeInterval)delay {
+  [self.superview bringSubviewToFront:self];
+  [UIView animateWithDuration:0.5
+      delay:std::max<NSTimeInterval>(delay, 0)
+      options:UIViewAnimationOptionCurveEaseInOut
+      animations:^{
+        self.alpha = 0;
+      }
+      completion:^(__unused BOOL finished) {
+        [self removeFromSuperview];
+      }];
 }
 
 @end

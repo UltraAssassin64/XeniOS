@@ -32,7 +32,14 @@ constexpr NSInteger kLegendStart = 31003;
 constexpr NSInteger kLegendBack = 31004;
 constexpr NSInteger kTabBase = 32000;
 
-enum ScreenTransition { kTransitionNone = 0, kTransitionPush, kTransitionPop };
+enum ScreenTransition {
+  kTransitionNone = 0,
+  kTransitionPush,
+  kTransitionPop,
+  // LB/RB: the page beside, as the Guide's blades turn.
+  kTransitionTabNext,
+  kTransitionTabPrev,
+};
 
 // Art for a row or a card: the image, else a tile with the initials.
 UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat size,
@@ -167,6 +174,11 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
   NSUInteger generation_;
   NSUInteger message_generation_;
   uint16_t prev_buttons_;
+  // The height of the shown page's title, above its body.
+  CGFloat header_height_;
+  // Set while a tab change runs onTab, so the page it puts in place turns in
+  // from that side.
+  NSInteger pending_tab_step_;
 }
 
 @synthesize active = active_;
@@ -275,7 +287,11 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
   } else {
     [pages_ addObject:page];
   }
-  [self buildWithTransition:kTransitionNone];
+  const NSInteger tab_step = pending_tab_step_;
+  pending_tab_step_ = 0;
+  [self buildWithTransition:!active_ || tab_step == 0
+                                ? kTransitionNone
+                                : (tab_step > 0 ? kTransitionTabNext : kTransitionTabPrev)];
 }
 
 // Puts the shown page's reload in its place, keeping the focus.
@@ -352,37 +368,37 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
   [panel_ addSubview:content];
 
   if (!active_) {
-    // Open: the panel grows from 84% while it fades in, as the prompts do.
+    // Open, as the 360's Guide does: the screen dims, an empty panel grows
+    // out of the middle, then its title and legend appear and the page
+    // slides in from the left.
     active_ = YES;
     self.hidden = NO;
     [self.superview bringSubviewToFront:self];
     [old removeFromSuperview];
     [old release];
     [self playSound:XeniaPromptSoundOpen];
-    input_locked_until_ = CACurrentMediaTime() + 0.25;
+    input_locked_until_ = CACurrentMediaTime() + 0.4;
     panel_.transform = CGAffineTransformIdentity;
     panel_.bounds = CGRectMake(0, 0, size.width, size.height);
     panel_.center = [self panelCenter];
-    panel_.alpha = 0;
+    panel_.alpha = 0.4;
     backdrop_.alpha = 0;
-    content.alpha = 0;
-    panel_.transform = CGAffineTransformMakeScale(0.84, 0.84);
-    [UIView animateWithDuration:0.26
+    panel_.transform = CGAffineTransformMakeScale(0.55, 0.55);
+    [self stageContent:content chromeDelay:0.3 bodyDelay:0.38 bodyShift:-28];
+    [UIView animateWithDuration:0.16
                           delay:0
-         usingSpringWithDamping:0.9
-          initialSpringVelocity:0
-                        options:UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{
-                       panel_.alpha = 1;
-                       backdrop_.alpha = 1;
-                       panel_.transform = CGAffineTransformIdentity;
-                     }
-                     completion:nil];
-    [UIView animateWithDuration:0.22
-                          delay:0.12
                         options:UIViewAnimationOptionCurveEaseOut
                      animations:^{
-                       content.alpha = 1;
+                       backdrop_.alpha = 1;
+                     }
+                     completion:nil];
+    [UIView animateWithDuration:0.28
+                          delay:0.04
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+                       panel_.alpha = 1;
+                       panel_.transform = CGAffineTransformIdentity;
                      }
                      completion:nil];
     [self notifyFocus];
@@ -397,40 +413,115 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
     return;
   }
 
-  // Next or previous page: the panel resizes in place, the old page slides
-  // out and the new one slides in from the side it's going to.
-  input_locked_until_ = CACurrentMediaTime() + 0.22;
-  const CGFloat shift = transition == kTransitionPush ? 36 : -36;
-  content.alpha = 0;
-  content.transform = CGAffineTransformMakeTranslation(shift, 0);
-  [UIView animateWithDuration:0.14
+  if (transition == kTransitionTabNext || transition == kTransitionTabPrev) {
+    // A tab: the title and legend stay; the old page slides away and the
+    // next one slides in from the side it's on.
+    input_locked_until_ = CACurrentMediaTime() + 0.18;
+    const CGFloat shift = transition == kTransitionTabNext ? 44 : -44;
+    [content.superview insertSubview:content belowSubview:old];
+    for (UIView* view in content.subviews) {
+      if ([self isChrome:view in:content]) {
+        continue;
+      }
+      view.alpha = 0;
+      view.transform = CGAffineTransformMakeTranslation(shift, 0);
+      [UIView animateWithDuration:0.24
+                            delay:0.06
+                          options:UIViewAnimationOptionCurveEaseOut |
+                                  UIViewAnimationOptionAllowUserInteraction
+                       animations:^{
+                         view.alpha = 1;
+                         view.transform = CGAffineTransformIdentity;
+                       }
+                       completion:nil];
+    }
+    for (UIView* view in old.subviews) {
+      if ([self isChrome:view in:old]) {
+        view.hidden = YES;
+        continue;
+      }
+      [UIView animateWithDuration:0.12
+                            delay:0
+                          options:UIViewAnimationOptionCurveEaseIn
+                       animations:^{
+                         view.alpha = 0;
+                         view.transform = CGAffineTransformMakeTranslation(-shift, 0);
+                       }
+                       completion:nil];
+    }
+    [UIView animateWithDuration:0.24
+        delay:0
+        options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState
+        animations:^{
+          panel_.bounds = CGRectMake(0, 0, size.width, size.height);
+          panel_.center = [self panelCenter];
+        }
+        completion:^(__unused BOOL finished) {
+          [old removeFromSuperview];
+        }];
+    [old release];
+    [self notifyFocus];
+    return;
+  }
+
+  // Next or previous page: the old page clears, the panel takes its new
+  // size while empty, and the new page appears in it as on opening.
+  input_locked_until_ = CACurrentMediaTime() + 0.3;
+  [UIView animateWithDuration:0.1
+      delay:0
+      options:UIViewAnimationOptionCurveEaseIn
       animations:^{
         old.alpha = 0;
-        old.transform = CGAffineTransformMakeTranslation(-shift, 0);
       }
       completion:^(__unused BOOL finished) {
         [old removeFromSuperview];
       }];
-  [UIView animateWithDuration:0.3
-                        delay:0
-       usingSpringWithDamping:0.88
-        initialSpringVelocity:0
-                      options:UIViewAnimationOptionBeginFromCurrentState
+  [UIView animateWithDuration:0.26
+                        delay:0.04
+                      options:UIViewAnimationOptionCurveEaseInOut |
+                              UIViewAnimationOptionBeginFromCurrentState
                    animations:^{
                      panel_.bounds = CGRectMake(0, 0, size.width, size.height);
                      panel_.center = [self panelCenter];
                    }
                    completion:nil];
-  [UIView animateWithDuration:0.24
-                        delay:0.08
-                      options:UIViewAnimationOptionCurveEaseOut
-                   animations:^{
-                     content.alpha = 1;
-                     content.transform = CGAffineTransformIdentity;
-                   }
-                   completion:nil];
+  [self stageContent:content
+         chromeDelay:0.18
+           bodyDelay:0.24
+           bodyShift:transition == kTransitionPush ? -22 : 22];
   [old release];
   [self notifyFocus];
+}
+
+// The page's title and its footer, as against its body (tabs, list, card).
+- (BOOL)isChrome:(UIView*)view in:(UIView*)content {
+  return CGRectGetMaxY(view.frame) <= header_height_ + 0.5 ||
+         CGRectGetMinY(view.frame) >= content.bounds.size.height - 44.5;
+}
+
+// Shows a page in two steps: the title and legend fade in, then the body
+// slides in by |shift| and fades in.
+- (void)stageContent:(UIView*)content
+         chromeDelay:(NSTimeInterval)chrome_delay
+           bodyDelay:(NSTimeInterval)body_delay
+           bodyShift:(CGFloat)shift {
+  content.alpha = 1;
+  for (UIView* view in content.subviews) {
+    const BOOL chrome = [self isChrome:view in:content];
+    view.alpha = 0;
+    if (!chrome) {
+      view.transform = CGAffineTransformMakeTranslation(shift, 0);
+    }
+    [UIView animateWithDuration:chrome ? 0.18 : 0.26
+                          delay:chrome ? chrome_delay : body_delay
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+                       view.alpha = 1;
+                       view.transform = CGAffineTransformIdentity;
+                     }
+                     completion:nil];
+  }
 }
 
 - (void)dismissWithCompletion:(void (^)(void))completion {
@@ -444,13 +535,22 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
   dismissing_ = YES;
   [self playSound:XeniaPromptSoundClose];
   const NSUInteger generation = generation_;
-  [UIView animateWithDuration:0.18
-      delay:0
+  // The page clears first, then the empty panel shrinks back into the
+  // middle as the screen brightens.
+  [UIView animateWithDuration:0.1
+                        delay:0
+                      options:UIViewAnimationOptionCurveEaseIn
+                   animations:^{
+                     content_.alpha = 0;
+                   }
+                   completion:nil];
+  [UIView animateWithDuration:0.2
+      delay:0.08
       options:UIViewAnimationOptionCurveEaseIn
       animations:^{
         panel_.alpha = 0;
         backdrop_.alpha = 0;
-        panel_.transform = CGAffineTransformMakeScale(0.92, 0.92);
+        panel_.transform = CGAffineTransformMakeScale(0.6, 0.6);
       }
       completion:^(__unused BOOL finished) {
         dismissing_ = NO;
@@ -701,6 +801,7 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
 
   // Header.
   const CGFloat header_height = page.subtitle.length ? 64 : 52;
+  header_height_ = header_height;
   UILabel* title = MakeLabel(page.title, RoundedFont(22, UIFontWeightBold), p.text);
   title.lineBreakMode = NSLineBreakByTruncatingTail;
   if (page.subtitle.length) {
@@ -956,7 +1057,9 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
   const NSInteger next = (page.tab + step + count) % count;
   [self playSound:XeniaPromptSoundNavigate];
   void (^handler)(NSInteger) = [[page.onTab retain] autorelease];
+  pending_tab_step_ = step;
   handler(next);
+  pending_tab_step_ = 0;
 }
 
 - (void)runRowAction:(void (^)(NSInteger))action {
@@ -1021,7 +1124,9 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
   if (index != page.tab && page.onTab) {
     [self playSound:XeniaPromptSoundNavigate];
     void (^handler)(NSInteger) = [[page.onTab retain] autorelease];
+    pending_tab_step_ = index > page.tab ? 1 : -1;
     handler(index);
+    pending_tab_step_ = 0;
   }
 }
 

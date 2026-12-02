@@ -4129,6 +4129,26 @@ Changes:
 
 ## Build 1 overhaul: profiles, achievements, patches, Live, Console theme (owner's go, 2026-12-02)
 
+- Third pass (owner's review, 2026-12-02): the Guide opens like the 360's
+  (dim, an empty panel grows from the middle, title and legend fade in, the
+  page slides in), tabs turn like its blades, pages change while the panel is
+  empty, and it closes by clearing then shrinking. The library takes cues
+  from the Metro dashboard's My Games: game cases with box art (the native
+  library's covers), compatibility badges styled as on native at the end of
+  the title line, an entrance slide, gliding moves, a dip on A. Shelf: the
+  focused game's wide art (x360db background, else the cover) above the grid
+  when upright (three covers across) or beside it when wide, fading in from
+  the foot or the left, with title, details, Play and Game Options over its
+  foot; text wraps by word. Launch: `ios_launch_animation` xbox360 (fade to
+  black, default), art (the library sweeps away to the art, kept for
+  `ios_game_art_delay_ms`) or off. Backgrounds: `ios_library_background`
+  off/single/layout/orientation with bg_* files in Documents/ui/backgrounds
+  (crop or fit per file, dim slider); bundled defaults can go in the app
+  bundle's ui_backgrounds folder. Sounds moved to Documents/ui/sounds.
+  Settings: the UI and theme options moved to their own page, Settings > UI &
+  Theme (owner's pick), grouped Theme, Library, Library Background, Game
+  Launch, Prompts & Keyboard, Sounds, Pop-Ups & Menus.
+
 - Plan and mockups: plan doc "Profile overhaul and XeniOS Guide: design",
   canvas page "Profiles & Guide". Owner's decisions: Live per profile, the
   .xeniosprofile format, patch download from GitHub, import stays out of the

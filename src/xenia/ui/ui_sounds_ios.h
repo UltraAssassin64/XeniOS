@@ -10,8 +10,9 @@
 #ifndef XENIA_UI_UI_SOUNDS_IOS_H_
 #define XENIA_UI_UI_SOUNDS_IOS_H_
 
-// Sounds for the Xbox-style prompts (Settings > UI Sounds), kept in
-// Documents/ui_sounds, which the Files app shows under XeniOS:
+// Sounds for the Xbox-style prompts (Settings > UI & Theme > Sounds), kept in
+// Documents/ui/sounds, which the Files app shows under XeniOS (sounds in the
+// older Documents/ui_sounds move there on first use):
 //
 //   open.wav      a prompt opens
 //   navigate.wav  the focus moves
@@ -53,7 +54,7 @@ enum class UISound : int {
 // "open", "navigate", "input", "close", "keyboard".
 const char* UISoundName(UISound sound);
 
-// Documents/ui_sounds (not created).
+// Documents/ui/sounds (not created).
 std::filesystem::path UISoundsDirectory();
 
 // Plays a sound (the next variant of it) unless sounds are off, audio is
