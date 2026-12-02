@@ -4069,6 +4069,39 @@ Checks run here: clang `-fsyntax-only` on every changed .cc (Linux path, and
 the Apple path with stub os/lock.h, TargetConditionals.h and mach_time.h);
 clang-format 21 adds no new warnings.
 
+## Slowdown build B (owner's logs of build 9721, 2026-12-02)
+
+Plan doc: https://claude.ai/artifact/6AD347vv8nVx5np8DoSc3Y. Build A is PR #5.
+
+Findings from 9721:
+- GTA IV: the drop to 15-18 FPS lines up with the first thermal step (0 to
+  1). The GPU is 110-122% busy and the same passes take ~1.55x longer after
+  it, so the GPU clock was lowered; the voice line only coincides with it.
+- Black Ops: CPU-bound, its "Backend" thread 94-98% with the GPU ~50%.
+- Thread priorities: KeSetBasePriorityThread took its increment as an
+  absolute priority, so Black Ops' "Sound Mix" (and most GTA IV threads)
+  ended at guest priority 0-2, the lowest host band (Darwin 15, the
+  efficiency cores' background band). Under throttling those starve first,
+  which is the audio stutter the owner hears.
+
+Changes:
+- `accurate_base_priority` (Kernel, default on): XeniOS 0761cac73's
+  increment-over-class-base semantics, including saturation (|inc| >= 16).
+  Off restores the old behaviour.
+- `apu_worker_interactive_qos` (APU, default on, Apple only): the Audio Worker
+  host thread, which calls the game's audio callback, runs at
+  user-interactive QoS.
+- SPIR-V/MSL path pipeline binary archive, gated by the existing
+  `metal_pipeline_binary_archive` (before this it did nothing on iOS): per
+  title `pipelines.<os version>.binarchive` next to the metallib cache.
+  Lookups use FailOnBinaryArchiveMiss; a miss compiles as before and then is
+  added. Saved when 32+ pipelines are new and the compile queue is empty,
+  and at shutdown, through a temp file and rename. Archives from other OS
+  versions are deleted. The log prints loaded/created and, per save, how many
+  pipelines were looked up versus compiled.
+- Not done: keeping the render pass open when a draw adds a colour target to
+  a depth-only pass (riskier; waits for logs with this build).
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

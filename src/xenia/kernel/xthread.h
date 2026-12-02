@@ -464,7 +464,13 @@ class XThread : public XObject, public cpu::Thread {
 
   int32_t priority() const { return priority_; }
   int32_t QueryPriority();
+  // KeQueryBasePriorityThread: the base priority as a signed increment relative
+  // to the priority-class base, NOT the absolute priority.
+  int32_t QueryBasePriority();
   void SetPriority(int32_t increment);
+  // KeSetBasePriorityThread: |increment| is a signed offset from the priority-
+  // class base, not an absolute priority. Returns the previous increment.
+  int32_t SetBasePriority(int32_t increment);
 
   // Called periodically (~20ms) by KernelState's timestamp timer to simulate
   // the Xenon scheduler's quantum-based priority decay for non-real-time

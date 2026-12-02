@@ -36,6 +36,12 @@
 DEFINE_bool(ignore_thread_priorities, false,
             "Ignores game-specified thread priorities.", "Kernel");
 UPDATE_from_bool(ignore_thread_priorities, 2026, 4, 9, 12, true);
+DEFINE_bool(accurate_base_priority, true,
+            "Treat KeSetBasePriorityThread's argument as an increment over the "
+            "thread's class base, as the console kernel does. When off, the "
+            "increment is used as the absolute priority (older behaviour, "
+            "which put threads like audio mixers in the lowest host band).",
+            "Kernel");
 DEFINE_bool(ignore_thread_affinities, true,
             "Ignores game-specified thread affinities.", "Kernel");
 #if XE_PLATFORM_IOS
@@ -906,6 +912,73 @@ void XThread::SetPriority(int32_t increment) {
   if (!cvars::ignore_thread_priorities && thread_) {
     thread_->set_priority(GuestPriorityToHost(clamped));
   }
+}
+
+int32_t XThread::QueryBasePriority() {
+  // KiQueryBasePriorityThread, the increment being base minus class base, or
+  // +/-16 when the base is saturated (XeniOS 0761cac73).
+  auto* kt = guest_object<X_KTHREAD>();
+  int8_t sat = static_cast<int8_t>(kt->saturation_increment);
+  if (sat) {
+    return 16 * sat;
+  }
+  return int32_t(kt->base_priority) - int32_t(kt->base_priority_copy);
+}
+
+int32_t XThread::SetBasePriority(int32_t increment) {
+  // Ported from XeniOS 0761cac73 (decompiled xeKeSetBasePriorityThread). The
+  // base becomes class_base + increment clamped to [process class, max
+  // dynamic] and the current priority shifts by the same delta, an |increment|
+  // of 16 or more saturating it to the new base. Before, the increment was
+  // taken as the absolute priority, so a thread raised by +2 (Win32 HIGHEST,
+  // as Black Ops' Sound Mix) got priority 2, the lowest host band.
+  auto* kt = guest_object<X_KTHREAD>();
+  int class_base = kt->base_priority_copy;
+  int cur_base = kt->base_priority;
+  int32_t result = cur_base - class_base;  // previous increment
+  int8_t sat = static_cast<int8_t>(kt->saturation_increment);
+  if (sat) {
+    result = 16 * sat;
+  }
+  kt->saturation_increment = 0;
+  int abs_inc = increment < 0 ? -increment : increment;
+  if (abs_inc >= 16) {
+    kt->saturation_increment = increment <= 0 ? uint8_t(0xFF) : uint8_t(1);
+  }
+  int max_dyn = kt->max_dynamic_priority;
+  int new_base = class_base + increment;
+  if (new_base <= max_dyn) {
+    if (new_base < kt->process_priority_class) {
+      new_base = kt->process_priority_class;
+    }
+  } else {
+    new_base = max_dyn;
+  }
+  int new_cur;
+  if (kt->saturation_increment) {
+    new_cur = new_base;
+  } else {
+    new_cur = priority_ - kt->priority_decrement - cur_base + new_base;
+    if (new_cur > max_dyn) {
+      new_cur = max_dyn;
+    }
+  }
+  if (new_cur < 0) {
+    new_cur = 0;
+  }
+  kt->base_priority = static_cast<uint8_t>(new_base);
+  base_priority_ = new_base;
+  kt->priority_decrement = 0;
+  boost_amount_ = 0;
+  if (new_cur != priority_) {
+    priority_ = new_cur;
+    kt->priority = static_cast<uint8_t>(new_cur);
+    quantum_start_ms_ = Clock::QueryHostUptimeMillis();
+    if (!cvars::ignore_thread_priorities && thread_) {
+      thread_->set_priority(GuestPriorityToHost(new_cur));
+    }
+  }
+  return result;
 }
 
 void XThread::CheckQuantumAndDecay() {

@@ -208,6 +208,15 @@ class MetalCommandProcessor : public CommandProcessor {
   bool EnsureSpirvUniformBuffer();
   bool EnsureSpirvUniformBufferCapacity();
   void ScheduleSpirvUniformBufferRelease(MTL::CommandBuffer* command_buffer);
+  // SPIR-V path pipeline binary archive: compiled render pipelines are kept
+  // in an MTLBinaryArchive per title, so a later launch looks them up instead
+  // of compiling them again.
+  void InitializeMslPipelineArchive(const std::filesystem::path& title_root);
+  // Saves the archive when it has new pipelines. Unless force, only when at
+  // least kMslPipelineArchiveSaveBatch were added since the last save.
+  void SaveMslPipelineArchive(bool force);
+  void ShutdownMslPipelineArchive();
+  static constexpr uint32_t kMslPipelineArchiveSaveBatch = 32;
 #endif  // !METAL_SHADER_CONVERTER_AVAILABLE
   bool AcquireSpirvArgumentBufferSlice(uint32_t bytes, uint32_t alignment,
                                        MTL::Buffer** buffer_out,
@@ -831,6 +840,13 @@ class MetalCommandProcessor : public CommandProcessor {
   std::mutex spirv_uniforms_mutex_;
   dispatch_semaphore_t spirv_uniforms_available_semaphore_ = nullptr;
   bool spirv_uniforms_pool_initialized_ = false;
+  // Guarded by msl_pipeline_archive_mutex_.
+  std::mutex msl_pipeline_archive_mutex_;
+  MTL::BinaryArchive* msl_pipeline_archive_ = nullptr;
+  std::filesystem::path msl_pipeline_archive_path_;
+  uint32_t msl_pipeline_archive_unsaved_ = 0;
+  uint64_t msl_pipeline_archive_hits_ = 0;
+  uint64_t msl_pipeline_archive_misses_ = 0;
 #endif  // !METAL_SHADER_CONVERTER_AVAILABLE
   std::vector<std::shared_ptr<SpirvArgumentBufferPage>> spirv_argbuf_pool_;
   std::vector<std::shared_ptr<SpirvArgumentBufferPage>>
