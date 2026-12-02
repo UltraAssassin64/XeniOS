@@ -31,6 +31,23 @@ std::vector<uint8_t> ReadAllBytes(const std::filesystem::path& path) {
   return data;
 }
 
+std::string ReadAllText(const std::filesystem::path& path) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) {
+    return {};
+  }
+  const std::streamoff size = f.tellg();
+  if (size <= 0) {
+    return {};
+  }
+  std::string data(static_cast<size_t>(size), '\0');
+  f.seekg(0);
+  if (!f.read(data.data(), data.size())) {
+    return {};
+  }
+  return data;
+}
+
 bool WriteAllBytes(const std::filesystem::path& path,
                    std::span<const uint8_t> data) {
   std::ofstream f(path, std::ios::binary | std::ios::trunc);

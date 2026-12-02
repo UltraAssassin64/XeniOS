@@ -33,6 +33,9 @@
 #include "xenia/config.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/emulator.h"
+#include "xenia/patcher/patch_db.h"
+#include "xenia/patcher/patch_file_editor.h"
+#include "xenia/ui/ui_sounds_ios.h"
 #include "xenia/ui/shader_cache_paths_ios.h"
 #include "xenia/ui/window.h"
 #include "xenia/ui/window_ios.h"
@@ -167,7 +170,125 @@ class EmulatorAppIOS final : public xe::ui::WindowedApp {
     EmulatorAppIOS* app_;
   };
   ProfileService profile_service_{this};
+
+  // The game patch database and each game's switches.
+  class PatchService final : public ui::IOSPatchService {
+   public:
+    std::vector<ui::IOSPatchFile> ListPatches(uint32_t title_id) override;
+    bool SetPatchEnabled(uint32_t title_id, const std::string& filename, size_t index,
+                         bool enabled) override;
+    size_t InstallPatchDatabase(const std::vector<uint8_t>& zip, std::string* message) override;
+    std::string DatabaseDescription() override;
+
+    // Where this device's patch files are (the emulator's), and where the
+    // downloaded database goes.
+    std::filesystem::path local_dir;
+    std::filesystem::path database_dir;
+    // The game-patches copy built into the app.
+    std::filesystem::path builtin_dir;
+    void UseDirectories() const {
+      patcher::SetBundledPatchDirectories({builtin_dir, database_dir});
+    }
+  };
+  PatchService patch_service_;
 };
+
+std::vector<ui::IOSPatchFile> EmulatorAppIOS::PatchService::ListPatches(uint32_t title_id) {
+  std::vector<ui::IOSPatchFile> files;
+  for (const auto& source : patcher::EnumeratePatchesForTitle(local_dir, title_id)) {
+    ui::IOSPatchFile file;
+    file.filename = source.filename;
+    file.name = patcher::PatchDisplayName(source);
+    for (const auto& info : source.entry.patch_info) {
+      ui::IOSPatchFile::Patch patch;
+      patch.name = info.patch_name;
+      patch.description = info.patch_desc;
+      patch.author = info.patch_author;
+      patch.enabled = info.is_enabled;
+      file.patches.push_back(std::move(patch));
+    }
+    files.push_back(std::move(file));
+  }
+  return files;
+}
+
+bool EmulatorAppIOS::PatchService::SetPatchEnabled(uint32_t title_id, const std::string& filename,
+                                                   size_t index, bool enabled) {
+  for (const auto& source : patcher::EnumeratePatchesForTitle(local_dir, title_id)) {
+    if (source.filename != filename) {
+      continue;
+    }
+    // The merged file goes to this device's copy, which keeps its switches
+    // when the database changes.
+    std::error_code ec;
+    std::filesystem::create_directories(local_dir, ec);
+    patcher::PatchFileEditor editor(source.toml_content, local_dir / xe::to_path(filename));
+    return index < editor.patches().size() && editor.SetEnabled(index, enabled);
+  }
+  return false;
+}
+
+size_t EmulatorAppIOS::PatchService::InstallPatchDatabase(const std::vector<uint8_t>& zip,
+                                                          std::string* message) {
+  // game-patches-main/patches/<title> - <name>.patch.toml
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
+  const bool read = ui::ios::ReadZipFiles(
+      zip,
+      [](const std::string& name) {
+        const size_t slash = name.rfind('/');
+        const std::string folder = slash == std::string::npos ? "" : name.substr(0, slash);
+        return name.ends_with(".patch.toml") &&
+               (folder == "patches" || folder.ends_with("/patches"));
+      },
+      &files);
+  if (!read || files.empty()) {
+    *message = "The download wasn't a patch database.";
+    return 0;
+  }
+  const std::filesystem::path staging = database_dir.string() + ".new";
+  std::error_code ec;
+  std::filesystem::remove_all(staging, ec);
+  std::filesystem::create_directories(staging, ec);
+  for (const auto& [name, data] : files) {
+    const std::string leaf = name.substr(name.rfind('/') + 1);
+    if (leaf.empty() || leaf.find("..") != std::string::npos ||
+        !xe::filesystem::WriteAllBytes(staging / xe::to_path(leaf), data)) {
+      std::filesystem::remove_all(staging, ec);
+      *message = "The patch database couldn't be saved.";
+      return 0;
+    }
+  }
+  std::filesystem::remove_all(database_dir, ec);
+  std::filesystem::rename(staging, database_dir, ec);
+  if (ec) {
+    std::filesystem::remove_all(staging, ec);
+    *message = "The patch database couldn't be saved.";
+    return 0;
+  }
+  UseDirectories();
+  *message = fmt::format("{} patch files. They apply the next time a game starts.", files.size());
+  return files.size();
+}
+
+std::string EmulatorAppIOS::PatchService::DatabaseDescription() {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(database_dir, ec)) {
+    return "Built into the app";
+  }
+  @autoreleasepool {
+    NSDictionary* attributes = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:[NSString stringWithUTF8String:xe::path_to_utf8(database_dir).c_str()]
+                         error:nil];
+    NSDate* date = attributes.fileModificationDate;
+    if (!date) {
+      return "Downloaded";
+    }
+    NSString* when = [NSDateFormatter localizedStringFromDate:date
+                                                    dateStyle:NSDateFormatterMediumStyle
+                                                    timeStyle:NSDateFormatterShortStyle];
+    return std::string("Downloaded ") + when.UTF8String;
+  }
+}
 
 kernel::xam::ProfileManager* EmulatorAppIOS::ProfileService::manager() const {
   if (!app_->EnsureProfileServicesReady()) {
@@ -536,6 +657,15 @@ bool EmulatorAppIOS::OnInitialize() {
   // Create the emulator instance.
   emulator_ =
       std::make_unique<Emulator>("", storage_root, content_root, cache_root);
+  patch_service_.local_dir = storage_root / "patches";
+  patch_service_.database_dir = storage_root / "game-patches";
+  @autoreleasepool {
+    NSString* resources = [NSBundle mainBundle].resourcePath;
+    if (resources) {
+      patch_service_.builtin_dir = std::filesystem::path(resources.UTF8String) / "patches";
+    }
+  }
+  patch_service_.UseDirectories();
   emulator_->set_shader_cache_root(shader_cache_root);
 
   // iOS title-to-title relaunch flow:
@@ -852,6 +982,7 @@ bool EmulatorAppIOS::OnInitialize() {
       });
 
   ios_context.set_profile_service(&profile_service_);
+  ios_context.set_patch_service(&patch_service_);
 
   ios_context.set_profiles_list_callback([this]() {
     std::vector<ui::IOSProfileSummary> profiles;
@@ -1005,6 +1136,7 @@ void EmulatorAppIOS::OnDestroy() {
   XELOGI("iOS: EmulatorAppIOS::OnDestroy invoked");
   shutting_down_.store(true, std::memory_order_release);
   static_cast<ui::IOSWindowedAppContext&>(app_context()).set_profile_service(nullptr);
+  static_cast<ui::IOSWindowedAppContext&>(app_context()).set_patch_service(nullptr);
   {
     std::lock_guard<std::mutex> lock(launch_mutex_);
     queued_launch_path_.reset();

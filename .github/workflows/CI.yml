@@ -651,6 +651,18 @@ jobs:
 
           ./tools/build_apple_release.sh --platform ios --stamp-bundle "$app_bundle"
 
+          # The game patch database (xenia-canary/game-patches), read from the
+          # app's patches folder until Update Patches downloads a newer copy.
+          patches_tmp="$(mktemp -d)"
+          if git clone --depth 1 https://github.com/xenia-canary/game-patches.git "$patches_tmp/game-patches"; then
+            mkdir -p "$app_bundle/patches"
+            find "$patches_tmp/game-patches/patches" -maxdepth 1 -name '*.patch.toml' -exec cp {} "$app_bundle/patches/" \;
+            echo "Bundled $(ls "$app_bundle/patches" | wc -l | tr -d ' ') patch files"
+          else
+            echo "::warning::Could not fetch game-patches; the app starts without bundled patches"
+          fi
+          rm -rf "$patches_tmp"
+
           xattr -cr "$app_bundle"
           if ! codesign --force --sign - --timestamp=none --entitlements xenia_ios.entitlements "$app_bundle"; then
             echo "::warning::Ad-hoc signing failed; packaging unsigned app bundle"

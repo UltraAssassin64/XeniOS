@@ -425,6 +425,25 @@ int CountSoundsFound() {
 
 }  // namespace
 
+bool ReadZipFiles(const std::vector<uint8_t>& zip,
+                  const std::function<bool(const std::string&)>& want,
+                  std::vector<std::pair<std::string, std::vector<uint8_t>>>* out) {
+  std::vector<ZipEntry> entries;
+  if (!ReadZipEntries(zip, &entries)) {
+    return false;
+  }
+  for (const ZipEntry& entry : entries) {
+    if (entry.name.empty() || entry.name.back() == '/' || !want(entry.name)) {
+      continue;
+    }
+    std::vector<uint8_t> data;
+    if (ExtractZipEntry(zip, entry, &data)) {
+      out->emplace_back(entry.name, std::move(data));
+    }
+  }
+  return true;
+}
+
 const char* UISoundName(UISound sound) {
   const int index = int(sound);
   return index >= 0 && index < kSoundCount ? kSoundNames[index] : "";

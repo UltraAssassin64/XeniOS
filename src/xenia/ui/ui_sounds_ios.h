@@ -32,7 +32,10 @@
 // same layout; importing one replaces the folder's contents.
 
 #include <filesystem>
+#include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace xe {
 namespace ui {
@@ -74,6 +77,12 @@ void RemoveAllUISounds();
 
 // For Settings: "keyboard_1.wav and 2 more", or "None (silent)".
 std::string DescribeUISound(UISound sound);
+
+// The files of a zip (stored or deflated entries, no Zip64) whose names
+// |want| accepts, as {name, data}. False when it isn't a zip that can be read.
+bool ReadZipFiles(const std::vector<uint8_t>& zip,
+                  const std::function<bool(const std::string&)>& want,
+                  std::vector<std::pair<std::string, std::vector<uint8_t>>>* out);
 
 }  // namespace ios
 }  // namespace ui

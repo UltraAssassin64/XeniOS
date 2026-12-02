@@ -73,6 +73,37 @@ struct IOSAchievement {
   std::vector<uint8_t> icon;  // PNG from the game's GPD.
 };
 
+// A game's patch file and its patches, for the Patches screen.
+struct IOSPatchFile {
+  std::string filename;
+  std::string name;  // The filename without the title ID and extension.
+  struct Patch {
+    std::string name;
+    std::string description;
+    std::string author;
+    bool enabled = false;
+  };
+  std::vector<Patch> patches;
+};
+
+class IOSPatchService {
+ public:
+  virtual ~IOSPatchService() = default;
+  // The game's patch files: the bundled database's merged with this device's
+  // copies (where its switches are kept), then this device's own.
+  virtual std::vector<IOSPatchFile> ListPatches(uint32_t title_id) = 0;
+  // Saves the switch in this device's copy of the file. Applies on the next
+  // launch of the game.
+  virtual bool SetPatchEnabled(uint32_t title_id, const std::string& filename, size_t index,
+                               bool enabled) = 0;
+  // Replaces the downloaded database with the .patch.toml files of a
+  // game-patches archive (a zip of the repository). Returns the file count, 0
+  // on failure.
+  virtual size_t InstallPatchDatabase(const std::vector<uint8_t>& zip, std::string* message) = 0;
+  // "Built in", or when the database was last downloaded.
+  virtual std::string DatabaseDescription() = 0;
+};
+
 // What the app's profile screens do to profiles, carried out on the kernel's
 // ProfileManager. Called on the UI thread.
 class IOSProfileService {
@@ -192,6 +223,8 @@ class IOSWindowedAppContext final : public WindowedAppContext {
     return profile_sign_in_callback_(xuid);
   }
 
+  IOSPatchService* patch_service() const { return patch_service_; }
+  void set_patch_service(IOSPatchService* service) { patch_service_ = service; }
   IOSProfileService* profile_service() const { return profile_service_; }
   void set_profile_service(IOSProfileService* service) { profile_service_ = service; }
 
@@ -338,6 +371,7 @@ class IOSWindowedAppContext final : public WindowedAppContext {
   ProfileCreateCallback profile_create_callback_;
   ProfileSignInCallback profile_sign_in_callback_;
   IOSProfileService* profile_service_ = nullptr;
+  IOSPatchService* patch_service_ = nullptr;
   GameTerminateCallback game_terminate_callback_;
   TitleUpdateInstallCallback title_update_install_callback_;
   GameExitedCallback game_exited_callback_;

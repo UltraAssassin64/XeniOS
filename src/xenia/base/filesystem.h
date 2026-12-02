@@ -62,6 +62,11 @@ std::vector<uint8_t> ReadAllBytes(const std::filesystem::path& path);
 bool WriteAllBytes(const std::filesystem::path& path,
                    std::span<const uint8_t> data);
 
+// Reads the entire file at the given path as a text string (binary mode; the
+// caller gets any \r bytes verbatim). Returns an empty string on open failure
+// or for empty files.
+std::string ReadAllText(const std::filesystem::path& path);
+
 // Opens the file at the given path with the specified mode.
 // This behaves like fopen and the returned handle can be used with stdio.
 FILE* OpenFile(const std::filesystem::path& path, const std::string_view mode);
