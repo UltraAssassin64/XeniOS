@@ -203,17 +203,21 @@ struct PromptKey {
 
 enum PromptMode { kModeNone = 0, kModeList, kModeKeyboard };
 
-constexpr NSInteger kTagTitle = 1;
-constexpr NSInteger kTagSubtitle = 2;
-constexpr NSInteger kTagTrack = 3;
-constexpr NSInteger kTagFill = 4;
-constexpr NSInteger kTagHint = 5;
-constexpr NSInteger kTagKeyLabel = 6;
-constexpr NSInteger kTagKeyBadge = 7;
-constexpr NSInteger kTagLegendSelect = 100;
-constexpr NSInteger kTagLegendSecondary = 101;
-constexpr NSInteger kTagLegendCancel = 102;
-constexpr NSInteger kTagLegendDone = 103;
+// Tags of the parts inside a row or a key. A row's or key's own tag is its
+// index, and viewWithTag: checks the view itself first, so these stay far
+// above any index: with small numbers, key 6 found itself as its label and
+// the keyboard crashed (setText: sent to a UIControl).
+constexpr NSInteger kTagTitle = 10001;
+constexpr NSInteger kTagSubtitle = 10002;
+constexpr NSInteger kTagTrack = 10003;
+constexpr NSInteger kTagFill = 10004;
+constexpr NSInteger kTagHint = 10005;
+constexpr NSInteger kTagKeyLabel = 10006;
+constexpr NSInteger kTagKeyBadge = 10007;
+constexpr NSInteger kTagLegendSelect = 20000;
+constexpr NSInteger kTagLegendSecondary = 20001;
+constexpr NSInteger kTagLegendCancel = 20002;
+constexpr NSInteger kTagLegendDone = 20003;
 
 }  // namespace
 
