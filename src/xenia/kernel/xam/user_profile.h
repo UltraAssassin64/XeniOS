@@ -224,6 +224,22 @@ class UserProfile {
     return stats;
   }
 
+  // The game's GPD, null when the profile hasn't played it.
+  GpdInfoTitle* GetTitleGpd(uint32_t title_id) {
+    auto it = games_gpd_.find(title_id);
+    return it != games_gpd_.end() && it->second.IsValid() ? &it->second
+                                                          : nullptr;
+  }
+
+  // Saves a new gamer picture: 64x64 and 32x32 PNGs.
+  void SetGamerPicture(std::span<const uint8_t> picture,
+                       std::span<const uint8_t> picture_small) {
+    WriteProfileIcon(XTileType::kGamerTile, picture);
+    WriteProfileIcon(XTileType::kPersonalGamerTile, picture);
+    WriteProfileIcon(XTileType::kGamerTileSmall, picture_small);
+    WriteProfileIcon(XTileType::kPersonalGamerTileSmall, picture_small);
+  }
+
   friend class UserTracker;
   friend class GpdAchievementBackend;
   friend class ProfileManager;

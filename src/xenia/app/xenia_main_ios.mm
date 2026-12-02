@@ -8,6 +8,7 @@
  */
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +28,7 @@
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string.h"
+#include "xenia/base/string_util.h"
 #include "xenia/base/threading.h"
 #include "xenia/config.h"
 #include "xenia/cpu/processor.h"
@@ -49,7 +51,12 @@
 #include "xenia/hid/sdl/sdl_hid.h"
 #include "xenia/hid/touch_input_driver_ios.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/util/xfiletime.h"
+#include "xenia/kernel/xam/profile_manager.h"
+#include "xenia/kernel/xam/profile_package.h"
+#include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/xam.h"
+#include "xenia/kernel/xam/xdbf/xdbf_io.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_state.h"
 
@@ -131,7 +138,290 @@ class EmulatorAppIOS final : public xe::ui::WindowedApp {
   bool title_update_install_in_progress_ = false;
   std::atomic<bool> emulator_initialized_{false};
   std::atomic<bool> emulator_cpu_initialized_{false};
+
+  // The app's profile screens' access to ProfileManager.
+  class ProfileService final : public ui::IOSProfileService {
+   public:
+    explicit ProfileService(EmulatorAppIOS* app) : app_(app) {}
+    bool GetProfile(uint64_t xuid, ui::IOSProfileSummary* out) override;
+    bool SignIn(uint64_t xuid) override;
+    bool SignOut(uint64_t xuid) override;
+    bool SetLiveEnabled(uint64_t xuid, bool enabled) override;
+    bool Rename(uint64_t xuid, const std::string& gamertag) override;
+    bool SetGamerPicture(uint64_t xuid, const std::vector<uint8_t>& picture,
+                         const std::vector<uint8_t>& picture_small) override;
+    bool Delete(uint64_t xuid) override;
+    std::vector<ui::IOSPlayedGame> ListGames(uint64_t xuid) override;
+    std::vector<ui::IOSAchievement> ListAchievements(uint64_t xuid,
+                                                     uint32_t title_id) override;
+    bool Export(uint64_t xuid, const std::string& path, std::string* message) override;
+    bool Import(const std::string& path, std::string* message) override;
+
+   private:
+    kernel::xam::ProfileManager* manager() const;
+    // Runs |use| on the profile: the signed-in one, or one loaded from disk
+    // for the call. False when it can't be loaded.
+    bool WithProfile(uint64_t xuid,
+                     const std::function<void(kernel::xam::UserProfile&)>& use);
+
+    EmulatorAppIOS* app_;
+  };
+  ProfileService profile_service_{this};
 };
+
+kernel::xam::ProfileManager* EmulatorAppIOS::ProfileService::manager() const {
+  if (!app_->EnsureProfileServicesReady()) {
+    return nullptr;
+  }
+  return app_->emulator_->kernel_state()->xam_state()->profile_manager();
+}
+
+bool EmulatorAppIOS::ProfileService::WithProfile(
+    uint64_t xuid, const std::function<void(kernel::xam::UserProfile&)>& use) {
+  auto* profiles = manager();
+  if (!profiles) {
+    return false;
+  }
+  if (auto* profile = profiles->GetProfile(xuid)) {
+    use(*profile);
+    return true;
+  }
+  const auto* account = profiles->GetAccount(xuid);
+  if (!account || !profiles->MountProfile(xuid)) {
+    return false;
+  }
+  {
+    kernel::xam::UserProfile profile(xuid, account);
+    use(profile);
+  }
+  profiles->DismountProfile(xuid);
+  return true;
+}
+
+bool EmulatorAppIOS::ProfileService::GetProfile(uint64_t xuid,
+                                                ui::IOSProfileSummary* out) {
+  auto* profiles = manager();
+  const auto* account = profiles ? profiles->GetAccount(xuid) : nullptr;
+  if (!account) {
+    return false;
+  }
+  *out = {};
+  out->xuid = xuid;
+  out->gamertag = account->GetGamertagString();
+  out->live_enabled = account->IsLiveEnabled();
+  out->signed_in_slot = profiles->GetUserIndexAssignedToProfile(xuid);
+  out->signed_in = out->signed_in_slot < XUserMaxUserCount;
+  return WithProfile(xuid, [out](kernel::xam::UserProfile& profile) {
+    for (const auto* title : profile.dashboard_gpd().GetTitlesInfo()) {
+      if (title->title_id == kernel::kDashboardID) {
+        continue;
+      }
+      out->gamerscore += title->gamerscore_earned;
+      ++out->games_played;
+    }
+    const auto picture = profile.GetProfileIcon(kernel::xam::XTileType::kGamerTile);
+    out->picture.assign(picture.begin(), picture.end());
+  });
+}
+
+bool EmulatorAppIOS::ProfileService::SignIn(uint64_t xuid) {
+  auto* profiles = manager();
+  if (!profiles || !profiles->GetAccount(xuid)) {
+    return false;
+  }
+  if (profiles->GetUserIndexAssignedToProfile(xuid) < XUserMaxUserCount) {
+    return true;
+  }
+  profiles->Login(xuid, XUserIndexAny, true);
+  return profiles->GetProfile(xuid) != nullptr;
+}
+
+bool EmulatorAppIOS::ProfileService::SignOut(uint64_t xuid) {
+  auto* profiles = manager();
+  if (!profiles) {
+    return false;
+  }
+  const uint8_t slot = profiles->GetUserIndexAssignedToProfile(xuid);
+  if (slot < XUserMaxUserCount) {
+    profiles->Logout(slot, true);
+  }
+  return true;
+}
+
+bool EmulatorAppIOS::ProfileService::SetLiveEnabled(uint64_t xuid, bool enabled) {
+  auto* profiles = manager();
+  const auto* account = profiles ? profiles->GetAccount(xuid) : nullptr;
+  if (!account) {
+    return false;
+  }
+  kernel::xam::X_XAMACCOUNTINFO updated = *account;
+  updated.ToggleLiveFlag(enabled);
+  return profiles->UpdateAccount(xuid, &updated);
+}
+
+bool EmulatorAppIOS::ProfileService::Rename(uint64_t xuid, const std::string& gamertag) {
+  auto* profiles = manager();
+  const auto* account = profiles ? profiles->GetAccount(xuid) : nullptr;
+  if (!account || !kernel::xam::ProfileManager::IsGamertagValid(gamertag)) {
+    return false;
+  }
+  kernel::xam::X_XAMACCOUNTINFO updated = *account;
+  std::memset(updated.gamertag, 0, sizeof(updated.gamertag));
+  string_util::copy_and_swap_truncating(updated.gamertag, xe::to_utf16(gamertag),
+                                        xe::countof(updated.gamertag));
+  return profiles->UpdateAccount(xuid, &updated);
+}
+
+bool EmulatorAppIOS::ProfileService::SetGamerPicture(
+    uint64_t xuid, const std::vector<uint8_t>& picture,
+    const std::vector<uint8_t>& picture_small) {
+  if (picture.empty() || picture_small.empty()) {
+    return false;
+  }
+  return WithProfile(xuid, [&](kernel::xam::UserProfile& profile) {
+    profile.SetGamerPicture(picture, picture_small);
+  });
+}
+
+bool EmulatorAppIOS::ProfileService::Delete(uint64_t xuid) {
+  auto* profiles = manager();
+  return profiles && profiles->GetAccount(xuid) && profiles->DeleteProfile(xuid);
+}
+
+std::vector<ui::IOSPlayedGame> EmulatorAppIOS::ProfileService::ListGames(uint64_t xuid) {
+  std::vector<ui::IOSPlayedGame> games;
+  WithProfile(xuid, [&games](kernel::xam::UserProfile& profile) {
+    for (const auto* title : profile.dashboard_gpd().GetTitlesInfo()) {
+      if (title->title_id == kernel::kDashboardID) {
+        continue;
+      }
+      ui::IOSPlayedGame game;
+      game.title_id = title->title_id;
+      game.name = xe::to_utf8_lossy(profile.dashboard_gpd().GetTitleName(game.title_id));
+      game.achievements_total = title->achievements_count;
+      game.achievements_unlocked = title->achievements_unlocked;
+      game.gamerscore_total = title->gamerscore_total;
+      game.gamerscore_earned = title->gamerscore_earned;
+      game.last_played = (uint64_t(uint32_t(title->last_played.high_part)) << 32) |
+                         uint32_t(title->last_played.low_part);
+      game.icon = profile.GetTitleIcon(game.title_id);
+      games.push_back(std::move(game));
+    }
+  });
+  std::stable_sort(games.begin(), games.end(),
+                   [](const ui::IOSPlayedGame& a, const ui::IOSPlayedGame& b) {
+                     return a.last_played > b.last_played;
+                   });
+  return games;
+}
+
+std::vector<ui::IOSAchievement> EmulatorAppIOS::ProfileService::ListAchievements(
+    uint64_t xuid, uint32_t title_id) {
+  std::vector<ui::IOSAchievement> achievements;
+  WithProfile(xuid, [&](kernel::xam::UserProfile& profile) {
+    auto* gpd = profile.GetTitleGpd(title_id);
+    if (!gpd) {
+      return;
+    }
+    for (const uint32_t id : gpd->GetAchievementsIds()) {
+      const auto* entry = gpd->GetAchievementEntry(id);
+      if (!entry) {
+        continue;
+      }
+      ui::IOSAchievement achievement;
+      achievement.id = id;
+      achievement.name = xe::to_utf8_lossy(gpd->GetAchievementTitle(id));
+      achievement.unlocked = entry->is_achievement_unlocked();
+      achievement.description = xe::to_utf8_lossy(
+          achievement.unlocked ? gpd->GetAchievementDescription(id)
+                               : gpd->GetAchievementUnachievedDescription(id));
+      achievement.gamerscore = entry->gamerscore;
+      achievement.secret =
+          !achievement.unlocked &&
+          !(entry->flags & static_cast<uint32_t>(kernel::xam::AchievementFlags::kShowUnachieved));
+      achievement.unlock_time = entry->unlock_time;
+      const auto icon = gpd->GetImage(entry->image_id);
+      achievement.icon.assign(icon.begin(), icon.end());
+      achievements.push_back(std::move(achievement));
+    }
+  });
+  return achievements;
+}
+
+bool EmulatorAppIOS::ProfileService::Export(uint64_t xuid, const std::string& path,
+                                            std::string* message) {
+  if (!manager()) {
+    *message = "Profiles are still loading. Try again in a moment.";
+    return false;
+  }
+  kernel::xam::ProfileExportOptions options;
+  options.app = fmt::format("XeniOS {}@{}", XE_BUILD_BRANCH, XE_BUILD_COMMIT_SHORT);
+  options.platform =
+      [[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad ? "ipad" : "iphone";
+  const auto error = kernel::xam::ExportProfilePackage(
+      app_->emulator_->content_root(), xuid, options, xe::to_path(path));
+  if (error != kernel::xam::ProfilePackageError::kNone) {
+    *message = fmt::format("The profile couldn't be exported ({}).",
+                           kernel::xam::ProfilePackageErrorName(error));
+    return false;
+  }
+  return true;
+}
+
+bool EmulatorAppIOS::ProfileService::Import(const std::string& path, std::string* message) {
+  auto* profiles = manager();
+  if (!profiles) {
+    *message = "Profiles are still loading. Try again in a moment.";
+    return false;
+  }
+  Emulator* emulator = app_->emulator_.get();
+  const std::filesystem::path package_path = xe::to_path(path);
+
+  kernel::xam::ProfilePackageManifest manifest;
+  if (kernel::xam::InspectProfilePackage(package_path, &manifest) ==
+      kernel::xam::ProfilePackageError::kNone) {
+    kernel::xam::ProfileImportOptions options;
+    options.target_xuid = kernel::xam::FindProfileForPackage(emulator->content_root(), manifest);
+    // A profile can't change under a game it's signed in to.
+    options.profile_in_use = [this, profiles](uint64_t xuid) {
+      return profiles->GetUserIndexAssignedToProfile(xuid) < XUserMaxUserCount &&
+             app_->emulator_thread_running_.load(std::memory_order_acquire) &&
+             app_->emulator_->is_title_open();
+    };
+    kernel::xam::ProfileImportResult result;
+    const auto error = kernel::xam::ImportProfilePackage(emulator->content_root(), package_path,
+                                                         options, {}, &result);
+    if (error != kernel::xam::ProfilePackageError::kNone) {
+      *message = error == kernel::xam::ProfilePackageError::kProfileInUse
+                     ? "That profile is signed in to the game that's running. Quit "
+                       "the game first."
+                     : fmt::format("The profile couldn't be imported ({}).",
+                                   kernel::xam::ProfilePackageErrorName(error));
+      return false;
+    }
+    profiles->ReloadProfiles();
+    *message = fmt::format("Imported {}.", manifest.gamertag);
+    return true;
+  }
+
+  // A profile copied from an Xbox 360: an STFS package holding the profile.
+  Emulator::ContentInstallEntry entry{package_path};
+  if (XFAILED(emulator->ProcessContentPackageHeader(entry.path_, entry)) ||
+      entry.installation_state_ == Emulator::InstallState::failed ||
+      entry.content_type_ != XContentType::kProfile) {
+    *message = "That file isn't a profile.";
+    return false;
+  }
+  if (XFAILED(emulator->InstallContentPackage(entry.path_, entry)) ||
+      entry.installation_state_ != Emulator::InstallState::installed) {
+    *message = entry.installation_error_message_.empty()
+                   ? "The profile couldn't be imported."
+                   : entry.installation_error_message_;
+    return false;
+  }
+  *message = "Imported the Xbox 360 profile.";
+  return true;
+}
 
 bool EmulatorAppIOS::EnsureProfileServicesReady() {
   if (emulator_ && emulator_->kernel_state() && emulator_->kernel_state()->xam_state()) {
@@ -561,6 +851,8 @@ bool EmulatorAppIOS::OnInitialize() {
         kernel_state->BroadcastNotification(kXNotificationSystemUI, active ? 1 : 0);
       });
 
+  ios_context.set_profile_service(&profile_service_);
+
   ios_context.set_profiles_list_callback([this]() {
     std::vector<ui::IOSProfileSummary> profiles;
     if (!emulator_ || !emulator_->kernel_state() || !emulator_->kernel_state()->xam_state()) {
@@ -579,6 +871,7 @@ bool EmulatorAppIOS::OnInitialize() {
       uint8_t slot = profile_manager->GetUserIndexAssignedToProfile(xuid);
       summary.signed_in = slot < XUserMaxUserCount;
       summary.signed_in_slot = slot;
+      summary.live_enabled = account.IsLiveEnabled();
       profiles.push_back(std::move(summary));
     }
     std::sort(profiles.begin(), profiles.end(),
@@ -711,6 +1004,7 @@ void EmulatorAppIOS::StartQueuedLaunchIfIdle() {
 void EmulatorAppIOS::OnDestroy() {
   XELOGI("iOS: EmulatorAppIOS::OnDestroy invoked");
   shutting_down_.store(true, std::memory_order_release);
+  static_cast<ui::IOSWindowedAppContext&>(app_context()).set_profile_service(nullptr);
   {
     std::lock_guard<std::mutex> lock(launch_mutex_);
     queued_launch_path_.reset();

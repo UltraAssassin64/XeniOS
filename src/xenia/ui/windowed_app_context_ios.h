@@ -40,6 +40,63 @@ struct IOSProfileSummary {
   std::string gamertag;
   bool signed_in = false;
   uint8_t signed_in_slot = 0xFF;
+  // Signed in to the offline Live (see UserProfile::signin_state).
+  bool live_enabled = false;
+  // Filled by IOSProfileService::GetProfile only.
+  uint32_t gamerscore = 0;
+  uint32_t games_played = 0;
+  std::vector<uint8_t> picture;  // The gamer picture (PNG), may be empty.
+};
+
+// A game in a profile's dashboard GPD.
+struct IOSPlayedGame {
+  uint32_t title_id = 0;
+  std::string name;
+  uint32_t achievements_total = 0;
+  uint32_t achievements_unlocked = 0;
+  uint32_t gamerscore_total = 0;
+  uint32_t gamerscore_earned = 0;
+  uint64_t last_played = 0;  // FILETIME, 0 when unknown.
+  std::vector<uint8_t> icon;  // The game's tile (PNG) from its GPD.
+};
+
+struct IOSAchievement {
+  uint32_t id = 0;
+  std::string name;
+  // The unlocked description once unlocked, else the locked one.
+  std::string description;
+  uint32_t gamerscore = 0;
+  bool unlocked = false;
+  // Locked and not shown until unlocked: the screens hide its text.
+  bool secret = false;
+  uint64_t unlock_time = 0;  // FILETIME.
+  std::vector<uint8_t> icon;  // PNG from the game's GPD.
+};
+
+// What the app's profile screens do to profiles, carried out on the kernel's
+// ProfileManager. Called on the UI thread.
+class IOSProfileService {
+ public:
+  virtual ~IOSProfileService() = default;
+  // With its gamerscore, games played and gamer picture.
+  virtual bool GetProfile(uint64_t xuid, IOSProfileSummary* out) = 0;
+  // Into the lowest free slot; a signed-in profile stays where it is.
+  virtual bool SignIn(uint64_t xuid) = 0;
+  virtual bool SignOut(uint64_t xuid) = 0;
+  // The account's Live flag: signed in to the offline Live, never a server.
+  virtual bool SetLiveEnabled(uint64_t xuid, bool enabled) = 0;
+  virtual bool Rename(uint64_t xuid, const std::string& gamertag) = 0;
+  // 64x64 and 32x32 PNGs.
+  virtual bool SetGamerPicture(uint64_t xuid, const std::vector<uint8_t>& picture,
+                               const std::vector<uint8_t>& picture_small) = 0;
+  virtual bool Delete(uint64_t xuid) = 0;
+  // Most recently played first.
+  virtual std::vector<IOSPlayedGame> ListGames(uint64_t xuid) = 0;
+  virtual std::vector<IOSAchievement> ListAchievements(uint64_t xuid, uint32_t title_id) = 0;
+  // A .xeniosprofile of everything the profile has.
+  virtual bool Export(uint64_t xuid, const std::string& path, std::string* message) = 0;
+  // A .xeniosprofile, or a profile package copied from an Xbox 360.
+  virtual bool Import(const std::string& path, std::string* message) = 0;
 };
 
 // A storage device offered by a game's device selector.
@@ -134,6 +191,9 @@ class IOSWindowedAppContext final : public WindowedAppContext {
     }
     return profile_sign_in_callback_(xuid);
   }
+
+  IOSProfileService* profile_service() const { return profile_service_; }
+  void set_profile_service(IOSProfileService* service) { profile_service_ = service; }
 
   void set_profile_services_ready_callback(ProfileServicesReadyCallback callback) {
     profile_services_ready_callback_ = std::move(callback);
@@ -277,6 +337,7 @@ class IOSWindowedAppContext final : public WindowedAppContext {
   ProfilesListCallback profiles_list_callback_;
   ProfileCreateCallback profile_create_callback_;
   ProfileSignInCallback profile_sign_in_callback_;
+  IOSProfileService* profile_service_ = nullptr;
   GameTerminateCallback game_terminate_callback_;
   TitleUpdateInstallCallback title_update_install_callback_;
   GameExitedCallback game_exited_callback_;
