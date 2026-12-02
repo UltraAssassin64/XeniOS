@@ -594,9 +594,9 @@ bool EmulatorAppIOS::ProfileService::Import(const std::string& path, std::string
     std::filesystem::path folder = package_path;
     std::filesystem::path unzipped;
     if (is_zip) {
-      std::vector<uint8_t> zip;
+      const std::vector<uint8_t> zip = xe::filesystem::ReadAllBytes(package_path);
       std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
-      if (!xe::filesystem::ReadAllBytes(package_path, zip) ||
+      if (zip.empty() ||
           !ui::ios::ReadZipFiles(
               zip, [](const std::string& name) { return !name.ends_with("/"); }, &files) ||
           files.empty()) {
