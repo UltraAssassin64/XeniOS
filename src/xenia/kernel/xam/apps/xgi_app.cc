@@ -8,6 +8,8 @@
  */
 
 #include "xenia/kernel/xam/apps/xgi_app.h"
+#include "xenia/kernel/xenumerator.h"
+#include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xsession.h"
 
 #include "xenia/base/logging.h"
@@ -193,10 +195,12 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
       // while offline.
       // 58410889 expects stats session creation failure while offline.
       //
-      // Allow offline session creation, but do not allow Xbox Live featured
-      // session creation.
+      // Allow offline session creation, and Xbox Live featured sessions only
+      // for a profile signed in to the offline Live. The session stays on
+      // this device: nothing is advertised or joined.
 
-      if (IsXboxLiveSession(static_cast<SessionFlags>(flags))) {
+      if (IsXboxLiveSession(static_cast<SessionFlags>(flags)) &&
+          !AnyUserSignedInToLive()) {
         return 0x80155209;  // X_ONLINE_E_SESSION_NOT_LOGGED_ON
       }
 
@@ -245,7 +249,33 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
         xe::be<uint32_t> results_guest_address;
       }* data = reinterpret_cast<XUserReadStats*>(buffer);
 
-      return 0x80151802;  // X_ONLINE_E_LOGON_NOT_LOGGED_ON
+      if (!AnyUserSignedInToLive()) {
+        return 0x80151802;  // X_ONLINE_E_LOGON_NOT_LOGGED_ON
+      }
+      // No leaderboard keeps stats, so each view reads back with no rows (as
+      // xenia-edge 414b5391d): XUSER_STATS_READ_RESULTS, then the
+      // XUSER_STATS_VIEWs. Titles read a view's first row without checking
+      // the count, so the rest is zeroed and each view's rows point past the
+      // views.
+      const uint32_t view_count = data->specs_count;
+      const uint32_t results_ptr = data->results_guest_address;
+      const uint32_t needed = 8 + view_count * 0x10;
+      if (!results_ptr || data->results_size < needed) {
+        return X_HRESULT_FROM_WIN32(X_ERROR_INSUFFICIENT_BUFFER);
+      }
+      const auto* specs =
+          memory_->TranslateVirtual<const XUserStatsEnumerator::XUSER_STATS_SPEC*>(
+              data->specs_guest_address);
+      uint8_t* results = memory_->TranslateVirtual<uint8_t*>(results_ptr);
+      std::memset(results, 0, data->results_size);
+      xe::store_and_swap<uint32_t>(results + 0, view_count);
+      xe::store_and_swap<uint32_t>(results + 4, results_ptr + 8);
+      for (uint32_t i = 0; i < view_count; ++i) {
+        uint8_t* view = results + 8 + i * 0x10;
+        xe::store_and_swap<uint32_t>(view + 0x0, specs[i].ViewId);
+        xe::store_and_swap<uint32_t>(view + 0xC, results_ptr + needed);
+      }
+      return X_E_SUCCESS;
     }
     case 0x000B0036: {
       // Called after opening xbox live arcade and clicking on xbox live v5759

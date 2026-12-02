@@ -19,6 +19,10 @@ namespace xam {
 
 xe::cpu::Export* RegisterExport_xam(xe::cpu::Export* export_entry);
 
+// Whether a signed-in profile counts as signed in to Live (a Live-enabled
+// profile, see UserProfile::signin_state). Nothing connects to a server.
+bool AnyUserSignedInToLive();
+
 // Registration functions, one per file.
 #define XE_MODULE_EXPORT_GROUP(m, n)                                  \
   void Register##n##Exports(xe::cpu::ExportResolver* export_resolver, \

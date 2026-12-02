@@ -98,9 +98,24 @@ class UserProfile {
   UserProfile(const uint64_t xuid, const X_XAMACCOUNTINFO* account_info);
 
   uint64_t xuid() const { return xuid_; }
+  uint64_t GetOnlineXUID() const {
+    return IsLiveEnabled() ? static_cast<uint64_t>(account_info_.xuid_online)
+                           : 0;
+  }
+  // Titles know a user signed in to Live by the online XUID.
+  uint64_t GetLogonXUID() const {
+    return signin_state() == static_cast<uint32_t>(SignInState::SignedInToLive)
+               ? GetOnlineXUID()
+               : xuid_;
+  }
+
   std::string name() const { return account_info_.GetGamertagString(); }
+  // There is no Live service: a Live-enabled profile counts as signed in to
+  // Live so titles open their online modes, and nothing connects anywhere.
   uint32_t signin_state() const {
-    return static_cast<uint32_t>(SignInState::SignedInLocally);
+    return static_cast<uint32_t>(IsLiveEnabled()
+                                     ? SignInState::SignedInToLive
+                                     : SignInState::SignedInLocally);
   };
   uint32_t type() const { return 1 | 2; /* local | online profile? */ }
 

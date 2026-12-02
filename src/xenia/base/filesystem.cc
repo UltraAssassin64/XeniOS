@@ -9,8 +9,36 @@
 
 #include "xenia/base/filesystem.h"
 
+#include <fstream>
+
 namespace xe {
 namespace filesystem {
+
+std::vector<uint8_t> ReadAllBytes(const std::filesystem::path& path) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) {
+    return {};
+  }
+  const std::streamoff size = f.tellg();
+  if (size <= 0) {
+    return {};
+  }
+  std::vector<uint8_t> data(static_cast<size_t>(size));
+  f.seekg(0);
+  if (!f.read(reinterpret_cast<char*>(data.data()), data.size())) {
+    return {};
+  }
+  return data;
+}
+
+bool WriteAllBytes(const std::filesystem::path& path,
+                   std::span<const uint8_t> data) {
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  f.write(reinterpret_cast<const char*>(data.data()),
+          std::streamsize(data.size()));
+  f.close();
+  return !f.fail();
+}
 
 bool CreateParentFolder(const std::filesystem::path& path) {
   if (path.has_parent_path()) {

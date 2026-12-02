@@ -50,21 +50,22 @@ X_HRESULT_result_t XamUserGetXUID_entry(dword_t user_index, dword_t type_mask,
   const auto& user_profile =
       kernel_state()->xam_state()->GetUserProfile(user_index);
 
-  uint32_t result = X_E_NO_SUCH_USER;
-  uint64_t xuid = 0;
-
-  auto type = user_profile->type() & type_mask;
-  if (type & (2 | 4)) {
-    // maybe online profile?
-    xuid = user_profile->xuid();
-    result = X_E_SUCCESS;
-  } else if (type & 1) {
-    // maybe offline profile?
-    xuid = user_profile->xuid();
-    result = X_E_SUCCESS;
+  // Only a user signed in to Live has an online XUID to give.
+  uint32_t types = X_USER_XUID_OFFLINE;
+  if (user_profile->signin_state() ==
+      static_cast<uint32_t>(SignInState::SignedInToLive)) {
+    types |= X_USER_XUID_ONLINE;
   }
-  *xuid_ptr = xuid;
-  return result;
+  types &= type_mask;
+
+  if (types & X_USER_XUID_ONLINE) {
+    *xuid_ptr = user_profile->GetOnlineXUID();
+  } else if (types & X_USER_XUID_OFFLINE) {
+    *xuid_ptr = user_profile->xuid();
+  } else {
+    return X_E_NO_SUCH_USER;
+  }
+  return X_E_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamUserGetXUID, kUserProfiles, kImplemented);
 
@@ -135,8 +136,17 @@ X_HRESULT_result_t XamUserGetSigninInfo_entry(
   xe::string_util::copy_truncating(info->name, user_profile->name(),
                                    xe::countof(info->name));
 
-  if (!flags || flags & X_USER_GET_SIGNIN_INFO_OFFLINE_XUID_ONLY) {
+  if (user_profile->IsLiveEnabled()) {
+    info->flags = X_USER_INFO_FLAG_LIVE_ENABLED;
+  }
+
+  // ONLINE_XUID_ONLY wins when both are set.
+  if (flags & X_USER_GET_SIGNIN_INFO_ONLINE_XUID_ONLY) {
+    info->xuid = user_profile->GetOnlineXUID();
+  } else if (flags & X_USER_GET_SIGNIN_INFO_OFFLINE_XUID_ONLY) {
     info->xuid = user_profile->xuid();
+  } else {
+    info->xuid = user_profile->GetLogonXUID();
   }
 
   info->signin_state = user_profile->signin_state();
@@ -418,7 +428,9 @@ dword_result_t XamUserCheckPrivilege_entry(dword_t user_index, dword_t mask,
     for (uint8_t i = 0; i < XUserMaxUserCount; ++i) {
       const auto result = XamUserCheckPrivilege_entry(i, mask, out_value);
       if (result != X_ERROR_NO_SUCH_USER) {
-        *out_value = 0;
+        if (result != X_ERROR_SUCCESS) {
+          *out_value = 0;
+        }
         return result;
       }
     }
@@ -440,8 +452,9 @@ dword_result_t XamUserCheckPrivilege_entry(dword_t user_index, dword_t mask,
     return X_ERROR_NOT_LOGGED_ON;
   }
 
-  // If we deny everything, games should hopefully not try to do stuff.
-  *out_value = 0;
+  // With no Live service, a user signed in to Live holds every Live privilege
+  // (as XeniOS 0761cac73).
+  *out_value = mask >= 0xD1 && mask <= 0xFF;
   return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamUserCheckPrivilege, kUserProfiles, kStub);
