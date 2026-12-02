@@ -3636,3 +3636,7 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `msl_pipeline_archive_misses_`, `archive`, `archive_hit`, `lookup_error`,
   `add_error`, `compile_queue_idle`, `os_tag`, `create_archive`, `load_path`,
   `loaded`, `temp_path`, `save_begin`.
+- Build C of the slowdown work (owner's logs of build 9725), own names:
+  cvars `metal_async_compile_wait_once`, `metal_async_depth_only_pipelines`,
+  `metal_msl_pipeline_archive`; `msl_compile_waited_shaders_`,
+  `msl_compile_waited_pipelines_`, `first_wait`.

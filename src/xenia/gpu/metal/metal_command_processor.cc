@@ -161,6 +161,28 @@ DEFINE_bool(
     "holding up the frame.",
     "Metal");
 DEFINE_bool(
+    metal_async_compile_wait_once, true,
+    "With metal_async_compile_wait_ms, a draw waits for a given shader or "
+    "pipeline compile at most once. A compile that did not finish within one "
+    "wait is a long one, and waiting for it in every later frame only adds "
+    "the wait to each of them (Black Ops: 113 waits, 1.8 s in 120 frames).",
+    "Metal");
+DEFINE_bool(
+    metal_async_depth_only_pipelines, false,
+    "SPIR-V/MSL path: also compile depth-only render pipelines (no pixel "
+    "shader) on the compile threads. Off, they compile on the GPU thread, "
+    "which stops the frame for each (100-500 ms when new objects appear). On, "
+    "their draws are skipped until compiled, so depth and shadows of new "
+    "objects can be missing for a few frames.",
+    "Metal");
+DEFINE_bool(
+    metal_msl_pipeline_archive, false,
+    "SPIR-V/MSL path: keep compiled render pipelines in a per-title "
+    "MTLBinaryArchive and look them up on later launches. iOS already keeps "
+    "its own pipeline cache between launches, so this mostly helps after "
+    "that cache is cleared. Saved only when the game is closed.",
+    "Metal");
+DEFINE_bool(
     metal_resolve_keep_command_buffer, false,
     "SPIRV-Cross path: keep the command buffer open after resolves, loading "
     "textures read from resolved memory into it between render passes, "
@@ -1026,6 +1048,27 @@ bool MetalCommandProcessor::WaitForMslCompileProgress(
   if (msl_compile_wait_used_us_ >= budget_us) {
     return false;
   }
+  if (cvars::metal_async_compile_wait_once) {
+    // Keyed by the shader or pipeline; the sets are only ever a few thousand
+    // entries, cleared when they grow past that.
+    bool first_wait;
+    if (shader) {
+      if (msl_compile_waited_shaders_.size() > 4096) {
+        msl_compile_waited_shaders_.clear();
+      }
+      first_wait = msl_compile_waited_shaders_.insert(shader).second;
+    } else {
+      if (msl_compile_waited_pipelines_.size() > 4096) {
+        msl_compile_waited_pipelines_.clear();
+      }
+      first_wait = msl_compile_waited_pipelines_.insert(pipeline_key).second;
+    }
+    if (!first_wait) {
+      metal_perf_counters.compile_waits_skipped.fetch_add(
+          1, std::memory_order_relaxed);
+      return false;
+    }
+  }
   const auto wait_begin = std::chrono::steady_clock::now();
   {
     std::unique_lock<std::mutex> lock(msl_shader_compile_mutex_);
@@ -1254,12 +1297,19 @@ MTL::RenderPipelineState* MetalCommandProcessor::CreateMslPipelineState(
   // Look the pipeline up in the archive first; FailOnBinaryArchiveMiss makes
   // a miss cost only the lookup. On a miss it is compiled as usual and then
   // added, outside the compile, so compile threads do not wait on each other.
+  // Never waits for the archive: while it is busy (being saved, or another
+  // thread adding to it) this pipeline just skips it. Build 9725 held the lock
+  // through multi-second saves, and the GPU thread (depth-only pipelines are
+  // created there) froze for as long.
   MTL::BinaryArchive* archive = nullptr;
   {
-    std::lock_guard<std::mutex> lock(msl_pipeline_archive_mutex_);
-    archive = msl_pipeline_archive_;
-    if (archive) {
-      archive->retain();
+    std::unique_lock<std::mutex> lock(msl_pipeline_archive_mutex_,
+                                      std::try_to_lock);
+    if (lock.owns_lock()) {
+      archive = msl_pipeline_archive_;
+      if (archive) {
+        archive->retain();
+      }
     }
   }
   if (archive) {
@@ -1274,13 +1324,14 @@ MTL::RenderPipelineState* MetalCommandProcessor::CreateMslPipelineState(
     pipeline = device_->newRenderPipelineState(desc, &error);
   }
   if (archive) {
-    std::lock_guard<std::mutex> lock(msl_pipeline_archive_mutex_);
-    if (archive_hit) {
+    std::unique_lock<std::mutex> lock(msl_pipeline_archive_mutex_,
+                                      std::try_to_lock);
+    if (!lock.owns_lock()) {
+      // Busy: not added this launch; the next launch misses and adds it.
+    } else if (archive_hit) {
       ++msl_pipeline_archive_hits_;
     } else {
       ++msl_pipeline_archive_misses_;
-      // Metal's compiler service normally still holds this pipeline's binary
-      // from the compile above, so adding it is much cheaper than compiling.
       NS::Error* add_error = nullptr;
       if (pipeline && msl_pipeline_archive_ == archive &&
           archive->addRenderPipelineFunctions(desc, &add_error)) {
@@ -1379,19 +1430,6 @@ void MetalCommandProcessor::MslShaderCompileThread(size_t thread_index) {
         ++msl_compile_completions_;
       }
       msl_compile_done_cv_.notify_all();
-#if !METAL_SHADER_CONVERTER_AVAILABLE
-      // Save when the burst is over, so a later launch keeps the pipelines
-      // even if iOS ends the app without a clean shutdown.
-      bool compile_queue_idle;
-      {
-        std::lock_guard<std::mutex> lock(msl_shader_compile_mutex_);
-        compile_queue_idle = msl_pipeline_compile_queue_.empty() &&
-                             msl_shader_compile_queue_.empty();
-      }
-      if (compile_queue_idle) {
-        SaveMslPipelineArchive(false);
-      }
-#endif  // !METAL_SHADER_CONVERTER_AVAILABLE
       // After the pending entry is gone, so no draw skips for it afterwards.
       metal_compile_stall_tracker.Finished(
           {3, pipeline_request.vertex_shader_hash,
@@ -2500,7 +2538,7 @@ void MetalCommandProcessor::InitializeShaderStorage(
   } else {
     SetMslShaderSourceCacheDirectory(shader_storage_title_root / "msl_source");
   }
-  if (!ec && ::cvars::metal_pipeline_binary_archive) {
+  if (!ec && cvars::metal_msl_pipeline_archive) {
     InitializeMslPipelineArchive(shader_storage_title_root);
   }
   if (cvars::metal_spirv2air_self_test) {
@@ -2607,11 +2645,9 @@ void MetalCommandProcessor::InitializeMslPipelineArchive(
          archive_path.string());
 }
 
-void MetalCommandProcessor::SaveMslPipelineArchive(bool force) {
+void MetalCommandProcessor::SaveMslPipelineArchive() {
   std::lock_guard<std::mutex> lock(msl_pipeline_archive_mutex_);
-  if (!msl_pipeline_archive_ || !msl_pipeline_archive_unsaved_ ||
-      (!force &&
-       msl_pipeline_archive_unsaved_ < kMslPipelineArchiveSaveBatch)) {
+  if (!msl_pipeline_archive_ || !msl_pipeline_archive_unsaved_) {
     return;
   }
   const auto save_begin = std::chrono::steady_clock::now();
@@ -2651,7 +2687,7 @@ void MetalCommandProcessor::SaveMslPipelineArchive(bool force) {
 }
 
 void MetalCommandProcessor::ShutdownMslPipelineArchive() {
-  SaveMslPipelineArchive(true);
+  SaveMslPipelineArchive();
   std::lock_guard<std::mutex> lock(msl_pipeline_archive_mutex_);
   if (msl_pipeline_archive_) {
     msl_pipeline_archive_->release();
@@ -3279,7 +3315,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         "({:.0f}% of the time); CPU blocked on GPU {} times, {:.1f} ms; "
         "shaders compiled {} ({:.0f} ms), pipelines created {} ({:.0f} ms); "
         "draws waited for compiles {} times, {:.1f} ms (skipped the wait for "
-        "{} queued behind others); "
+        "{} queued behind others or waited for before); "
         "uploaded {:.1f} MB; memory footprint {} MB, available {} MB; "
         "thermal state {}",
         draw_stats_.frames,
@@ -12148,9 +12184,9 @@ MTL::RenderPipelineState* MetalCommandProcessor::GetOrCreateMslPipelineState(
   }
   uint64_t key = XXH3_64bits(&key_data, sizeof(key_data));
 
-  bool use_async = cvars::async_shader_compilation &&
-                   !msl_shader_compile_threads_.empty() &&
-                   pixel_translation != nullptr;
+  bool use_async =
+      cvars::async_shader_compilation && !msl_shader_compile_threads_.empty() &&
+      (pixel_translation != nullptr || cvars::metal_async_depth_only_pipelines);
 
   {
     std::lock_guard<std::mutex> lock(msl_shader_compile_mutex_);
