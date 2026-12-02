@@ -124,6 +124,12 @@ class IOSProfileService {
   // Most recently played first.
   virtual std::vector<IOSPlayedGame> ListGames(uint64_t xuid) = 0;
   virtual std::vector<IOSAchievement> ListAchievements(uint64_t xuid, uint32_t title_id) = 0;
+  // The achievement manager (a debugging tool): unlocks or locks an
+  // achievement, changing the gamerscore.
+  virtual bool SetAchievementUnlocked(uint64_t xuid, uint32_t title_id, uint32_t achievement_id,
+                                      bool unlocked) = 0;
+  // Removes a game and its achievements and gamerscore from the profile.
+  virtual bool RemoveGame(uint64_t xuid, uint32_t title_id) = 0;
   // A .xeniosprofile of everything the profile has.
   virtual bool Export(uint64_t xuid, const std::string& path, std::string* message) = 0;
   // A .xeniosprofile, or a profile package copied from an Xbox 360.

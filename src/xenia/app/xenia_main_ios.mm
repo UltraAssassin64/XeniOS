@@ -14,6 +14,10 @@
 #include <atomic>
 #include <cstdlib>
 #include <filesystem>
+#include <cctype>
+#include <cstring>
+#include <ctime>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -26,6 +30,7 @@
 #include "build/version.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/filesystem.h"
+#include "xenia/base/memory.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string.h"
 #include "xenia/base/string_util.h"
@@ -157,8 +162,15 @@ class EmulatorAppIOS final : public xe::ui::WindowedApp {
     std::vector<ui::IOSPlayedGame> ListGames(uint64_t xuid) override;
     std::vector<ui::IOSAchievement> ListAchievements(uint64_t xuid,
                                                      uint32_t title_id) override;
+    bool SetAchievementUnlocked(uint64_t xuid, uint32_t title_id, uint32_t achievement_id,
+                                bool unlocked) override;
+    bool RemoveGame(uint64_t xuid, uint32_t title_id) override;
     bool Export(uint64_t xuid, const std::string& path, std::string* message) override;
     bool Import(const std::string& path, std::string* message) override;
+    // An Xbox 360 profile package, unpacked to where the profile is opened.
+    bool ImportStfsProfile(const std::filesystem::path& path, std::string* message);
+    // Every profile package and unpacked profile in a folder; the count.
+    size_t ImportProfileFolder(const std::filesystem::path& folder, std::string* message);
 
    private:
     kernel::xam::ProfileManager* manager() const;
@@ -404,6 +416,24 @@ bool EmulatorAppIOS::ProfileService::SetGamerPicture(
   });
 }
 
+bool EmulatorAppIOS::ProfileService::SetAchievementUnlocked(uint64_t xuid, uint32_t title_id,
+                                                            uint32_t achievement_id,
+                                                            bool unlocked) {
+  bool changed = false;
+  WithProfile(xuid, [&](kernel::xam::UserProfile& profile) {
+    changed = profile.SetAchievementUnlocked(title_id, achievement_id, unlocked);
+  });
+  return changed;
+}
+
+bool EmulatorAppIOS::ProfileService::RemoveGame(uint64_t xuid, uint32_t title_id) {
+  bool removed = false;
+  WithProfile(xuid, [&](kernel::xam::UserProfile& profile) {
+    removed = profile.RemoveTitle(title_id);
+  });
+  return removed;
+}
+
 bool EmulatorAppIOS::ProfileService::Delete(uint64_t xuid) {
   auto* profiles = manager();
   return profiles && profiles->GetAccount(xuid) && profiles->DeleteProfile(xuid);
@@ -489,6 +519,32 @@ bool EmulatorAppIOS::ProfileService::Export(uint64_t xuid, const std::string& pa
   return true;
 }
 
+// The profile's XUID from an Xbox 360 profile package (STFS), 0 when the
+// file isn't one.
+static uint64_t ReadStfsProfileXuid(const std::filesystem::path& path) {
+  std::ifstream file(path, std::ios::binary);
+  uint8_t header[0x380] = {};
+  if (!file.read(reinterpret_cast<char*>(header), sizeof(header))) {
+    return 0;
+  }
+  const bool stfs = !std::memcmp(header, "CON ", 4) || !std::memcmp(header, "LIVE", 4) ||
+                    !std::memcmp(header, "PIRS", 4);
+  const uint32_t content_type = xe::load_and_swap<uint32_t>(header + 0x344);
+  if (!stfs || content_type != static_cast<uint32_t>(XContentType::kProfile)) {
+    return 0;
+  }
+  return xe::load_and_swap<uint64_t>(header + 0x371);
+}
+
+// Unpacks a profile package with the content installer.
+static bool InstallProfilePackage(Emulator* emulator, Emulator::ContentInstallEntry& entry) {
+  return XSUCCEEDED(emulator->ProcessContentPackageHeader(entry.path_, entry)) &&
+         entry.installation_state_ != Emulator::InstallState::failed &&
+         entry.content_type_ == XContentType::kProfile &&
+         XSUCCEEDED(emulator->InstallContentPackage(entry.path_, entry)) &&
+         entry.installation_state_ == Emulator::InstallState::installed;
+}
+
 bool EmulatorAppIOS::ProfileService::Import(const std::string& path, std::string* message) {
   auto* profiles = manager();
   if (!profiles) {
@@ -525,23 +581,164 @@ bool EmulatorAppIOS::ProfileService::Import(const std::string& path, std::string
     return true;
   }
 
+  std::error_code ec;
+  // A folder or a zip copied from an Xbox 360 (or from another emulator):
+  // every profile package in it, and profile folders already unpacked.
+  const bool is_zip = [&]() {
+    std::ifstream file(package_path, std::ios::binary);
+    char magic[4] = {};
+    return file.read(magic, 4) && magic[0] == 'P' && magic[1] == 'K' && magic[2] == 3 &&
+           magic[3] == 4;
+  }();
+  if (std::filesystem::is_directory(package_path, ec) || is_zip) {
+    std::filesystem::path folder = package_path;
+    std::filesystem::path unzipped;
+    if (is_zip) {
+      std::vector<uint8_t> zip;
+      std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
+      if (!xe::filesystem::ReadAllBytes(package_path, zip) ||
+          !ui::ios::ReadZipFiles(
+              zip, [](const std::string& name) { return !name.ends_with("/"); }, &files) ||
+          files.empty()) {
+        *message = "That zip couldn't be read.";
+        return false;
+      }
+      unzipped = std::filesystem::temp_directory_path(ec) /
+                 fmt::format("profile-import-{:016X}", uint64_t(std::time(nullptr)));
+      std::filesystem::remove_all(unzipped, ec);
+      for (const auto& [name, data] : files) {
+        if (name.find("..") != std::string::npos || name.starts_with("/") ||
+            name.starts_with("__MACOSX")) {
+          continue;
+        }
+        const std::filesystem::path out = unzipped / xe::to_path(name);
+        std::filesystem::create_directories(out.parent_path(), ec);
+        xe::filesystem::WriteAllBytes(out, data);
+      }
+      folder = unzipped;
+    }
+    const size_t count = ImportProfileFolder(folder, message);
+    if (!unzipped.empty()) {
+      std::filesystem::remove_all(unzipped, ec);
+    }
+    return count != 0;
+  }
+
   // A profile copied from an Xbox 360: an STFS package holding the profile.
-  Emulator::ContentInstallEntry entry{package_path};
-  if (XFAILED(emulator->ProcessContentPackageHeader(entry.path_, entry)) ||
-      entry.installation_state_ == Emulator::InstallState::failed ||
-      entry.content_type_ != XContentType::kProfile) {
+  return ImportStfsProfile(package_path, message);
+}
+
+bool EmulatorAppIOS::ProfileService::ImportStfsProfile(const std::filesystem::path& path,
+                                                       std::string* message) {
+  Emulator* emulator = app_->emulator_.get();
+  const uint64_t xuid = ReadStfsProfileXuid(path);
+  if (!xuid) {
     *message = "That file isn't a profile.";
     return false;
   }
-  if (XFAILED(emulator->InstallContentPackage(entry.path_, entry)) ||
-      entry.installation_state_ != Emulator::InstallState::installed) {
-    *message = entry.installation_error_message_.empty()
-                   ? "The profile couldn't be imported."
-                   : entry.installation_error_message_;
+  // Unpacked into content/<XUID>/FFFE07D1/00010000/<XUID>, the folder the
+  // profile is opened from, so the package's file name must be its XUID.
+  std::error_code ec;
+  std::filesystem::path package_path = path;
+  std::filesystem::path renamed;
+  const std::string xuid_name = fmt::format("{:016X}", xuid);
+  if (xe::path_to_utf8(path.filename()) != xuid_name) {
+    renamed = std::filesystem::temp_directory_path(ec) /
+              fmt::format("profile-package-{:016X}", uint64_t(std::time(nullptr))) / xuid_name;
+    std::filesystem::create_directories(renamed.parent_path(), ec);
+    std::filesystem::copy_file(path, renamed, std::filesystem::copy_options::overwrite_existing,
+                               ec);
+    if (ec) {
+      *message = "The profile couldn't be imported.";
+      return false;
+    }
+    package_path = renamed;
+  }
+  Emulator::ContentInstallEntry entry{package_path};
+  const bool ok = InstallProfilePackage(emulator, entry);
+  if (!renamed.empty()) {
+    std::filesystem::remove_all(renamed.parent_path(), ec);
+  }
+  if (!ok) {
+    *message = entry.installation_error_message_.empty() ? "The profile couldn't be imported."
+                                                         : entry.installation_error_message_;
     return false;
   }
   *message = "Imported the Xbox 360 profile.";
   return true;
+}
+
+size_t EmulatorAppIOS::ProfileService::ImportProfileFolder(const std::filesystem::path& folder,
+                                                           std::string* message) {
+  Emulator* emulator = app_->emulator_.get();
+  std::error_code ec;
+  size_t imported = 0;
+  size_t failed = 0;
+  std::vector<std::filesystem::path> packages;
+  std::vector<std::pair<uint64_t, std::filesystem::path>> unpacked;
+  for (auto it = std::filesystem::recursive_directory_iterator(
+           folder, std::filesystem::directory_options::skip_permission_denied, ec);
+       !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+    if (it.depth() > 6) {
+      it.disable_recursion_pending();
+      continue;
+    }
+    const std::filesystem::path& path = it->path();
+    const std::string name = xe::path_to_utf8(path.filename());
+    if (it->is_regular_file(ec)) {
+      if (ReadStfsProfileXuid(path)) {
+        packages.push_back(path);
+      } else if (name == "Account" && std::filesystem::exists(path.parent_path().parent_path()) &&
+                 path.parent_path().filename().string().size() == 16) {
+        // An unpacked profile: <XUID>/Account beside its GPDs.
+        const std::string xuid_name = path.parent_path().filename().string();
+        if (std::all_of(xuid_name.begin(), xuid_name.end(),
+                        [](unsigned char c) { return std::isxdigit(c); })) {
+          unpacked.emplace_back(xe::string_util::from_string<uint64_t>(xuid_name, true),
+                                path.parent_path());
+        }
+      }
+    }
+  }
+  for (const auto& package : packages) {
+    std::string package_message;
+    if (ImportStfsProfile(package, &package_message)) {
+      ++imported;
+    } else {
+      ++failed;
+    }
+  }
+  for (const auto& [xuid, source] : unpacked) {
+    const std::filesystem::path target =
+        emulator->content_root() / fmt::format("{:016X}", xuid) / "FFFE07D1" / "00010000" /
+        fmt::format("{:016X}", xuid);
+    if (std::filesystem::equivalent(source, target, ec)) {
+      continue;
+    }
+    std::filesystem::create_directories(target, ec);
+    std::filesystem::copy(source, target,
+                          std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing,
+                          ec);
+    if (ec) {
+      ++failed;
+    } else {
+      ++imported;
+    }
+  }
+  if (imported) {
+    if (auto* profiles = manager()) {
+      profiles->ReloadProfiles();
+    }
+  }
+  if (!imported) {
+    *message = failed ? "The profiles in that folder couldn't be imported."
+                      : "No profile was found in that folder.";
+  } else {
+    *message = fmt::format("Imported {} profile{}{}.", imported, imported == 1 ? "" : "s",
+                           failed ? fmt::format(" ({} couldn't be)", failed) : "");
+  }
+  return imported;
 }
 
 bool EmulatorAppIOS::EnsureProfileServicesReady() {

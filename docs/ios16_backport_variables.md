@@ -3669,3 +3669,17 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `consoleAchievementsPageForXUID`, `consolePatchesPageForTitleID`,
   `consoleUpdatePatchDatabase`, `openConsoleGuide`, `consoleGuidePageForTab`
   family of methods.
+- Build 1, second pass (owner's requests, 2026-12-02): own names
+  console_library_ios.{h,mm} (`XeniaConsoleLibraryGame`,
+  `XeniaConsoleLibraryView`, `XeniaConsoleLibraryLayout`, `MakeCover`,
+  `layoutCards`, `buildShelf`, `updateShelf`), `console_library_view_`,
+  `kXeniaConsoleLibraryLayoutKey`, `syncConsoleLibrary`,
+  `consoleLibraryActive`, `refreshConsoleLibrary`,
+  `refreshConsoleLibraryProfile`, `openConsoleGameOptionsForIndex`; the
+  Achievement Manager's `UserProfile::SetAchievementUnlocked`,
+  `UserProfile::RemoveTitle`, `AdjustSetting`,
+  `IOSProfileService::SetAchievementUnlocked`, `RemoveGame`,
+  `openConsoleAchievementManagerForXUID`, `consoleManagerGamesPageForXUID`,
+  `consoleManagerAchievementsPageForXUID`; profile import's
+  `ImportStfsProfile`, `ImportProfileFolder`, `ReadStfsProfileXuid`,
+  `InstallProfilePackage`.

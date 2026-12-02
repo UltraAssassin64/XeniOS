@@ -240,6 +240,13 @@ class UserProfile {
     WriteProfileIcon(XTileType::kPersonalGamerTileSmall, picture_small);
   }
 
+  // The app's achievement manager (a debugging tool): unlocks or locks one
+  // of a game's achievements, keeping the game's and the gamercard's totals.
+  bool SetAchievementUnlocked(uint32_t title_id, uint32_t achievement_id,
+                              bool unlocked);
+  // Removes a game, its achievements and its gamerscore from the profile.
+  bool RemoveTitle(uint32_t title_id);
+
   friend class UserTracker;
   friend class GpdAchievementBackend;
   friend class ProfileManager;
