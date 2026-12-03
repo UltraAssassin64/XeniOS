@@ -4198,6 +4198,13 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "IV does this for its scene's buffers). Turn off if depth, shadows or "
                  "the scene's first frame after a clear look wrong. Applies at once.",
                  true);
+  AddBoolSetting(performance.items, "clear_quad_dontcare_loads", "Skip Loads Under Clears",
+                 "With Skip Copies Under Clears, a render pass that starts with such "
+                 "a clear covering all of it doesn't read the buffer's old contents "
+                 "into the GPU first, since the clear replaces them. Turn off if "
+                 "parts of the screen flicker or show garbage after a clear. Applies "
+                 "at once.",
+                 true);
   AddBoolSetting(performance.items, "strip_merge", "Check Tiled Strips",
                  "Games that draw a frame too big for the Xbox 360's video memory "
                  "(GTA IV, Halo 3) draw it as two to four strips, running every "

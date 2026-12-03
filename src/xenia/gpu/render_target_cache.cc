@@ -76,6 +76,13 @@ DEFINE_bool(
     "target.",
     "GPU");
 DEFINE_bool(
+    clear_quad_dontcare_loads, true,
+    "With clear_quad_skip_transfers, a render pass that begins with such a "
+    "rectangle covering its whole render area doesn't load the render "
+    "targets the rectangle overwrites (Metal: a DontCare load action): their "
+    "previous contents are replaced before anything reads them.",
+    "GPU");
+DEFINE_bool(
     msaa_samples_as_pixels, false,
     "With host render targets, draw MSAA clears and other rectangle lists "
     "(whose result doesn't depend on where the samples are) into the 1x "
@@ -645,6 +652,8 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   depth_clear_retarget_candidate_ = false;
   const bool clear_quad_candidate = clear_quad_candidate_;
   clear_quad_candidate_ = false;
+  last_update_clear_quad_overwrites_ = 0;
+  last_update_clear_quad_rows_ = 0;
   last_update_depth_clear_retargeted_ = false;
 
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
@@ -1110,6 +1119,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   // without copying their previous contents.
   uint32_t clear_quad_overwrites = 0;
   uint32_t clear_quad_tile_rows = 0;
+  uint32_t clear_quad_rows = 0;
   bool clear_quad_depth_constant_valid = false;
   uint32_t clear_quad_depth_constant = 0;
   if (cvars::clear_quad_skip_transfers && clear_quad_candidate &&
@@ -1121,7 +1131,11 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
             ? xenos::DepthRenderTargetFormat(resource_formats[0])
             : xenos::DepthRenderTargetFormat::kD24S8,
         vertex_shader, clear_quad_overwrites, clear_quad_depth_constant_valid,
-        clear_quad_depth_constant);
+        clear_quad_depth_constant, clear_quad_rows);
+    if (clear_quad_tile_rows) {
+      last_update_clear_quad_overwrites_ = clear_quad_overwrites;
+      last_update_clear_quad_rows_ = clear_quad_rows;
+    }
   }
   const bool constant_fills = !interlock_barrier_only &&
                               cvars::clear_quad_constant_fills &&
@@ -1511,8 +1525,9 @@ uint32_t RenderTargetCache::GetClearQuadOverwrite(
     xenos::MsaaSamples msaa_samples, uint32_t pitch_tiles_at_32bpp,
     xenos::DepthRenderTargetFormat depth_format, const Shader& vertex_shader,
     uint32_t& overwrites_out, bool& depth_constant_valid_out,
-    uint32_t& depth_constant_out) {
+    uint32_t& depth_constant_out, uint32_t& rows_out) {
   overwrites_out = 0;
+  rows_out = 0;
   depth_constant_valid_out = false;
   depth_constant_out = 0;
   const RegisterFile& regs = register_file();
@@ -1729,6 +1744,7 @@ uint32_t RenderTargetCache::GetClearQuadOverwrite(
     return 0;
   }
   overwrites_out = overwrites;
+  rows_out = rows;
 
   // Depth 0 or 1 at all the vertices (as in GetDepthClearRetarget, clamped
   // to 0...1 with no viewport Z transform) is exact in both formats.

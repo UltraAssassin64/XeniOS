@@ -186,6 +186,10 @@ class MetalCommandProcessor : public CommandProcessor,
                      uint32_t band_tile_rows) override {}
   // The last layout logged as verified, and the verified sessions counted
   // (reported with the frame timing).
+  // clear_quad_dontcare_loads: BeginCommandBuffer is called right before the
+  // draw of the last render target cache Update is encoded, as the first in
+  // the pass it may begin.
+  bool clear_quad_pass_begin_ = false;
   StripMerge::Layout strip_merge_logged_layout_;
   uint64_t strip_merge_would_merge_sessions_ = 0;
 

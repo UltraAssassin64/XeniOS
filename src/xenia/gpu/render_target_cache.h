@@ -237,6 +237,17 @@ class RenderTargetCache {
   // based on), or 0 if it didn't get to estimate it.
   uint32_t last_update_height_used() const { return last_update_height_used_; }
 
+  // clear_quad_skip_transfers: the render targets (bit 0 depth and stencil,
+  // 1 to 4 color) the last Update's draw overwrites in every sample of its
+  // rows from 0 to last_update_clear_quad_rows (guest pixels) across the whole
+  // surface width, 0 if it isn't such a rectangle.
+  uint32_t last_update_clear_quad_overwrites() const {
+    return last_update_clear_quad_overwrites_;
+  }
+  uint32_t last_update_clear_quad_rows() const {
+    return last_update_clear_quad_rows_;
+  }
+
   // msaa_samples_as_pixels: how many times (log2) draws to the render targets
   // the last Update bound are scaled horizontally and vertically, on top of
   // the resolution scale, because those render targets keep an MSAA surface's
@@ -740,7 +751,9 @@ class RenderTargetCache {
       xenos::MsaaSamples msaa_samples, uint32_t pitch_tiles_at_32bpp,
       xenos::DepthRenderTargetFormat depth_format, const Shader& vertex_shader,
       uint32_t& overwrites_out, bool& depth_constant_valid_out,
-      uint32_t& depth_constant_out);
+      uint32_t& depth_constant_out, uint32_t& rows_out);
+  uint32_t last_update_clear_quad_overwrites_ = 0;
+  uint32_t last_update_clear_quad_rows_ = 0;
   // Marks the tiles as holding the guest value in every sample, splitting
   // the ranges at both ends if needed (no wrapping past the EDRAM end).
   void MarkOwnershipRangesConstant(uint32_t start_tiles, uint32_t end_tiles,
