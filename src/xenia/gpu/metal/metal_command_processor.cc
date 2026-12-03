@@ -98,6 +98,7 @@ DECLARE_bool(skip_unchanged_render_target_transfers);
 DECLARE_bool(clear_quad_skip_transfers);
 DECLARE_bool(clear_quad_constant_fills);
 DECLARE_bool(clear_quad_dontcare_loads);
+DECLARE_bool(strip_merge_log);
 DECLARE_bool(metal_spirv2air_self_test);
 DEFINE_bool(
     metal_gpu_ordered_fences, true,
@@ -3834,7 +3835,9 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                                                regs, ps_writes_color_targets)
                                          : 0;
     // Strip merge (strip_merge.h): the draw-level checks of a tiling
-    // session's first strip.
+    // session's first strip, and how a merged one draws.
+    strip_merge_replicate_draw_ = false;
+    strip_merge_first_band_only_ = false;
     if (strip_merge_.recording()) {
       StripMerge::DrawInfo strip_merge_draw;
       strip_merge_draw.vertex_shader = vertex_shader;
@@ -3848,6 +3851,16 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       strip_merge_draw.tessellated =
           primitive_processing_result.IsTessellated();
       strip_merge_.CheckDraw(strip_merge_draw);
+      if (strip_merge_.merging() && !strip_merge_.failed() &&
+          render_target_cache_->strip_merge_active()) {
+        // A draw only the first strip does goes into its band alone, as that
+        // strip draws it. One addressing the strip's band (not the frame) is
+        // drawn in every band.
+        strip_merge_first_band_only_ = strip_merge_.first_strip_only_draw();
+        strip_merge_replicate_draw_ =
+            strip_merge_draw.banded &&
+            (!strip_merge_draw.frame_space || strip_merge_first_band_only_);
+      }
     }
     // clear_quad_skip_transfers: a rectangle whose pixels may all be written.
     render_target_cache_->SetClearQuadCandidate(
@@ -3911,6 +3924,15 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
         uint32_t(1));
     render_area_needed_height_ =
         std::max(area_bottom * area_scale_y, uint32_t(1));
+  }
+  // Strip merge: a merged first strip draws in every band of the strip-merged
+  // render targets (drawing resolution scaling is off while merging).
+  if (render_area_needed_height_ && render_target_cache_ &&
+      render_target_cache_->strip_merge_active() && strip_merge_.merging() &&
+      strip_merge_.IsSurfaceBanded()) {
+    const StripMerge::Layout& layout = strip_merge_.layout();
+    render_area_needed_height_ = std::max(
+        render_area_needed_height_, layout.strip_count * layout.band_rows);
   }
 
   // A draw reading what a resolve in the open command buffer wrote is split
@@ -5669,6 +5691,8 @@ bool MetalCommandProcessor::IssueDrawMsl(
     mtl_viewport.znear = viewport_info.z_min;
     mtl_viewport.zfar = viewport_info.z_max;
     current_render_encoder_->setViewport(mtl_viewport);
+    msl_viewport_ = mtl_viewport;
+    msl_render_height_ = rt_height;
 
     MTL::ScissorRect mtl_scissor;
     mtl_scissor.x = scissor.offset[0];
@@ -7082,12 +7106,15 @@ bool MetalCommandProcessor::IssueDrawMsl(
     //   instanceCount, baseInstance
     // patchIndexBuffer = nullptr since patches are not indexed (the domain
     // shader reads control points from shared memory via vertex ID).
-    current_render_encoder_->drawPatches(
-        NS::UInteger(cp_per_patch), NS::UInteger(0), NS::UInteger(patch_count),
-        nullptr,           // patchIndexBuffer (non-indexed patches)
-        0,                 // patchIndexBufferOffset
-        NS::UInteger(1),   // instanceCount
-        NS::UInteger(0));  // baseInstance
+    DrawStripMergeBands([&]() {
+      current_render_encoder_->drawPatches(
+          NS::UInteger(cp_per_patch), NS::UInteger(0),
+          NS::UInteger(patch_count),
+          nullptr,           // patchIndexBuffer (non-indexed patches)
+          0,                 // patchIndexBufferOffset
+          NS::UInteger(1),   // instanceCount
+          NS::UInteger(0));  // baseInstance
+    });
   } else {
     // ---------------------------------------------------------------
     // Non-tessellated draw: standard primitives.
@@ -7169,9 +7196,11 @@ bool MetalCommandProcessor::IssueDrawMsl(
     if (primitive_processing_result.index_buffer_type ==
         PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
       // Non-indexed draw.
-      current_render_encoder_->drawPrimitives(
-          mtl_primitive, NS::UInteger(0),
-          NS::UInteger(primitive_processing_result.host_draw_vertex_count));
+      DrawStripMergeBands([&]() {
+        current_render_encoder_->drawPrimitives(
+            mtl_primitive, NS::UInteger(0),
+            NS::UInteger(primitive_processing_result.host_draw_vertex_count));
+      });
     } else {
       // Indexed draw.
       MTL::IndexType index_type =
@@ -7223,9 +7252,11 @@ bool MetalCommandProcessor::IssueDrawMsl(
         return false;
       }
       UseRenderEncoderResource(index_buffer, MTL::ResourceUsageRead);
-      current_render_encoder_->drawIndexedPrimitives(
-          mtl_primitive, NS::UInteger(draw_index_count), index_type,
-          index_buffer, NS::UInteger(index_offset));
+      DrawStripMergeBands([&]() {
+        current_render_encoder_->drawIndexedPrimitives(
+            mtl_primitive, NS::UInteger(draw_index_count), index_type,
+            index_buffer, NS::UInteger(index_offset));
+      });
     }
   }
   ++draw_stats_.encoded;
@@ -7249,15 +7280,29 @@ bool MetalCommandProcessor::IssueDrawMsl(
 
 const char* MetalCommandProcessor::StripMergeBegin(
     const StripMerge::Layout& layout) {
-  // Never reached: without a carry (StripMergeSeedCarry) no session is
-  // planned to merge.
-  return "merging isn't implemented in this build (watching only)";
+  if (!UseSpirvCrossPath()) {
+    return "the shaders aren't translated through SPIR-V";
+  }
+  if (!render_target_cache_) {
+    return "no render target cache";
+  }
+  // The strip-merged render targets start in a pass of their own.
+  EndRenderEncoder();
+  const char* refusal = render_target_cache_->BeginStripMerge(
+      layout.strip_count, layout.band_tile_rows(), layout.pitch_tiles_at_32bpp,
+      layout.msaa_samples, layout.frame_rows);
+  if (!refusal && cvars::strip_merge_log) {
+    XELOGI(
+        "Strip merge: merging {} strips of {} rows ({} frame rows), pitch {} "
+        "tiles, {}x MSAA",
+        layout.strip_count, layout.band_rows, layout.frame_rows,
+        layout.pitch_tiles_at_32bpp, 1u << uint32_t(layout.msaa_samples));
+  }
+  return refusal;
 }
 
 bool MetalCommandProcessor::StripMergeSeedCarry(
     const StripMerge::Layout& layout, uint32_t band) {
-  // A verified session would seed the carry of the first merged one here.
-  // Watching only: log it once per layout, and keep learning.
   if (band == 0 &&
       (strip_merge_logged_layout_.strip_count != layout.strip_count ||
        strip_merge_logged_layout_.band_rows != layout.band_rows ||
@@ -7266,18 +7311,69 @@ bool MetalCommandProcessor::StripMergeSeedCarry(
        strip_merge_logged_layout_.msaa_samples != layout.msaa_samples)) {
     strip_merge_logged_layout_ = layout;
     XELOGI(
-        "Strip merge: tiling verified, would merge: {} strips of {} rows "
-        "({} frame rows), pitch {} tiles, {}x MSAA, {} first-strip-only "
-        "draws, {} strip-own resolves",
+        "Strip merge: tiling verified: {} strips of {} rows ({} frame rows), "
+        "pitch {} tiles, {}x MSAA, {} first-strip-only draws, {} strip-own "
+        "resolves",
         layout.strip_count, layout.band_rows, layout.frame_rows,
         layout.pitch_tiles_at_32bpp, 1u << uint32_t(layout.msaa_samples),
         layout.first_strip_draws.size(), layout.resolve_bottoms.size());
   }
-  if (!(++strip_merge_would_merge_sessions_ % 600)) {
-    XELOGI("Strip merge: {} tiling sessions verified so far",
-           strip_merge_would_merge_sessions_);
+  if (!render_target_cache_) {
+    return false;
   }
-  return false;
+  // The copies read what the pass wrote.
+  EndRenderEncoder();
+  return render_target_cache_->SeedStripMergeCarry(
+      band, layout.strip_count, layout.band_tile_rows(),
+      layout.pitch_tiles_at_32bpp, layout.msaa_samples);
+}
+
+void MetalCommandProcessor::StripMergeEnd(uint32_t band, bool carry,
+                                          uint32_t band_tile_rows) {
+  // Every band stays in the strip-merged render targets anyway (carry).
+  strip_merge_replicate_draw_ = false;
+  strip_merge_first_band_only_ = false;
+  if (!render_target_cache_) {
+    return;
+  }
+  // The copies out of the strip-merged render targets read what the pass
+  // wrote.
+  EndRenderEncoder();
+  render_target_cache_->EndStripMerge(band, band_tile_rows);
+}
+
+void MetalCommandProcessor::DrawStripMergeBands(
+    const std::function<void()>& draw) {
+  if (!strip_merge_replicate_draw_ || !current_render_encoder_) {
+    draw();
+    return;
+  }
+  // Drawing resolution scaling is off while merging (BeginStripMerge).
+  const StripMerge::Layout& layout = strip_merge_.layout();
+  MTL::Viewport viewport = msl_viewport_;
+  MTL::ScissorRect scissor = msl_scissor_;
+  uint32_t band_count = strip_merge_first_band_only_ ? 1 : layout.strip_count;
+  for (uint32_t band = 0; band < band_count; ++band) {
+    uint64_t band_top = uint64_t(band) * layout.band_rows;
+    uint64_t band_bottom =
+        std::min(band_top + layout.band_rows, uint64_t(msl_render_height_));
+    uint64_t top = uint64_t(scissor.y) + band_top;
+    uint64_t bottom = std::min(
+        uint64_t(scissor.y) + uint64_t(scissor.height) + band_top, band_bottom);
+    if (bottom <= top) {
+      continue;
+    }
+    MTL::Viewport band_viewport = viewport;
+    band_viewport.originY += double(band_top);
+    MTL::ScissorRect band_scissor = scissor;
+    band_scissor.y = NS::UInteger(top);
+    band_scissor.height = NS::UInteger(bottom - top);
+    current_render_encoder_->setViewport(band_viewport);
+    current_render_encoder_->setScissorRect(band_scissor);
+    draw();
+  }
+  current_render_encoder_->setViewport(viewport);
+  current_render_encoder_->setScissorRect(scissor);
 }
 
 bool MetalCommandProcessor::IssueCopy() {
@@ -7295,17 +7391,29 @@ bool MetalCommandProcessor::IssueCopy() {
     return true;
   }
 
-  // Strip merge (strip_merge.h): learning records the strip-own resolves.
+  // Strip merge (strip_merge.h): learning records the strip-own resolves; a
+  // strip-own resolve of a merged first strip covers every strip's rows down
+  // to the bottom it returns.
+  uint32_t strip_merge_resolve_bottom = 0;
+  uint32_t strip_merge_resolve_clear_bottom = 0;
   if (strip_merge_.recording()) {
-    uint32_t strip_merge_resolve_clear_bottom = 0;
-    strip_merge_.NoteResolve(trace_writer_, strip_merge_resolve_clear_bottom);
+    strip_merge_resolve_bottom = strip_merge_.NoteResolve(
+        trace_writer_, strip_merge_resolve_clear_bottom);
   }
+  if (!render_target_cache_->strip_merge_active()) {
+    strip_merge_resolve_bottom = 0;
+  }
+  render_target_cache_->SetStripMergeResolveBottom(
+      strip_merge_resolve_bottom,
+      strip_merge_resolve_bottom ? strip_merge_resolve_clear_bottom : 0);
 
   uint32_t written_address = 0;
   uint32_t written_length = 0;
 
-  if (!render_target_cache_->Resolve(*memory_, written_address, written_length,
-                                     copy_command_buffer)) {
+  bool resolved = render_target_cache_->Resolve(
+      *memory_, written_address, written_length, copy_command_buffer);
+  render_target_cache_->SetStripMergeResolveBottom(0, 0);
+  if (!resolved) {
     XELOGE("MetalCommandProcessor::IssueCopy - Resolve failed");
     return false;
   }

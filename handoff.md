@@ -4221,13 +4221,35 @@ Three commits, each revertible on its own (`git revert <sha>`):
   rectangle covering the render area, area ending on 32-pixel edges or the
   attachments' edges); Load is restored right after the encoder is
   created. Counted in the "Metal clear rectangles" perf line.
-- Step 2 (strip-merged render targets, banded transfers, replicated band
-  draws, merged resolves): not in this build. Upstream's version
-  (b1af182eb and ~20 follow-ups, render_target_cache_strip_merge.cc) sits on
-  its EDRAM transfer shader (source_unwrapped key bits), alternating
-  strip-merged twins and per-attachment cutouts, none of which this fork's
-  Metal render target cache has. Do it after a log shows GTA IV's sessions
-  verify with step 1.
+- Step 2, "Strip merge step 2: draw every strip in the first one" (branch
+  claude/project-thread-kod6qk-all3 only; PR 15 has steps 1 and 3 alone).
+  Not upstream's banded transfers: RenderTargetKey gains `strip_merged`
+  (bit 27), selecting separate render targets that hold strip k in rows
+  [k*band_rows, (k+1)*band_rows) and own only the first strip's tiles in the
+  EDRAM ownership, so ordinary transfers in and out move band 0 alone.
+  render_target_cache_strip_merge.cc: BeginStripMerge (refuses scaled
+  resolution, bands taller than the render target, frames bigger than the
+  EDRAM), SeedStripMergeCarry (an unmerged session's strip k end state is
+  blitted into band k+1 of the merged twins: what strip k+1 starts with),
+  EndStripMerge (band N-1, band N-2 below a clipped last strip, is blitted
+  into the ordinary twin, which replaces the merged key in the ownership).
+  Bands 1+ start each later merged session from their own state a frame
+  before instead of the previous band's (exact when each strip's resolve
+  clears, as GTA IV's do). The blits are MetalRenderTargetCache::
+  PerformStripMergeCopies (copyFromTexture, same format and sample count).
+  Update binds the merged keys on the strip surface (height clamped to a
+  band, no samples-as-pixels, no 4x depth clear retarget). Draws: frame-space
+  ones draw once with the scissor BeforeDraw extends to the frame; ones
+  addressing the band are drawn per band by DrawStripMergeBands (viewport
+  moved down a band, scissor clamped to it; first-strip-only draws in band 0
+  only); the render area grows to strip_count*band_rows. Resolves:
+  NoteResolve's bottom goes through SetStripMergeResolveBottom into
+  GetResolveInfo (the area extended to it) and GetResolveCopyRectanglesToDump
+  (one rectangle of the merged render target, rows 0..bottom); a clearing one
+  clears every band down to clear_bottom. Setting "Merge Tiled Strips"
+  (`strip_merge`, off). Risks to look at first if GTA IV breaks with it on:
+  region blits of MSAA and depth-stencil textures, and the per-band
+  viewport shift.
 
 ## Owed from the original request
 

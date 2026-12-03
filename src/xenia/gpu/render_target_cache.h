@@ -218,6 +218,47 @@ class RenderTargetCache {
   // Strip merge (strip_merge.h): Update runs the learning checks of the
   // render targets a tiling session's draws claim.
   void SetStripMerge(StripMerge* strip_merge) { strip_merge_ = strip_merge; }
+  // Strip merge, called by the backend (StripMerge::Backend). Begin: draws at
+  // the strip surface go to strip-merged render targets (RenderTargetKey::
+  // strip_merged), band_count bands of band_tile_rows tile rows each, the
+  // first band owning the first strip's tiles. Null if merging, else why not.
+  const char* BeginStripMerge(uint32_t band_count, uint32_t band_tile_rows,
+                              uint32_t pitch_tiles_at_32bpp,
+                              xenos::MsaaSamples msaa_samples,
+                              uint32_t frame_rows);
+  // Band `band` of every strip-merged render target in the EDRAM ownership
+  // becomes the EDRAM: it's copied into the ordinary twin, which takes its
+  // place. With band_tile_rows nonzero (band > 0), only its first
+  // band_tile_rows tile rows, band - 1 below them (a last strip the frame
+  // clips leaves the rows past it as the strip before did). The later bands
+  // stay in the strip-merged render targets: the next merged session's later
+  // strips start from them (each band from its own state a session before,
+  // instead of the previous band's: exact when every strip clears or
+  // overwrites what it draws over). The backend has ended its passes.
+  void EndStripMerge(uint32_t band, uint32_t band_tile_rows);
+  // Strip `band` (not the last) of an unmerged session ended: what the render
+  // targets at the strip surface hold of the EDRAM is copied into band
+  // band + 1 of their strip-merged counterparts, what the next strip starts
+  // with, for the first merged session. False if it can't be done. The
+  // backend has ended its passes.
+  bool SeedStripMergeCarry(uint32_t band, uint32_t band_count,
+                           uint32_t band_tile_rows,
+                           uint32_t pitch_tiles_at_32bpp,
+                           xenos::MsaaSamples msaa_samples);
+  // A strip-own resolve of the merged first strip, which covers the rows of
+  // every strip down to this frame row; 0 otherwise. Its clear (if it
+  // clears) covers the bands down to clear_bottom.
+  void SetStripMergeResolveBottom(uint32_t bottom, uint32_t clear_bottom = 0) {
+    strip_merge_resolve_bottom_ = bottom;
+    strip_merge_resolve_clear_bottom_ = clear_bottom;
+  }
+  uint32_t strip_merge_resolve_bottom() const {
+    return strip_merge_resolve_bottom_;
+  }
+  uint32_t strip_merge_resolve_clear_bottom() const {
+    return strip_merge_resolve_clear_bottom_;
+  }
+  bool strip_merge_active() const { return strip_merge_active_; }
   // Whether the last Update wrote the draw's depth or stencil into the 1x or
   // 2x render target owning the tiles instead of binding the 4x view the guest
   // set up: the update changed nothing else, and the draw must not be drawn.
@@ -339,6 +380,11 @@ class RenderTargetCache {
       uint32_t is_depth : 1;                                      // 22
       // Ignoring the blending precision.
       uint32_t resource_format : xenos::kRenderTargetFormatBits;  // 26
+      // Strip merge (strip_merge.h): the render target holds every strip of
+      // a merged predicated tiling session, a band of rows per strip, while
+      // owning the first strip's tiles. Only while merging (EndStripMerge
+      // moves its last band into its ordinary twin).
+      uint32_t strip_merged : 1;  // 27
     };
 
     RenderTargetKey() : key(0) { static_assert_size(*this, sizeof(key)); }
@@ -394,9 +440,9 @@ class RenderTargetCache {
     }
 
     std::string GetDebugName() const {
-      return fmt::format("RT @ {}t, <{}t>, {}xMSAA, {}", base_tiles,
+      return fmt::format("RT @ {}t, <{}t>, {}xMSAA, {}{}", base_tiles,
                          GetPitchTiles(), uint32_t(1) << uint32_t(msaa_samples),
-                         GetFormatName());
+                         GetFormatName(), strip_merged ? ", strip merged" : "");
     }
   };
 
@@ -718,6 +764,31 @@ class RenderTargetCache {
   // EDRAM memory are committed with a memory barrier.
   void PixelShaderInterlockFullEdramBarrierPlaced();
 
+  // Strip merge: copies of rows between render targets of the same format,
+  // sample count and EDRAM layout (a strip-merged render target and its
+  // twin), each rectangle (in the render targets' pixels, unscaled) read
+  // source_y_offset rows lower in the source and written dest_y_offset rows
+  // lower in the destination. The backend has ended its passes. False if the
+  // backend can't.
+  struct StripMergeCopy {
+    Transfer::Rectangle rectangle;
+    uint32_t source_y_offset;
+    uint32_t dest_y_offset;
+  };
+  virtual bool PerformStripMergeCopies(
+      RenderTarget* source, RenderTarget* dest,
+      const std::vector<StripMergeCopy>& copies) {
+    return false;
+  }
+  // The band rows of strip-merged render targets of the key's MSAA, 0 if no
+  // session has merged.
+  uint32_t GetStripMergeBandRows(xenos::MsaaSamples msaa_samples) const {
+    return strip_merge_band_tile_rows_ *
+           (xenos::kEdramTileHeightSamples >>
+            uint32_t(msaa_samples >= xenos::MsaaSamples::k2X));
+  }
+  uint32_t strip_merge_band_count() const { return strip_merge_band_count_; }
+
  private:
   const RegisterFile& register_file_;
   uint32_t draw_resolution_scale_x_;
@@ -726,6 +797,32 @@ class RenderTargetCache {
   DrawExtentEstimator draw_extent_estimator_;
   uint32_t last_update_height_used_ = 0;
   StripMerge* strip_merge_ = nullptr;
+  bool strip_merge_active_ = false;
+  uint32_t strip_merge_band_count_ = 0;
+  uint32_t strip_merge_band_tile_rows_ = 0;
+  uint32_t strip_merge_resolve_bottom_ = 0;
+  uint32_t strip_merge_resolve_clear_bottom_ = 0;
+  // Strip merge: the copies of the rectangles of the tiles [start_tiles,
+  // end_tiles) of a render target with the key's layout, from source_band of
+  // a strip-merged render target (with source_band_tile_rows nonzero, only in
+  // its first that many tile rows, source_band - 1 below them), into
+  // dest_band.
+  void AppendStripMergeCopies(RenderTargetKey key, uint32_t start_tiles,
+                              uint32_t end_tiles, uint32_t source_band,
+                              uint32_t source_band_tile_rows,
+                              uint32_t dest_band,
+                              std::vector<StripMergeCopy>& copies_out) const;
+  // Replaces the key in every field of every ownership range, dropping what
+  // the ranges keep about other copies and constants. Merges ranges left with
+  // the same owners.
+  void ReplaceOwnershipKey(RenderTargetKey key, RenderTargetKey replacement);
+  // A strip-own resolve of the merged first strip
+  // (strip_merge_resolve_bottom_): one rectangle, rows past the first band
+  // reading the strip-merged render target's later bands. False if the resolve
+  // area isn't owned by one strip-merged render target.
+  bool GetStripMergedResolveRectangle(
+      uint32_t base, uint32_t row_length, uint32_t rows, uint32_t pitch,
+      std::vector<ResolveCopyDumpRectangle>& rectangles_out) const;
   // The guest MSAA of the surface the last Update bound as 1x render targets
   // of its samples (msaa_samples_as_pixels), or k1X.
   xenos::MsaaSamples last_update_samples_as_pixels_ = xenos::MsaaSamples::k1X;

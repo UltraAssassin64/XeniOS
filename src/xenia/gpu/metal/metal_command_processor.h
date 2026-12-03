@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -169,8 +170,9 @@ class MetalCommandProcessor : public CommandProcessor,
   bool IssueCopy() override;
   void WriteRegister(uint32_t index, uint32_t value) override;
 
-  // StripMerge::Backend (strip_merge.h). This build watches tiling sessions
-  // and verifies them without merging: no strip-merged render targets.
+  // StripMerge::Backend (strip_merge.h): a merged session's first strip draws
+  // every strip into strip-merged render targets (RenderTargetCache), a band
+  // of rows per strip.
   const char* StripMergeBegin(const StripMerge::Layout& layout) override;
   bool StripMergeSeedCarry(const StripMerge::Layout& layout,
                            uint32_t band) override;
@@ -178,20 +180,26 @@ class MetalCommandProcessor : public CommandProcessor,
   bool StripMergeMemoryUnfinished(uint32_t address, uint32_t length) override {
     // Verification compares vertices and constants read from guest memory.
     // GPU writes still in flight are not tracked per range here; a session
-    // compared against stale data only fails or passes learning, nothing is
-    // drawn differently.
+    // compared against stale data only fails or passes learning.
     return false;
   }
   void StripMergeEnd(uint32_t band, bool carry,
-                     uint32_t band_tile_rows) override {}
-  // The last layout logged as verified, and the verified sessions counted
-  // (reported with the frame timing).
+                     uint32_t band_tile_rows) override;
+  // Issues a draw, in every band of the strip-merged render targets if it
+  // addresses the strip's band (strip_merge_replicate_draw_): the viewport
+  // moved down by the band's top and the scissor clamped to the band.
+  void DrawStripMergeBands(const std::function<void()>& draw);
+  bool strip_merge_replicate_draw_ = false;
+  bool strip_merge_first_band_only_ = false;
+  // The render target height the last IssueDrawMsl clamped the scissor to
+  // (with msl_viewport_ and msl_scissor_, what it set).
+  uint32_t msl_render_height_ = 0;
   // clear_quad_dontcare_loads: BeginCommandBuffer is called right before the
   // draw of the last render target cache Update is encoded, as the first in
   // the pass it may begin.
   bool clear_quad_pass_begin_ = false;
+  // The last layout logged as verified.
   StripMerge::Layout strip_merge_logged_layout_;
-  uint64_t strip_merge_would_merge_sessions_ = 0;
 
  private:
   // Initialize shader translation pipeline

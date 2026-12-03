@@ -238,6 +238,9 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   // depth_clear_retarget_4x: draws the constant into the owner in a pass of
   // its own.
   bool PerformDepthClearRetarget(const DepthClearRetarget& retarget) override;
+  bool PerformStripMergeCopies(
+      RenderTarget* source, RenderTarget* dest,
+      const std::vector<StripMergeCopy>& copies) override;
 
  private:
   void RecordRenderTargetViewCreated();

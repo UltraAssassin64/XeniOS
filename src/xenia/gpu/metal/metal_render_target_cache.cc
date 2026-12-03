@@ -3630,6 +3630,74 @@ MTL::Texture* MetalRenderTargetCache::GetStencilTextureView(
   return view;
 }
 
+bool MetalRenderTargetCache::PerformStripMergeCopies(
+    RenderTarget* source, RenderTarget* dest,
+    const std::vector<StripMergeCopy>& copies) {
+  auto* source_rt = static_cast<MetalRenderTarget*>(source);
+  auto* dest_rt = static_cast<MetalRenderTarget*>(dest);
+  if (!source_rt || !dest_rt) {
+    return false;
+  }
+  // The same format, samples and layout (a strip-merged render target and
+  // its twin): a blit of every sample, depth with its stencil in the same
+  // texture.
+  MTL::Texture* source_texture = source_rt->texture();
+  MTL::Texture* dest_texture = dest_rt->texture();
+  if (!source_texture || !dest_texture ||
+      source_texture->pixelFormat() != dest_texture->pixelFormat() ||
+      source_texture->sampleCount() != dest_texture->sampleCount() ||
+      source_texture->width() != dest_texture->width()) {
+    return false;
+  }
+  uint32_t scale_x = draw_resolution_scale_x();
+  uint32_t scale_y = draw_resolution_scale_y();
+  uint32_t texture_width = uint32_t(source_texture->width());
+  uint32_t source_height = uint32_t(source_texture->height());
+  uint32_t dest_height = uint32_t(dest_texture->height());
+  for (const StripMergeCopy& copy : copies) {
+    uint64_t x = uint64_t(copy.rectangle.x_pixels) * scale_x;
+    uint64_t width = uint64_t(copy.rectangle.width_pixels) * scale_x;
+    uint64_t source_y =
+        uint64_t(copy.rectangle.y_pixels + copy.source_y_offset) * scale_y;
+    uint64_t dest_y =
+        uint64_t(copy.rectangle.y_pixels + copy.dest_y_offset) * scale_y;
+    uint64_t height = uint64_t(copy.rectangle.height_pixels) * scale_y;
+    if (x + width > texture_width || source_y + height > source_height ||
+        dest_y + height > dest_height) {
+      return false;
+    }
+  }
+  MTL::CommandBuffer* command_buffer = command_processor_.EnsureCommandBuffer();
+  if (!command_buffer) {
+    return false;
+  }
+  command_processor_.EndRenderEncoder();
+  MTL::BlitCommandEncoder* blit =
+      metal_gpu_pass_timer.BlitEncoder(command_buffer, "strip merge copy");
+  if (!blit) {
+    return false;
+  }
+  for (const StripMergeCopy& copy : copies) {
+    if (!copy.rectangle.width_pixels || !copy.rectangle.height_pixels) {
+      continue;
+    }
+    MTL::Origin source_origin = MTL::Origin::Make(
+        copy.rectangle.x_pixels * scale_x,
+        (copy.rectangle.y_pixels + copy.source_y_offset) * scale_y, 0);
+    MTL::Origin dest_origin = MTL::Origin::Make(
+        copy.rectangle.x_pixels * scale_x,
+        (copy.rectangle.y_pixels + copy.dest_y_offset) * scale_y, 0);
+    MTL::Size size = MTL::Size::Make(copy.rectangle.width_pixels * scale_x,
+                                     copy.rectangle.height_pixels * scale_y, 1);
+    blit->copyFromTexture(source_texture, 0, 0, source_origin, size,
+                          dest_texture, 0, 0, dest_origin);
+  }
+  blit->endEncoding();
+  // The destination isn't cleared on its first bind any more.
+  dest_rt->SetNeedsInitialClear(false);
+  return true;
+}
+
 uint32_t MetalRenderTargetCache::SetClearQuadLoadActions(
     MTL::RenderPassDescriptor* pass_descriptor, uint32_t area_width,
     uint32_t area_height) {
@@ -4910,10 +4978,11 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
     return false;
   }
 
-  if (!draw_util::GetResolveInfo(regs, memory, *trace_writer_,
-                                 draw_resolution_scale_x(),
-                                 draw_resolution_scale_y(), fixed_rg16_trunc,
-                                 fixed_rgba16_trunc, resolve_info)) {
+  if (!draw_util::GetResolveInfo(
+          regs, memory, *trace_writer_, draw_resolution_scale_x(),
+          draw_resolution_scale_y(), fixed_rg16_trunc, fixed_rgba16_trunc,
+          resolve_info, strip_merge_resolve_bottom(),
+          strip_merge_resolve_clear_bottom())) {
     XELOGE("MetalRenderTargetCache::Resolve: GetResolveInfo failed");
     return false;
   }

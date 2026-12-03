@@ -4205,17 +4205,18 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "parts of the screen flicker or show garbage after a clear. Applies "
                  "at once.",
                  true);
-  AddBoolSetting(performance.items, "strip_merge", "Check Tiled Strips",
+  AddBoolSetting(performance.items, "strip_merge", "Merge Tiled Strips",
                  "Games that draw a frame too big for the Xbox 360's video memory "
                  "(GTA IV, Halo 3) draw it as two to four strips, running every "
-                 "draw once per strip. This checks whether every strip draws the "
-                 "same thing and logs it, the first step of drawing the strips as "
-                 "one. Nothing is drawn differently yet. Costs some CPU while on. "
-                 "Applies at once.",
+                 "draw once per strip. Once two frames show every strip draws the "
+                 "same thing, the first strip draws all of them at once and the "
+                 "others are skipped, saving most of that work. Needs resolution "
+                 "scale 1x. Turn off if parts of the screen show bands, stripes or "
+                 "a frame behind. Applies at once.",
                  false);
   AddBoolSetting(performance.items, "strip_merge_log", "Log Every Tiled Strip Check",
-                 "With Check Tiled Strips, logs the result of every check, and why "
-                 "a frame's strips can't be drawn as one. For test logs only.",
+                 "With Merge Tiled Strips, logs every frame's strips, whether they "
+                 "were merged, and why not. For test logs only.",
                  false);
   AddBoolSetting(performance.items, "context_promote_vec128", "Keep Vector Registers in CPU",
                  "Lets the recompiler keep the Xbox 360's vector registers in host "

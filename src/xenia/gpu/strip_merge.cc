@@ -28,10 +28,12 @@
 // run unmerged. Not handled: side-by-side tiles, strips holding queries, and a
 // carry that is exact only while consecutive frames are equal.
 DEFINE_bool(strip_merge, false,
-            "Watch the strips of predicated tiling (Halo 3, GTA IV) and verify "
-            "that every strip draws the same thing, the first step of "
-            "rendering them as one full-height pass sequence (Metal only, see "
-            "xenia/gpu/strip_merge.h). Logs the verified layouts.",
+            "Merge the strips of predicated tiling (GTA IV, Halo 3): once two "
+            "frames verify that every strip draws the same thing, the first "
+            "strip draws all of them at once into taller render targets, and "
+            "the later strips are skipped (Metal, SPIR-V shaders, no "
+            "resolution scaling; see xenia/gpu/strip_merge.h). Sessions that "
+            "fail a check run unmerged.",
             "GPU");
 DEFINE_bool(strip_merge_log, false,
             "Log every predicated tiling session strip merge sees.", "GPU");

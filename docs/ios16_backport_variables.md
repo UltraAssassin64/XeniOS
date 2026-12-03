@@ -3679,3 +3679,20 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `covered_height`, `kTileEdgeAlignment`; cvar and iOS settings key
   `clear_quad_dontcare_loads`; iOS settings keys `strip_merge` and
   `strip_merge_log` (upstream's cvars, `strip_merge` default false here).
+- Strip merge step 2 (all-three branch, 2026-12-03), own names:
+  RenderTargetKey `strip_merged`; RenderTargetCache `BeginStripMerge`,
+  `EndStripMerge`, `SeedStripMergeCarry`, `SetStripMergeResolveBottom`,
+  `strip_merge_resolve_bottom`, `strip_merge_resolve_clear_bottom`,
+  `strip_merge_active`, `StripMergeCopy`, `PerformStripMergeCopies`,
+  `GetStripMergeBandRows`, `strip_merge_band_count`, `AppendStripMergeCopies`,
+  `ReplaceOwnershipKey`, `GetStripMergedResolveRectangle`, members
+  `strip_merge_active_`, `strip_merge_band_count_`,
+  `strip_merge_band_tile_rows_`, `strip_merge_resolve_bottom_`,
+  `strip_merge_resolve_clear_bottom_`, locals `strip_merge_banded`,
+  `strip_merged`, `strip_merge_band_rows`, `merged_keys`, `twin_key`,
+  `split_row`; draw_util ResolveInfo `strip_merge_clear_bottom`,
+  GetResolveInfo parameters `strip_merge_bottom`, `strip_merge_clear_bottom`;
+  MetalCommandProcessor `DrawStripMergeBands`, `strip_merge_replicate_draw_`,
+  `strip_merge_first_band_only_`, `msl_viewport_`, `msl_render_height_`,
+  local `strip_merge_resolve_bottom`; file
+  render_target_cache_strip_merge.cc.
