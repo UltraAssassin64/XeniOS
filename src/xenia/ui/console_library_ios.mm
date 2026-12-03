@@ -153,6 +153,9 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   NSMutableArray<UIControl*>* card_views_;
   // Shelf: the focused game's art and the grid.
   UIView* hero_;
+  // Wide Shelf: where the grid's covers start, in hero_'s coordinates; the
+  // art and the text's wash have faded out by there.
+  CGFloat hero_grid_start_;
   UIScrollView* grid_;
   NSMutableArray<UIControl*>* grid_views_;
   NSInteger columns_;
@@ -829,6 +832,10 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
     hero_frame = CGRectMake(0, 0, art_right, CGRectGetMaxY(body));
     const CGFloat grid_x = left + text_width + kPad;
     grid_frame = CGRectMake(grid_x, 0, CGRectGetMaxX(safe) - kPad - grid_x, body.size.height);
+    // The covers (and a focused one grown into the grid's margin) start
+    // here; the hero's art and wash fade out before it, so nothing dims the
+    // first column.
+    hero_grid_start_ = grid_x - 12;
     columns_ = grid_frame.size.width >= 560 ? 5 : 4;
   }
   hero_ = [[[UIView alloc] initWithFrame:hero_frame] autorelease];
@@ -994,8 +1001,10 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
     fade.startPoint = CGPointMake(0, 0.5);
     fade.endPoint = CGPointMake(1, 0.5);
     fade.colors = @[ (id)Color(0, 1).CGColor, (id)Color(0, 0.85).CGColor,
-                     (id)Color(0, 0).CGColor ];
-    fade.locations = @[ @0, @0.6, @1 ];
+                     (id)Color(0, 0).CGColor, (id)Color(0, 0).CGColor ];
+    const CGFloat end = std::clamp<CGFloat>(hero_grid_start_ / std::max<CGFloat>(size.width, 1),
+                                            0.3, 1);
+    fade.locations = @[ @0, @(end * 0.6), @(end), @1 ];
   }
   art_layer.layer.mask = fade;
   [hero_ addSubview:art_layer];
@@ -1008,7 +1017,25 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   wash.colors = @[ (id)Color(base, 0).CGColor, (id)Color(base, 0.55).CGColor,
                    (id)Color(base, 0.85).CGColor ];
   wash.locations = vertical ? @[ @0.45, @0.75, @1 ] : @[ @0.4, @0.72, @1 ];
-  [text_layer.layer addSublayer:wash];
+  // In a view of its own, so the sideways fade below leaves the text alone.
+  UIView* wash_view = [[[UIView alloc] initWithFrame:text_layer.bounds] autorelease];
+  wash_view.userInteractionEnabled = NO;
+  [wash_view.layer addSublayer:wash];
+  [text_layer addSubview:wash_view];
+  if (!vertical) {
+    // Wide: the wash fades out sideways too, gone where the covers start,
+    // instead of ending in a hard edge over the first column.
+    CAGradientLayer* side = [CAGradientLayer layer];
+    side.frame = wash_view.bounds;
+    side.startPoint = CGPointMake(0, 0.5);
+    side.endPoint = CGPointMake(1, 0.5);
+    const CGFloat end = std::clamp<CGFloat>(hero_grid_start_ / std::max<CGFloat>(size.width, 1),
+                                            0.3, 1);
+    side.colors = @[ (id)Color(0, 1).CGColor, (id)Color(0, 1).CGColor, (id)Color(0, 0).CGColor,
+                     (id)Color(0, 0).CGColor ];
+    side.locations = @[ @0, @(std::max<CGFloat>(end - 0.18, 0)), @(end), @1 ];
+    wash_view.layer.mask = side;
+  }
 
   const CGFloat inner_x = std::max<CGFloat>(CGRectGetMinX(safe), 0) + kPad;
   const CGFloat inner =
