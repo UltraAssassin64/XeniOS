@@ -4250,6 +4250,30 @@ Three commits, each revertible on its own (`git revert <sha>`):
   (`strip_merge`, off). Risks to look at first if GTA IV breaks with it on:
   region blits of MSAA and depth-stencil textures, and the per-band
   viewport shift.
+  New strip-merged render targets are cleared when created
+  (ClearRenderTargetNow): their bands 1+ held garbage, the purple loading
+  screen the owner saw on PR 16's first build.
+
+## Render target transfers in the draw's pass (PR 16 log, 2026-12-03)
+
+PR 16's GTA IV log (13-22-42): merging works (no failures), 37-39 ms to
+34-35 ms a frame, still GPU bound; ~36 transfer passes a frame cost ~25 ms of
+pass time for ~3.5 ms of fragment work. Owner: "just work on speed for now".
+`metal_transfer_in_draw_pass` (default on, setting "Copy Buffers in the Draw
+Pass"; like upstream's cvar, own code): Update keeps a draw's transfers
+pending (CanDrawTransfersInDrawPass) instead of drawing them in passes of
+their own, and IssueDrawMsl draws them first in the draw's render encoder
+(EncodePendingDrawPassTransfers), with pipelines built for that pass's
+attachments (draw_pass_transfer_pipelines_, only the destination slot
+writable, shader output `[[color(XE_TRANSFER_DEST_COLOR_INDEX)]]`). Left in
+their own passes: the MSC path, occlusion queries, constant fills, depth
+destinations without native stencil output, colour destinations whose
+attachment isn't the transfer format's view, sources attached to the pass
+(including the host depth store into itself), MSAA mismatches, passes too
+small. Anything still pending when the draw ends, or before a resolve or a
+strip-merge copy, is drawn in its own pass (FlushPendingDrawPassTransfers).
+The render area grows to the transfers' extent. The perf line "Metal render
+target transfer passes" counts both kinds.
 
 ## Owed from the original request
 

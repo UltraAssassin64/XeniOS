@@ -13,6 +13,8 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
+#include <map>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -173,6 +175,45 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
     uint64_t passes = clear_quad_dontcare_passes_;
     clear_quad_dontcare_passes_ = 0;
     return passes;
+  }
+
+  // metal_transfer_in_draw_pass: whether the next Update may leave the
+  // transfers into the render targets it binds to the render pass of the
+  // draw it's for (EncodePendingDrawPassTransfers), instead of performing them
+  // in passes of their own. Set before each Update.
+  void SetDrawPassTransfersAllowed(bool allowed) {
+    draw_pass_transfers_allowed_ = allowed;
+  }
+  bool HasPendingDrawPassTransfers() const {
+    return draw_pass_transfers_pending_;
+  }
+  // The right and bottom edges (host pixels) of what the pending transfers
+  // draw, for the render area of the pass they go into.
+  uint32_t pending_draw_pass_transfers_right() const {
+    return draw_pass_transfers_right_;
+  }
+  uint32_t pending_draw_pass_transfers_bottom() const {
+    return draw_pass_transfers_bottom_;
+  }
+  // Encodes the pending transfers at the current point of the open render
+  // pass of the draw (begun from descriptor, its render area area_width x
+  // area_height, 0 for the attachments' size), binding transfer state the
+  // caller has to bind again for the draw. False, leaving them pending, if
+  // the pass isn't one they can be drawn in.
+  bool EncodePendingDrawPassTransfers(MTL::RenderCommandEncoder* encoder,
+                                      MTL::RenderPassDescriptor* descriptor,
+                                      uint32_t area_width,
+                                      uint32_t area_height);
+  // Performs the pending transfers in passes of their own, ending the open
+  // render encoder (the draw they were for wasn't encoded).
+  void FlushPendingDrawPassTransfers();
+  // Transfers drawn in draw passes and in passes of their own since the last
+  // call (counted per destination render target).
+  void TakeDrawPassTransferCounts(uint64_t& in_draw_pass, uint64_t& own_pass) {
+    in_draw_pass = draw_pass_transfer_count_;
+    own_pass = own_pass_transfer_count_;
+    draw_pass_transfer_count_ = 0;
+    own_pass_transfer_count_ = 0;
   }
 
   bool IsRenderPassDescriptorDirty() const {
@@ -539,9 +580,65 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
 
   // Transfer pipeline setup (host RT ownership transfers) - Metal analogue of
   // D3D12RenderTargetCache::GetOrCreateTransferPipelines.
+  // The render pass of a draw that transfers are drawn in
+  // (metal_transfer_in_draw_pass): its attachments' formats, which transfer
+  // pipelines for it are made for, and its render area.
+  struct DrawPassTransferTarget {
+    MTL::RenderCommandEncoder* encoder = nullptr;
+    // Colors 0 to 3, depth, stencil.
+    MTL::PixelFormat formats[6] = {};
+    uint32_t sample_count = 1;
+    uint32_t area_width = 0;
+    uint32_t area_height = 0;
+  };
+  // With draw_pass, a pipeline for that pass, writing color attachment
+  // dest_color_slot (or depth and stencil) and no other.
   MTL::RenderPipelineState* GetOrCreateTransferPipelines(
       const TransferShaderKey& key, MTL::PixelFormat dest_format,
-      bool dest_is_uint, bool tile_instanced);
+      bool dest_is_uint, bool tile_instanced,
+      const DrawPassTransferTarget* draw_pass = nullptr,
+      uint32_t dest_color_slot = 0);
+  struct DrawPassTransferPipelineKey {
+    TransferShaderKey shader_key;
+    uint32_t tile_instanced;
+    uint32_t dest_color_slot;
+    uint32_t sample_count;
+    uint32_t formats[6];
+    bool operator<(const DrawPassTransferPipelineKey& other) const {
+      if (shader_key != other.shader_key) {
+        return shader_key < other.shader_key;
+      }
+      if (tile_instanced != other.tile_instanced) {
+        return tile_instanced < other.tile_instanced;
+      }
+      if (dest_color_slot != other.dest_color_slot) {
+        return dest_color_slot < other.dest_color_slot;
+      }
+      if (sample_count != other.sample_count) {
+        return sample_count < other.sample_count;
+      }
+      return std::memcmp(formats, other.formats, sizeof(formats)) < 0;
+    }
+  };
+  std::map<DrawPassTransferPipelineKey, MTL::RenderPipelineState*>
+      draw_pass_transfer_pipelines_;
+  // Whether the transfers of the render targets (Update's, indexed as
+  // last_update_accumulated_render_targets) can be drawn in the render pass
+  // binding them, and the right and bottom edges of what they draw.
+  bool CanDrawTransfersInDrawPass(RenderTarget* const* render_targets,
+                                  const std::vector<Transfer>* transfers,
+                                  uint32_t& right_out,
+                                  uint32_t& bottom_out) const;
+  bool draw_pass_transfers_allowed_ = false;
+  bool draw_pass_transfers_pending_ = false;
+  uint32_t draw_pass_transfers_right_ = 0;
+  uint32_t draw_pass_transfers_bottom_ = 0;
+  std::array<RenderTarget*, 1 + xenos::kMaxColorRenderTargets>
+      draw_pass_transfer_targets_ = {};
+  std::array<std::vector<Transfer>, 1 + xenos::kMaxColorRenderTargets>
+      draw_pass_transfers_;
+  uint64_t draw_pass_transfer_count_ = 0;
+  uint64_t own_pass_transfer_count_ = 0;
   MTL::RenderPipelineState* GetOrCreateTransferClearPipeline(
       MTL::PixelFormat dest_format, bool dest_is_uint, bool is_depth,
       uint32_t sample_count);
@@ -581,8 +678,8 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
       const std::vector<Transfer>* render_target_transfers,
       const uint64_t* render_target_resolve_clear_values = nullptr,
       const Transfer::Rectangle* resolve_clear_rectangle = nullptr,
-      MTL::CommandBuffer* command_buffer = nullptr);
-
+      MTL::CommandBuffer* command_buffer = nullptr,
+      const DrawPassTransferTarget* draw_pass = nullptr);
 };
 
 }  // namespace metal

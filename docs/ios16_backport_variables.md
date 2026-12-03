@@ -3696,3 +3696,18 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `strip_merge_first_band_only_`, `msl_viewport_`, `msl_render_height_`,
   local `strip_merge_resolve_bottom`; file
   render_target_cache_strip_merge.cc.
+  New: MetalRenderTargetCache `ClearRenderTargetNow`.
+- Render target transfers in the draw's pass (2026-12-03), cvar and iOS
+  settings key `metal_transfer_in_draw_pass` (upstream's name, own code);
+  MetalRenderTargetCache `SetDrawPassTransfersAllowed`,
+  `HasPendingDrawPassTransfers`, `pending_draw_pass_transfers_right`,
+  `pending_draw_pass_transfers_bottom`, `EncodePendingDrawPassTransfers`,
+  `FlushPendingDrawPassTransfers`, `TakeDrawPassTransferCounts`,
+  `CanDrawTransfersInDrawPass`, `DrawPassTransferTarget`,
+  `DrawPassTransferPipelineKey`, members `draw_pass_transfer_pipelines_`,
+  `draw_pass_transfers_allowed_`, `draw_pass_transfers_pending_`,
+  `draw_pass_transfers_right_`, `draw_pass_transfers_bottom_`,
+  `draw_pass_transfer_targets_`, `draw_pass_transfers_`,
+  `draw_pass_transfer_count_`, `own_pass_transfer_count_`; transfer shader
+  define `XE_TRANSFER_DEST_COLOR_INDEX`; MetalCommandProcessor local
+  `PendingDrawPassTransfersFlush`.

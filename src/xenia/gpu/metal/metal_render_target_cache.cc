@@ -73,6 +73,14 @@ DEFINE_bool(
 DECLARE_bool(metal_render_pass_area_from_scissor);
 DECLARE_bool(clear_quad_dontcare_loads);
 DEFINE_bool(
+    metal_transfer_in_draw_pass, true,
+    "Draw the copies of EDRAM contents between render targets (ownership "
+    "transfers) at the start of the render pass of the draw they're for, "
+    "instead of in render passes of their own that load and store the whole "
+    "render target (SPIR-V shader path). Copies that can't be drawn there "
+    "still get their own pass.",
+    "Metal");
+DEFINE_bool(
     metal_resolve_single_encoder, true,
     "Encode a resolve's EDRAM dump and its copy to memory as one compute pass "
     "instead of two (one GPU pass fewer per resolve).",
@@ -857,6 +865,12 @@ void MetalRenderTargetCache::Shutdown(bool from_destructor) {
     }
   }
   transfer_tile_pipelines_.clear();
+  for (auto& it : draw_pass_transfer_pipelines_) {
+    if (it.second) {
+      it.second->release();
+    }
+  }
+  draw_pass_transfer_pipelines_.clear();
   for (auto& it : edram_load_pipelines_) {
     if (it.second) {
       it.second->release();
@@ -3088,6 +3102,11 @@ void MetalRenderTargetCache::BeginFrame() {
 bool MetalRenderTargetCache::Update(
     bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask, const Shader& vertex_shader) {
+  // Transfers left to a draw's pass are drawn before anything else changes
+  // the render targets (normally they're encoded with the draw).
+  FlushPendingDrawPassTransfers();
+  const bool draw_pass_transfers_allowed = draw_pass_transfers_allowed_;
+  draw_pass_transfers_allowed_ = false;
   // Use the base class logic to update the current render target setup.
   if (!RenderTargetCache::Update(is_rasterization_done,
                                  normalized_depth_control,
@@ -3163,14 +3182,44 @@ bool MetalRenderTargetCache::Update(
   // EDRAM regions are aliased between different RT configurations.
   // The base class Update() populates last_update_transfers() with the needed
   // transfers based on EDRAM tile overlaps.
-  PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
-                                   accumulated_targets, last_update_transfers(),
-                                   nullptr, nullptr, nullptr);
-
   // clear_quad_constant_fills: tiles holding the value a clear left in them,
   // written as resolve clears instead of copied.
   const std::vector<ConstantFill>* constant_fills =
       last_update_constant_fills();
+
+  // metal_transfer_in_draw_pass: the transfers are drawn in the draw's own
+  // render pass, where they can be (fills are drawn in passes of their own
+  // after the transfers, so not with fills).
+  bool transfers_in_draw_pass = false;
+  if (draw_pass_transfers_allowed && ::cvars::metal_transfer_in_draw_pass) {
+    bool any_constant_fills = false;
+    for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+      if (accumulated_targets[i] && !constant_fills[i].empty()) {
+        any_constant_fills = true;
+        break;
+      }
+    }
+    uint32_t transfers_right = 0;
+    uint32_t transfers_bottom = 0;
+    if (!any_constant_fills &&
+        CanDrawTransfersInDrawPass(accumulated_targets, last_update_transfers(),
+                                   transfers_right, transfers_bottom)) {
+      transfers_in_draw_pass = true;
+      draw_pass_transfers_pending_ = true;
+      draw_pass_transfers_right_ = transfers_right;
+      draw_pass_transfers_bottom_ = transfers_bottom;
+      const std::vector<Transfer>* transfers = last_update_transfers();
+      for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+        draw_pass_transfer_targets_[i] = accumulated_targets[i];
+        draw_pass_transfers_[i] = transfers[i];
+      }
+    }
+  }
+  if (!transfers_in_draw_pass) {
+    PerformTransfersAndResolveClears(
+        1 + xenos::kMaxColorRenderTargets, accumulated_targets,
+        last_update_transfers(), nullptr, nullptr, nullptr);
+  }
   for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
     RenderTarget* fill_target = accumulated_targets[i];
     if (!fill_target || constant_fills[i].empty()) {
@@ -3689,6 +3738,7 @@ MTL::Texture* MetalRenderTargetCache::GetStencilTextureView(
 bool MetalRenderTargetCache::PerformStripMergeCopies(
     RenderTarget* source, RenderTarget* dest,
     const std::vector<StripMergeCopy>& copies) {
+  FlushPendingDrawPassTransfers();
   auto* source_rt = static_cast<MetalRenderTarget*>(source);
   auto* dest_rt = static_cast<MetalRenderTarget*>(dest);
   if (!source_rt || !dest_rt) {
@@ -5020,6 +5070,8 @@ MTL::RenderPipelineState* MetalRenderTargetCache::GetOrCreateEdramLoadPipeline(
 bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
                                      uint32_t& written_length,
                                      MTL::CommandBuffer* command_buffer) {
+  // Transfers left for a draw's pass come before what the resolve reads.
+  FlushPendingDrawPassTransfers();
   written_address = 0;
   written_length = 0;
   const RegisterFile& regs = register_file();
@@ -5376,14 +5428,220 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
   return false;
 }
 
+bool MetalRenderTargetCache::CanDrawTransfersInDrawPass(
+    RenderTarget* const* render_targets, const std::vector<Transfer>* transfers,
+    uint32_t& right_out, uint32_t& bottom_out) const {
+  right_out = 0;
+  bottom_out = 0;
+  uint32_t scale_x = draw_resolution_scale_x();
+  uint32_t scale_y = draw_resolution_scale_y();
+  // The pass's render area is at most its smallest attachment.
+  uint32_t attachments_width = UINT32_MAX;
+  uint32_t attachments_height = UINT32_MAX;
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    auto* render_target = static_cast<MetalRenderTarget*>(render_targets[i]);
+    if (!render_target) {
+      continue;
+    }
+    MTL::Texture* texture = render_target->draw_texture();
+    if (!texture) {
+      return false;
+    }
+    attachments_width = std::min(attachments_width, uint32_t(texture->width()));
+    attachments_height =
+        std::min(attachments_height, uint32_t(texture->height()));
+  }
+  bool any_transfers = false;
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    if (transfers[i].empty()) {
+      continue;
+    }
+    auto* dest = static_cast<MetalRenderTarget*>(render_targets[i]);
+    if (!dest || !dest->draw_texture()) {
+      return false;
+    }
+    RenderTargetKey dest_key = dest->key();
+    if (bool(dest_key.is_depth) != (i == 0)) {
+      return false;
+    }
+    if (dest_key.is_depth) {
+      // The clear and the eight per-bit stencil draws are made for a pass of
+      // their own.
+      if (!UseNativeStencilOutputInTransfers() ||
+          dest->draw_texture() != dest->texture()) {
+        return false;
+      }
+    } else {
+      // Drawn into the attachment, which has to be the view transfers write.
+      bool dest_is_uint = false;
+      MTL::PixelFormat transfer_format = GetColorOwnershipTransferPixelFormat(
+          dest_key.GetColorFormat(), &dest_is_uint);
+      if (transfer_format == MTL::PixelFormatInvalid ||
+          dest->draw_texture()->pixelFormat() != transfer_format) {
+        return false;
+      }
+    }
+    uint32_t dest_width = uint32_t(dest->draw_texture()->width());
+    uint32_t dest_height = uint32_t(dest->draw_texture()->height());
+    for (const Transfer& transfer : transfers[i]) {
+      if (!transfer.source) {
+        continue;
+      }
+      any_transfers = true;
+      // A source can't be read while being an attachment of the pass (this
+      // also leaves out the host depth store of a depth render target into
+      // its own tiles, a compute pass before the transfers).
+      for (uint32_t j = 0; j < 1 + xenos::kMaxColorRenderTargets; ++j) {
+        if (render_targets[j] &&
+            (render_targets[j] == transfer.source ||
+             render_targets[j] == transfer.host_depth_source)) {
+          return false;
+        }
+      }
+      Transfer::Rectangle rectangles[Transfer::kMaxRectanglesWithCutout];
+      uint32_t rectangle_count = transfer.GetRectangles(
+          dest_key.base_tiles, dest_key.GetPitchTiles(), dest_key.msaa_samples,
+          IsKey64bpp(dest_key), rectangles, nullptr);
+      for (uint32_t j = 0; j < rectangle_count; ++j) {
+        uint32_t x = rectangles[j].x_pixels * scale_x;
+        uint32_t y = rectangles[j].y_pixels * scale_y;
+        if (x >= dest_width || y >= dest_height) {
+          continue;
+        }
+        right_out = std::max(
+            right_out,
+            std::min(x + rectangles[j].width_pixels * scale_x, dest_width));
+        bottom_out = std::max(
+            bottom_out,
+            std::min(y + rectangles[j].height_pixels * scale_y, dest_height));
+      }
+    }
+  }
+  return any_transfers && right_out <= attachments_width &&
+         bottom_out <= attachments_height;
+}
+
+bool MetalRenderTargetCache::EncodePendingDrawPassTransfers(
+    MTL::RenderCommandEncoder* encoder, MTL::RenderPassDescriptor* descriptor,
+    uint32_t area_width, uint32_t area_height) {
+  if (!draw_pass_transfers_pending_) {
+    return true;
+  }
+  if (!encoder || !descriptor || descriptor->visibilityResultBuffer()) {
+    return false;
+  }
+  DrawPassTransferTarget draw_pass;
+  draw_pass.encoder = encoder;
+  uint32_t attachments_width = UINT32_MAX;
+  uint32_t attachments_height = UINT32_MAX;
+  uint32_t sample_count = 0;
+  bool sample_counts_match = true;
+  auto add_attachment = [&](MTL::RenderPassAttachmentDescriptor* attachment,
+                            MTL::PixelFormat& format_out) {
+    MTL::Texture* texture = attachment ? attachment->texture() : nullptr;
+    if (!texture) {
+      format_out = MTL::PixelFormatInvalid;
+      return;
+    }
+    format_out = texture->pixelFormat();
+    attachments_width = std::min(attachments_width, uint32_t(texture->width()));
+    attachments_height =
+        std::min(attachments_height, uint32_t(texture->height()));
+    uint32_t texture_samples = uint32_t(texture->sampleCount());
+    if (sample_count && sample_count != texture_samples) {
+      sample_counts_match = false;
+    }
+    sample_count = texture_samples;
+  };
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    add_attachment(descriptor->colorAttachments()->object(i),
+                   draw_pass.formats[i]);
+  }
+  add_attachment(descriptor->depthAttachment(), draw_pass.formats[4]);
+  add_attachment(descriptor->stencilAttachment(), draw_pass.formats[5]);
+  if (!sample_count || !sample_counts_match) {
+    return false;
+  }
+  // Every destination is attached where the draw binds it.
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    if (draw_pass_transfers_[i].empty()) {
+      continue;
+    }
+    auto* dest =
+        static_cast<MetalRenderTarget*>(draw_pass_transfer_targets_[i]);
+    MTL::RenderPassAttachmentDescriptor* attachment =
+        i ? static_cast<MTL::RenderPassAttachmentDescriptor*>(
+                descriptor->colorAttachments()->object(i - 1))
+          : descriptor->depthAttachment();
+    if (!dest || !attachment || attachment->texture() != dest->draw_texture() ||
+        uint32_t(attachment->texture()->sampleCount()) !=
+            MsaaSamplesToCount(dest->key().msaa_samples)) {
+      return false;
+    }
+  }
+  uint32_t limit_width =
+      area_width ? std::min(area_width, attachments_width) : attachments_width;
+  uint32_t limit_height = area_height
+                              ? std::min(area_height, attachments_height)
+                              : attachments_height;
+  if (draw_pass_transfers_right_ > limit_width ||
+      draw_pass_transfers_bottom_ > limit_height) {
+    return false;
+  }
+  draw_pass.sample_count = sample_count;
+  draw_pass.area_width = limit_width;
+  draw_pass.area_height = limit_height;
+  // Fixed-function state the transfer pipelines don't set, maybe left by the
+  // draws before them in the pass.
+  encoder->setCullMode(MTL::CullModeNone);
+  encoder->setTriangleFillMode(MTL::TriangleFillModeFill);
+  encoder->setDepthBias(0.0f, 0.0f, 0.0f);
+  encoder->setDepthClipMode(MTL::DepthClipModeClip);
+  draw_pass_transfers_pending_ = false;
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    if (!draw_pass_transfers_[i].empty()) {
+      ++draw_pass_transfer_count_;
+    }
+  }
+  PerformTransfersAndResolveClears(
+      1 + xenos::kMaxColorRenderTargets, draw_pass_transfer_targets_.data(),
+      draw_pass_transfers_.data(), nullptr, nullptr, nullptr, &draw_pass);
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    draw_pass_transfer_targets_[i] = nullptr;
+    draw_pass_transfers_[i].clear();
+  }
+  return true;
+}
+
+void MetalRenderTargetCache::FlushPendingDrawPassTransfers() {
+  if (!draw_pass_transfers_pending_) {
+    return;
+  }
+  draw_pass_transfers_pending_ = false;
+  PerformTransfersAndResolveClears(
+      1 + xenos::kMaxColorRenderTargets, draw_pass_transfer_targets_.data(),
+      draw_pass_transfers_.data(), nullptr, nullptr, nullptr);
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    draw_pass_transfer_targets_[i] = nullptr;
+    draw_pass_transfers_[i].clear();
+  }
+}
+
 void MetalRenderTargetCache::PerformTransfersAndResolveClears(
     uint32_t render_target_count, RenderTarget* const* render_targets,
     const std::vector<Transfer>* render_target_transfers,
     const uint64_t* render_target_resolve_clear_values,
     const Transfer::Rectangle* resolve_clear_rectangle,
-    MTL::CommandBuffer* command_buffer) {
+    MTL::CommandBuffer* command_buffer,
+    const DrawPassTransferTarget* draw_pass) {
   if (!render_targets || !render_target_transfers) {
     return;
+  }
+  // Drawn in a draw's render pass: transfers only (EncodePendingDrawPass-
+  // Transfers and CanDrawTransfersInDrawPass leave out the rest).
+  if (draw_pass) {
+    render_target_resolve_clear_values = nullptr;
+    resolve_clear_rectangle = nullptr;
   }
 
   bool resolve_clear_needed =
@@ -5430,25 +5688,27 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
                        transfer.start_tiles, transfer.end_tiles,
                        transfer.host_depth_source ? ", host depth" : "");
       }
-      XELOGI("Frame detail transfer to {}{}:{}",
+      XELOGI("Frame detail transfer to {}{}{}:{}",
              render_targets[i]->key().GetDebugName(),
              resolve_clear_needed ? " (and a resolve clear)" : "",
-             frame_detail_sources);
+             draw_pass ? " (in the draw's pass)" : "", frame_detail_sources);
     }
   }
 
   MTL::CommandBuffer* cmd = command_buffer;
-  if (!cmd) {
-    cmd = command_processor_.EnsureCommandBuffer();
-  }
-  if (!cmd) {
-    XELOGE(
-        "MetalRenderTargetCache::PerformTransfersAndResolveClears: no command "
-        "buffer");
-    return;
-  }
+  if (!draw_pass) {
+    if (!cmd) {
+      cmd = command_processor_.EnsureCommandBuffer();
+    }
+    if (!cmd) {
+      XELOGE(
+          "MetalRenderTargetCache::PerformTransfersAndResolveClears: no "
+          "command buffer");
+      return;
+    }
 
-  command_processor_.EndRenderEncoder();
+    command_processor_.EndRenderEncoder();
+  }
 
   uint32_t scale_x = draw_resolution_scale_x();
   uint32_t scale_y = draw_resolution_scale_y();
@@ -5556,9 +5816,15 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
     }
 
     auto* dest_metal_rt = static_cast<MetalRenderTarget*>(dest_rt);
-    if (dest_metal_rt->needs_initial_clear()) {
+    // In a draw's pass, its initial clear is the pass's load action.
+    if (!draw_pass && dest_metal_rt->needs_initial_clear()) {
       dest_metal_rt->SetNeedsInitialClear(false);
       render_pass_descriptor_dirty_ = true;
+    }
+    if (!transfers.empty()) {
+      if (!draw_pass) {
+        ++own_pass_transfer_count_;
+      }
     }
     RenderTargetKey dest_key = dest_metal_rt->key();
     bool dest_is_depth = dest_key.is_depth;
@@ -6040,8 +6306,9 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
     };
 
     // Fast path: when source/dest share compatible EDRAM layout and format,
-    // use a blit instead of shader-based transfers.
-    if (!transfers.empty()) {
+    // use a blit instead of shader-based transfers (not inside a draw's
+    // render pass).
+    if (!transfers.empty() && !draw_pass) {
       auto try_blit_transfer = [&](const Transfer& transfer) -> bool {
         auto* source_rt = static_cast<MetalRenderTarget*>(transfer.source);
         if (!source_rt || transfer.host_depth_source) {
@@ -6431,6 +6698,13 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
     uint32_t transfer_area_height = 0;
     auto ensure_transfer_encoder = [&]() -> MTL::RenderCommandEncoder* {
       if (transfer_encoder) {
+        return transfer_encoder;
+      }
+      if (draw_pass) {
+        // The draw's pass, drawn within its render area.
+        transfer_encoder = draw_pass->encoder;
+        transfer_area_width = draw_pass->area_width;
+        transfer_area_height = draw_pass->area_height;
         return transfer_encoder;
       }
       MTL::RenderPassDescriptor* rp =
@@ -7140,7 +7414,8 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
           }
 
           MTL::RenderPipelineState* pipeline = GetOrCreateTransferPipelines(
-              shader_key, dest_pixel_format, dest_is_uint, use_tile_instancing);
+              shader_key, dest_pixel_format, dest_is_uint, use_tile_instancing,
+              draw_pass, i ? i - 1 : 0);
           if (!pipeline) {
             continue;
           }
@@ -7419,7 +7694,7 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
       }
     }
 
-    if (transfer_encoder) {
+    if (transfer_encoder && !draw_pass) {
       transfer_encoder->endEncoding();
     }
   }
@@ -7427,14 +7702,32 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
 
 MTL::RenderPipelineState* MetalRenderTargetCache::GetOrCreateTransferPipelines(
     const TransferShaderKey& key, MTL::PixelFormat dest_format,
-    bool dest_is_uint, bool tile_instanced) {
+    bool dest_is_uint, bool tile_instanced,
+    const DrawPassTransferTarget* draw_pass, uint32_t dest_color_slot) {
   TransferShaderKey pipeline_key = key;
   pipeline_key.host_depth_source_is_copy = 0;
   auto& pipeline_map =
       tile_instanced ? transfer_tile_pipelines_ : transfer_pipelines_;
-  auto it = pipeline_map.find(pipeline_key);
-  if (it != pipeline_map.end()) {
-    return it->second;
+  // Transfers drawn inside a draw's render pass need a pipeline built for
+  // all of that pass's attachments, with only the destination writable.
+  DrawPassTransferPipelineKey draw_pass_key = {};
+  if (draw_pass) {
+    draw_pass_key.shader_key = pipeline_key;
+    draw_pass_key.tile_instanced = tile_instanced ? 1 : 0;
+    draw_pass_key.dest_color_slot = dest_color_slot;
+    draw_pass_key.sample_count = draw_pass->sample_count;
+    for (uint32_t f = 0; f < 6; ++f) {
+      draw_pass_key.formats[f] = uint32_t(draw_pass->formats[f]);
+    }
+    auto draw_pass_it = draw_pass_transfer_pipelines_.find(draw_pass_key);
+    if (draw_pass_it != draw_pass_transfer_pipelines_.end()) {
+      return draw_pass_it->second;
+    }
+  } else {
+    auto it = pipeline_map.find(pipeline_key);
+    if (it != pipeline_map.end()) {
+      return it->second;
+    }
   }
 
   const TransferModeInfo& mode_info = kTransferModeInfos[size_t(key.mode)];
@@ -7541,6 +7834,8 @@ MTL::RenderPipelineState* MetalRenderTargetCache::GetOrCreateTransferPipelines(
   append_define(source, "XE_TRANSFER_STENCIL_OUTPUT",
                 native_stencil_output ? 1 : 0);
   append_define(source, "XE_TRANSFER_TILE_INSTANCED", tile_instanced ? 1 : 0);
+  append_define(source, "XE_TRANSFER_DEST_COLOR_INDEX",
+                draw_pass ? dest_color_slot : 0);
   append_define(source, "XE_TRANSFER_FAST_DIVMOD",
                 ::cvars::metal_transfer_fast_divmod ? 1 : 0);
   append_define(source, "XE_FMT_8_8_8_8",
@@ -8002,7 +8297,7 @@ vertex VSOut transfer_tile_vs(uint vid [[vertex_id]],
   #endif
 
 struct TransferColorOut {
-  XeTransferColorOutType color [[color(0)]];
+  XeTransferColorOutType color [[color(XE_TRANSFER_DEST_COLOR_INDEX)]];
 #if XE_TRANSFER_DEST_IS_MULTISAMPLE
   uint sample_mask [[sample_mask]];
 #endif
@@ -9344,25 +9639,38 @@ fragment TransferDepthOut transfer_ps(
   desc->setVertexFunction(vs);
   desc->setFragmentFunction(ps);
 
-  if (output == TransferOutput::kColor) {
-    desc->colorAttachments()->object(0)->setPixelFormat(dest_format);
-  } else {
-    desc->colorAttachments()->object(0)->setPixelFormat(
-        MTL::PixelFormatInvalid);
-    desc->setDepthAttachmentPixelFormat(dest_format);
-    if (dest_format == MTL::PixelFormatDepth32Float_Stencil8 ||
-        dest_format == MTL::PixelFormatDepth24Unorm_Stencil8) {
-      desc->setStencilAttachmentPixelFormat(dest_format);
+  if (draw_pass) {
+    for (uint32_t c = 0; c < 4; ++c) {
+      auto* color_desc = desc->colorAttachments()->object(c);
+      color_desc->setPixelFormat(draw_pass->formats[c]);
+      bool writable = output == TransferOutput::kColor && c == dest_color_slot;
+      color_desc->setWriteMask(writable ? MTL::ColorWriteMaskAll
+                                        : MTL::ColorWriteMaskNone);
     }
-  }
+    desc->setDepthAttachmentPixelFormat(draw_pass->formats[4]);
+    desc->setStencilAttachmentPixelFormat(draw_pass->formats[5]);
+    desc->setSampleCount(draw_pass->sample_count);
+  } else {
+    if (output == TransferOutput::kColor) {
+      desc->colorAttachments()->object(0)->setPixelFormat(dest_format);
+    } else {
+      desc->colorAttachments()->object(0)->setPixelFormat(
+          MTL::PixelFormatInvalid);
+      desc->setDepthAttachmentPixelFormat(dest_format);
+      if (dest_format == MTL::PixelFormatDepth32Float_Stencil8 ||
+          dest_format == MTL::PixelFormatDepth24Unorm_Stencil8) {
+        desc->setStencilAttachmentPixelFormat(dest_format);
+      }
+    }
 
-  uint32_t sample_count = 1;
-  if (key.dest_msaa_samples == xenos::MsaaSamples::k2X) {
-    sample_count = 2;
-  } else if (key.dest_msaa_samples == xenos::MsaaSamples::k4X) {
-    sample_count = 4;
+    uint32_t sample_count = 1;
+    if (key.dest_msaa_samples == xenos::MsaaSamples::k2X) {
+      sample_count = 2;
+    } else if (key.dest_msaa_samples == xenos::MsaaSamples::k4X) {
+      sample_count = 4;
+    }
+    desc->setSampleCount(sample_count);
   }
-  desc->setSampleCount(sample_count);
 
   MTL::RenderPipelineState* pipeline =
       device_->newRenderPipelineState(desc, &error);
@@ -9382,7 +9690,11 @@ fragment TransferDepthOut transfer_ps(
     return nullptr;
   }
 
-  pipeline_map.emplace(pipeline_key, pipeline);
+  if (draw_pass) {
+    draw_pass_transfer_pipelines_.emplace(draw_pass_key, pipeline);
+  } else {
+    pipeline_map.emplace(pipeline_key, pipeline);
+  }
 
   return pipeline;
 }

@@ -4205,6 +4205,13 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "parts of the screen flicker or show garbage after a clear. Applies "
                  "at once.",
                  true);
+  AddBoolSetting(performance.items, "metal_transfer_in_draw_pass", "Copy Buffers in the Draw Pass",
+                 "When the game reuses video memory as another buffer, the copy "
+                 "into it is drawn at the start of the next draw's GPU pass "
+                 "instead of in passes of its own, which cost more than the copy "
+                 "itself (GTA IV has about 36 of them a frame). Turn off if "
+                 "parts of the screen show old or wrong contents. Applies at once.",
+                 true);
   AddBoolSetting(performance.items, "strip_merge", "Merge Tiled Strips",
                  "Games that draw a frame too big for the Xbox 360's video memory "
                  "(GTA IV, Halo 3) draw it as two to four strips, running every "

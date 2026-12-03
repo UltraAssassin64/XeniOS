@@ -98,6 +98,7 @@ DECLARE_bool(skip_unchanged_render_target_transfers);
 DECLARE_bool(clear_quad_skip_transfers);
 DECLARE_bool(clear_quad_constant_fills);
 DECLARE_bool(clear_quad_dontcare_loads);
+DECLARE_bool(metal_transfer_in_draw_pass);
 DECLARE_bool(strip_merge_log);
 DECLARE_bool(metal_spirv2air_self_test);
 DEFINE_bool(
@@ -3430,6 +3431,15 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             cvars::clear_quad_constant_fills ? "on" : "off",
             render_target_cache_->TakeClearQuadDontCarePasses(),
             cvars::clear_quad_dontcare_loads ? "on" : "off");
+        uint64_t draw_pass_transfers, own_pass_transfers;
+        render_target_cache_->TakeDrawPassTransferCounts(draw_pass_transfers,
+                                                         own_pass_transfers);
+        XELOGI(
+            "Metal render target transfer passes over {} frames: {} drawn in "
+            "the next draw's pass, {} in passes of their own "
+            "(metal_transfer_in_draw_pass {})",
+            draw_stats_.frames, draw_pass_transfers, own_pass_transfers,
+            cvars::metal_transfer_in_draw_pass ? "on" : "off");
       }
       if (cvars::occlusion_query_enable) {
         XELOGI(
@@ -3728,6 +3738,17 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     }
   }
   ++draw_stats_.issued;
+  // metal_transfer_in_draw_pass: render target transfers that Update left
+  // for this draw's render pass are drawn in a pass of their own if the draw
+  // ends without drawing them (skipped, failed, or a pass they can't go in).
+  struct PendingDrawPassTransfersFlush {
+    MetalRenderTargetCache* cache;
+    ~PendingDrawPassTransfersFlush() {
+      if (cache) {
+        cache->FlushPendingDrawPassTransfers();
+      }
+    }
+  } pending_draw_pass_transfers_flush{render_target_cache_.get()};
   if (edram_mode == xenos::EdramMode::kCopy) {
     ++draw_stats_.copies;
     return IssueCopy();
@@ -3878,6 +3899,8 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
         !use_tessellation_emulation && !zpd_query_active_ &&
         regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type ==
             xenos::PrimitiveType::kRectangleList);
+    render_target_cache_->SetDrawPassTransfersAllowed(UseSpirvCrossPath() &&
+                                                      !zpd_query_active_);
     if (!render_target_cache_->Update(is_rasterization_done,
                                       normalized_depth_control,
                                       normalized_color_mask, *vertex_shader)) {
@@ -3933,6 +3956,18 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     const StripMerge::Layout& layout = strip_merge_.layout();
     render_area_needed_height_ = std::max(
         render_area_needed_height_, layout.strip_count * layout.band_rows);
+  }
+  // metal_transfer_in_draw_pass: the transfers drawn before this draw in its
+  // pass need their area too.
+  if (render_area_needed_width_ && render_area_needed_height_ &&
+      render_target_cache_ &&
+      render_target_cache_->HasPendingDrawPassTransfers()) {
+    render_area_needed_width_ =
+        std::max(render_area_needed_width_,
+                 render_target_cache_->pending_draw_pass_transfers_right());
+    render_area_needed_height_ =
+        std::max(render_area_needed_height_,
+                 render_target_cache_->pending_draw_pass_transfers_bottom());
   }
 
   // A draw reading what a resolve in the open command buffer wrote is split
@@ -5623,6 +5658,27 @@ bool MetalCommandProcessor::IssueDrawMsl(
       XELOGE("SPIRV-Cross: failed to begin the render pass for a draw");
       return true;
     }
+  }
+  // metal_transfer_in_draw_pass: render target transfers Update left for this
+  // pass are drawn first in it, instead of in passes of their own.
+  if (render_target_cache_ &&
+      render_target_cache_->HasPendingDrawPassTransfers()) {
+    if (!render_target_cache_->EncodePendingDrawPassTransfers(
+            current_render_encoder_, current_render_pass_descriptor_,
+            current_render_area_width_, current_render_area_height_)) {
+      // Drawn in their own passes, which end this one.
+      render_target_cache_->FlushPendingDrawPassTransfers();
+      if (!current_render_encoder_) {
+        clear_quad_pass_begin_ = true;
+        BeginCommandBuffer();
+        clear_quad_pass_begin_ = false;
+        if (!current_command_buffer_ || !current_render_encoder_) {
+          XELOGE("SPIRV-Cross: failed to begin the render pass for a draw");
+          return true;
+        }
+      }
+    }
+    ResetMslRenderEncoderStateCache();
   }
 
   // Viewport info for system constants (same as the MSC path).
