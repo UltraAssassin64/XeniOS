@@ -4187,6 +4187,24 @@ The fix (one PR, two settings, default on, Settings > Performance):
   clear rules (b1af182eb, efdafb9a6, 89f45b9a8, fab185b54, cfc731fca,
   8b5dacc83) on top of this.
 
+## Splinter Cell: Conviction black title screen (owner's trace of build 9737+, 2026-12-03)
+
+- Not a hang: the game suspends its own main thread by design. The Terminate
+  crash was fixed by PR #12.
+- The `.xtr` traces (parsed with the PR 17 `tools/gpu_trace` parser plus
+  LOAD_ALU_CONSTANT 0x2F support) and the color resolve probes (PR #14) show
+  the HDR scene, bloom and downsamples resolved with RB_COPY_DEST_INFO
+  `000A6D02`: k_16_16_16_16, number format 3 (signed integer), exp bias +10.
+  The composite samples them as signed integer textures with exp_adjust -15
+  or -16. Constants and the final pass were valid.
+- The resolve shaders only special-cased number format 2, so these were
+  packed as unorm: every bright value became 0xFFFF, which reads back as -1
+  in a signed texture, so the screen went black.
+- Fix: `resolve.xesli` sets `dest_signed_integer_16` for number format 3 with
+  16-bit formats and scales by 1/32767; the 16/32/64 bpp full resolves then
+  pack with `XePackR16G16(B16A16)SNormRound` (stored int = round(v * 2^bias),
+  clamped to +-32767). 8-bit signed integer destinations are not handled.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

@@ -44,6 +44,12 @@ entry_inputs_end_code_begin_compute_xe
   uint4_xe packed_01, packed_23;
   XePack64bpp4Pixels(pixel_0, pixel_1, pixel_2, pixel_3,
                      resolve_info.dest_format, packed_01, packed_23);
+  dont_flatten_xe if (resolve_info.dest_signed_integer_16) {
+    packed_01.xy = XePackR16G16B16A16SNormRound(pixel_0);
+    packed_01.zw = XePackR16G16B16A16SNormRound(pixel_1);
+    packed_23.xy = XePackR16G16B16A16SNormRound(pixel_2);
+    packed_23.zw = XePackR16G16B16A16SNormRound(pixel_3);
+  }
   dont_flatten_xe
   if (pixel_index.x == 0u &&
       resolve_info.half_pixel_offset_fill_source.x != 0u) {
