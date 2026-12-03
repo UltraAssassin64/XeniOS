@@ -1884,6 +1884,8 @@ bool MetalCommandProcessor::SetupContext() {
     XELOGE("Failed to initialize Metal render target cache");
     return false;
   }
+  render_target_cache_->SetStripMerge(&strip_merge_);
+  strip_merge_.SetBackend(this);
 
   // Initialize shader translation pipeline
   if (!InitializeShaderTranslation()) {
@@ -2296,6 +2298,10 @@ void MetalCommandProcessor::WaitForPendingCompletionHandlers() {
 }
 
 void MetalCommandProcessor::ShutdownContext() {
+  strip_merge_.SetBackend(nullptr);
+  if (render_target_cache_) {
+    render_target_cache_->SetStripMerge(nullptr);
+  }
   // End any active render encoder before shutdown
   if (current_render_encoder_) {
     current_render_encoder_->endEncoding();
@@ -3823,6 +3829,22 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     normalized_color_mask = pixel_shader ? draw_util::GetNormalizedColorMask(
                                                regs, ps_writes_color_targets)
                                          : 0;
+    // Strip merge (strip_merge.h): the draw-level checks of a tiling
+    // session's first strip.
+    if (strip_merge_.recording()) {
+      StripMerge::DrawInfo strip_merge_draw;
+      strip_merge_draw.vertex_shader = vertex_shader;
+      strip_merge_draw.pixel_shader = pixel_shader;
+      strip_merge_draw.banded =
+          is_rasterization_done && strip_merge_.IsSurfaceBanded();
+      strip_merge_draw.frame_space = strip_merge_.IsFrameSpace();
+      strip_merge_draw.memexport = memexport_used;
+      strip_merge_draw.pixel_position =
+          pixel_shader && regs.Get<reg::SQ_PROGRAM_CNTL>().param_gen;
+      strip_merge_draw.tessellated =
+          primitive_processing_result.IsTessellated();
+      strip_merge_.CheckDraw(strip_merge_draw);
+    }
     // clear_quad_skip_transfers: a rectangle whose pixels may all be written.
     render_target_cache_->SetClearQuadCandidate(
         is_rasterization_done && !memexport_used &&
@@ -7187,6 +7209,39 @@ bool MetalCommandProcessor::IssueDrawMsl(
   return true;
 }
 
+const char* MetalCommandProcessor::StripMergeBegin(
+    const StripMerge::Layout& layout) {
+  // Never reached: without a carry (StripMergeSeedCarry) no session is
+  // planned to merge.
+  return "merging isn't implemented in this build (watching only)";
+}
+
+bool MetalCommandProcessor::StripMergeSeedCarry(
+    const StripMerge::Layout& layout, uint32_t band) {
+  // A verified session would seed the carry of the first merged one here.
+  // Watching only: log it once per layout, and keep learning.
+  if (band == 0 &&
+      (strip_merge_logged_layout_.strip_count != layout.strip_count ||
+       strip_merge_logged_layout_.band_rows != layout.band_rows ||
+       strip_merge_logged_layout_.pitch_tiles_at_32bpp !=
+           layout.pitch_tiles_at_32bpp ||
+       strip_merge_logged_layout_.msaa_samples != layout.msaa_samples)) {
+    strip_merge_logged_layout_ = layout;
+    XELOGI(
+        "Strip merge: tiling verified, would merge: {} strips of {} rows "
+        "({} frame rows), pitch {} tiles, {}x MSAA, {} first-strip-only "
+        "draws, {} strip-own resolves",
+        layout.strip_count, layout.band_rows, layout.frame_rows,
+        layout.pitch_tiles_at_32bpp, 1u << uint32_t(layout.msaa_samples),
+        layout.first_strip_draws.size(), layout.resolve_bottoms.size());
+  }
+  if (!(++strip_merge_would_merge_sessions_ % 600)) {
+    XELOGI("Strip merge: {} tiling sessions verified so far",
+           strip_merge_would_merge_sessions_);
+  }
+  return false;
+}
+
 bool MetalCommandProcessor::IssueCopy() {
   // Finish any in-flight rendering so render target contents are visible to
   // resolve logic.
@@ -7200,6 +7255,12 @@ bool MetalCommandProcessor::IssueCopy() {
   if (!render_target_cache_) {
     XELOGW("MetalCommandProcessor::IssueCopy - No render target cache");
     return true;
+  }
+
+  // Strip merge (strip_merge.h): learning records the strip-own resolves.
+  if (strip_merge_.recording()) {
+    uint32_t strip_merge_resolve_clear_bottom = 0;
+    strip_merge_.NoteResolve(trace_writer_, strip_merge_resolve_clear_bottom);
   }
 
   uint32_t written_address = 0;

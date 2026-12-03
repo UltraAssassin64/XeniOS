@@ -123,6 +123,8 @@ DECLARE_bool(skip_unchanged_render_target_transfers);
 DECLARE_bool(clear_quad_skip_transfers);
 DECLARE_bool(clear_quad_constant_fills);
 DECLARE_bool(msaa_samples_as_pixels);
+DECLARE_bool(strip_merge);
+DECLARE_bool(strip_merge_log);
 
 DEFINE_int32(priority_class, 0,
              "Forces Xenia to use different process priority than default one. "
@@ -2276,12 +2278,14 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
       "Settings at launch: context_promote_vec128 {}, occlusion_query_enable "
       "{}, native_stencil_value_output {}, "
       "skip_unchanged_render_target_transfers {}, msaa_samples_as_pixels {}, "
-      "clear_quad_skip_transfers {}, clear_quad_constant_fills {}",
+      "clear_quad_skip_transfers {}, clear_quad_constant_fills {}, "
+      "strip_merge {}, strip_merge_log {}",
       cvars::context_promote_vec128, cvars::occlusion_query_enable,
       cvars::native_stencil_value_output,
       cvars::skip_unchanged_render_target_transfers,
       cvars::msaa_samples_as_pixels, cvars::clear_quad_skip_transfers,
-      cvars::clear_quad_constant_fills);
+      cvars::clear_quad_constant_fills, cvars::strip_merge,
+      cvars::strip_merge_log);
   kernel::shim::StartGuestValueWatch();
 
   auto main_thread = kernel_state_->LaunchModule(module);

@@ -862,6 +862,34 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
           vertex_shader));
   last_update_height_used_ = height_used;
 
+  // Strip merge (strip_merge.h), learning: merged render targets would hold
+  // a band of the strip's rows per strip, so a draw on the strip surface
+  // reaching past them can't be merged, and the last strip's draws must leave
+  // the rows past the frame alone. The window offset stays in the viewport
+  // on the host, the bases are the strip surface's own.
+  if (strip_merge_ && !interlock_barrier_only && strip_merge_->learning()) {
+    bool banded = strip_merge_->IsBanded(pitch_tiles_at_32bpp, msaa_samples);
+    if (banded && height_used > strip_merge_->layout().band_rows) {
+      strip_merge_->Fail("a draw reaching past the strip's rows");
+    }
+    if (strip_merge_->checking_draw_tiles()) {
+      uint32_t tile_height_samples =
+          xenos::kEdramTileHeightSamples >>
+          uint32_t(msaa_samples >= xenos::MsaaSamples::k2X);
+      uint32_t tile_rows =
+          (height_used + tile_height_samples - 1) / tile_height_samples;
+      uint32_t rts_remaining_tiles = depth_and_color_rts_used_bits;
+      uint32_t rt_index_tiles;
+      while (xe::bit_scan_forward(rts_remaining_tiles, &rt_index_tiles)) {
+        rts_remaining_tiles &= ~(uint32_t(1) << rt_index_tiles);
+        uint32_t rt_pitch_tiles = pitch_tiles_at_32bpp << uint32_t(
+                                      (rts_are_64bpp >> rt_index_tiles) & 1);
+        strip_merge_->NoteDrawTiles(edram_bases[rt_index_tiles],
+                                    tile_rows * rt_pitch_tiles, banded);
+      }
+    }
+  }
+
   // A depth clear through a 4x view of tiles a 1x or 2x depth render target
   // owns goes to the owner, before anything of this update exists: no render
   // target is created, no ownership changes, and the render targets stay as

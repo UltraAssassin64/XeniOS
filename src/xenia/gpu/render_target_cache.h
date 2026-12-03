@@ -26,6 +26,7 @@
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/shader.h"
+#include "xenia/gpu/strip_merge.h"
 #include "xenia/gpu/xenos.h"
 
 DECLARE_bool(depth_transfer_not_equal_test);
@@ -214,6 +215,9 @@ class RenderTargetCache {
     clear_quad_candidate_ = candidate;
     clear_quad_pixel_shader_writes_depth_ = pixel_shader_writes_depth;
   }
+  // Strip merge (strip_merge.h): Update runs the learning checks of the
+  // render targets a tiling session's draws claim.
+  void SetStripMerge(StripMerge* strip_merge) { strip_merge_ = strip_merge; }
   // Whether the last Update wrote the draw's depth or stencil into the 1x or
   // 2x render target owning the tiles instead of binding the 4x view the guest
   // set up: the update changed nothing else, and the draw must not be drawn.
@@ -710,6 +714,7 @@ class RenderTargetCache {
 
   DrawExtentEstimator draw_extent_estimator_;
   uint32_t last_update_height_used_ = 0;
+  StripMerge* strip_merge_ = nullptr;
   // The guest MSAA of the surface the last Update bound as 1x render targets
   // of its samples (msaa_samples_as_pixels), or k1X.
   xenos::MsaaSamples last_update_samples_as_pixels_ = xenos::MsaaSamples::k1X;
