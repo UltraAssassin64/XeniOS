@@ -11153,6 +11153,11 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
   XeniaConsoleLibraryView* console_library_view_;
   NSUInteger console_library_background_generation_;
   BOOL console_launching_;
+  // Leaving a game in the Console theme: the black the game fades to, whether
+  // it's fully black yet, and whether the library should come up once it is.
+  XeniaGameLaunchCurtain* console_exit_curtain_;
+  BOOL console_exit_black_;
+  BOOL console_exit_reveal_;
 }
 
 - (void)setGameRunning:(BOOL)game_running {
@@ -13099,8 +13104,14 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
 
   self.gameStopInProgress = YES;
   self.gameRunning = NO;
-  self.launcherOverlay.hidden = NO;
-  self.launcherOverlay.alpha = 1.0;
+  if (XeniaConsoleThemeOn() && console_library_view_) {
+    // The game fades to black; the library comes up out of the black once
+    // the game has stopped (showLauncherOverlay).
+    [self beginConsoleExitCurtain];
+  } else {
+    self.launcherOverlay.hidden = NO;
+    self.launcherOverlay.alpha = 1.0;
+  }
   xe_request_current_orientation(self);
   self.statusLabel.text = @"Stopping game...";
 
@@ -13113,8 +13124,61 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
     dispatch_async(dispatch_get_main_queue(), ^{
       self.gameStopInProgress = NO;
       self.statusLabel.text = @"No active game to stop.";
+      if (console_exit_curtain_) {
+        self.launcherOverlay.hidden = NO;
+        self.launcherOverlay.alpha = 1.0;
+        [self liftConsoleExitCurtain];
+      }
     });
   });
+}
+
+// Leaving a game in the Console theme: the game fades to black, then the
+// library fades in out of the black and its games pop up, as the
+// dashboard's do.
+- (void)beginConsoleExitCurtain {
+  if (console_exit_curtain_) {
+    return;
+  }
+  console_exit_curtain_ = [[XeniaGameLaunchCurtain curtainInView:self.view] retain];
+  console_exit_black_ = NO;
+  console_exit_reveal_ = NO;
+  XeniaGameLaunchCurtain* curtain = console_exit_curtain_;
+  [curtain fadeToBlackOver:0.35
+                completion:^{
+                  if (curtain != console_exit_curtain_) {
+                    return;
+                  }
+                  console_exit_black_ = YES;
+                  if (console_exit_reveal_) {
+                    [self revealFromConsoleExitCurtain];
+                  }
+                }];
+}
+
+// The game has stopped: once the screen is black, the library comes up.
+- (void)liftConsoleExitCurtain {
+  if (!console_exit_curtain_) {
+    // The game ended on its own: it fades to black first all the same.
+    [self beginConsoleExitCurtain];
+  }
+  if (console_exit_black_) {
+    [self revealFromConsoleExitCurtain];
+  } else {
+    console_exit_reveal_ = YES;
+  }
+}
+
+- (void)revealFromConsoleExitCurtain {
+  XeniaGameLaunchCurtain* curtain = [console_exit_curtain_ autorelease];
+  console_exit_curtain_ = nil;
+  console_exit_black_ = NO;
+  console_exit_reveal_ = NO;
+  [curtain liftAfter:0.15];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.3 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   [console_library_view_ playEntrance];
+                 });
 }
 
 - (void)refreshSignedInProfileUI {
@@ -15199,10 +15263,7 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
   if (!art && remote_art) {
     art = xe_cached_game_art(game.title_id);
   }
-  if (!art) {
-    art = XeniaImageFromBytes(game.icon_data);
-  }
-  const BOOL vertical = console_library_view_.vertical;
+  const uint32_t base_rgb = XeniaPromptThemeSetting() == XeniaPromptThemeLight ? 0xE9ECF0 : 0x10151D;
   console_launching_ = YES;
   [console_library_view_ pressFocusedGameWithCompletion:^{
     XeniaGameLaunchCurtain* curtain = [XeniaGameLaunchCurtain curtainInView:self.view];
@@ -15218,7 +15279,11 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
       }
     };
     if (style == "art") {
-      [curtain revealArt:art title:name vertical:vertical completion:start];
+      [curtain revealArt:art
+                   title:name
+                    from:[console_library_view_ focusedArtFrameInView:curtain]
+                 baseRGB:base_rgb
+              completion:start];
     } else {
       [curtain fadeToBlackWithCompletion:start];
     }
@@ -16811,6 +16876,12 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
   }
   self.launcherOverlay.hidden = NO;
   self.statusLabel.text = @"";
+  // Console theme: the library comes up out of the black the game faded to.
+  const BOOL console_exit = XeniaConsoleThemeOn() && console_library_view_ != nil;
+  if (console_exit) {
+    self.launcherOverlay.alpha = 1.0;
+    [self liftConsoleExitCurtain];
+  }
   [self refreshImportedGames];
   [self refreshSignedInProfileUI];
   [self updateJITStatusIndicator];

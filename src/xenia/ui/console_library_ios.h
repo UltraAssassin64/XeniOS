@@ -88,9 +88,12 @@ typedef NS_ENUM(NSInteger, XeniaConsoleLibraryLayout) {
 // A cover or art that arrived later (a download), in place.
 - (void)setCover:(UIImage*)cover art:(UIImage*)art forGameAtIndex:(NSInteger)index;
 - (void)reloadBackground;
-// The games slide in from the right and settle, as the dashboard's My Games
-// does on arrival.
+// The games fade in and pop up into place one after another, as the
+// dashboard's My Games does on arrival; waits for the games if there are none
+// yet.
 - (void)playEntrance;
+// Where the focused game's art (the Shelf's) or cover (Cards) is, in |view|.
+- (CGRect)focusedArtFrameInView:(UIView*)view;
 // The focused game dips and comes back; then |completion|.
 - (void)pressFocusedGameWithCompletion:(void (^)(void))completion;
 - (void)setProfileName:(NSString*)name
@@ -102,17 +105,23 @@ typedef NS_ENUM(NSInteger, XeniaConsoleLibraryLayout) {
                       actions:(const xe::ui::apple::ControllerActionSet&)actions;
 @end
 
-// Over everything while a game starts (Settings > UI > Game Launch).
-// Xbox 360 style: the screen fades to black, the game starts under it, and
-// the black lifts. Game art: the library fades away from the bottom (from the
-// left when wide) to the game's art across the screen, the game starts under
-// it, and the art stays for the game art delay before fading into the game.
+// Over everything while a game starts or stops (Settings > UI & Theme > Game
+// Launch). Xbox 360 style: the screen fades to black, the game starts under
+// it, and the black lifts. Game art: the library fades away while the game's
+// art grows out of its place and settles (upright: across the width, its top
+// and bottom fading in, the bottom first; wide: filling the screen, dimmed),
+// drifting slowly larger under the title and "Loading…"; the game starts
+// under it and the art stays for the game art delay.
 @interface XeniaGameLaunchCurtain : UIView
 + (instancetype)curtainInView:(UIView*)host;
+- (void)fadeToBlackOver:(NSTimeInterval)duration completion:(void (^)(void))completion;
 - (void)fadeToBlackWithCompletion:(void (^)(void))completion;
+// |start| is where the art was, in the curtain's coordinates (empty: it
+// fades in where it rests); |base_rgb| the library's colour.
 - (void)revealArt:(UIImage*)art
             title:(NSString*)title
-         vertical:(BOOL)vertical
+             from:(CGRect)start
+          baseRGB:(uint32_t)base_rgb
        completion:(void (^)(void))completion;
 // Fades out after |delay| seconds and removes itself.
 - (void)liftAfter:(NSTimeInterval)delay;

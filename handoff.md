@@ -4148,6 +4148,16 @@ Changes:
   Settings: the UI and theme options moved to their own page, Settings > UI &
   Theme (owner's pick), grouped Theme, Library, Library Background, Game
   Launch, Prompts & Keyboard, Sounds, Pop-Ups & Menus.
+- Fourth pass (owner's review, 2026-12-03): the Shelf's art runs edge to
+  edge behind the header and fades into the library (to the foot upright,
+  towards the grid wide); the grid's covers fade out under it as they scroll,
+  and the focused cover grows like the focused case. Game Art launch: the art
+  grows out of its place while the library washes away, settling across the
+  width (upright, its top and bottom fading in, the bottom first) or filling
+  the screen dimmed (wide), drifting larger under the title, a spinner and
+  "Loading…". Leaving a game (Console theme): the game fades to black, the
+  library comes up out of it and the games pop up; the same pop-up plays at
+  start-up once the games are in.
 
 - Plan and mockups: plan doc "Profile overhaul and XeniOS Guide: design",
   canvas page "Profiles & Guide". Owner's decisions: Live per profile, the

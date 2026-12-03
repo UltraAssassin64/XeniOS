@@ -165,6 +165,10 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   uint16_t prev_buttons_;
   CGSize built_for_size_;
   BOOL pressing_;
+  // playEntrance before the games arrived: it plays once they do. A rebuild
+  // just after it started plays it again for the new views.
+  BOOL entrance_pending_;
+  CFTimeInterval entrance_started_;
 }
 
 @synthesize focus = focus_;
@@ -270,6 +274,10 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   games_ = [games copy] ?: [[NSArray alloc] init];
   focus_ = games_.count ? std::clamp<NSInteger>(focus, 0, NSInteger(games_.count) - 1) : -1;
   [self rebuild];
+  if (games_.count &&
+      (entrance_pending_ || CACurrentMediaTime() - entrance_started_ < 0.45)) {
+    [self playEntrance];
+  }
 }
 
 - (void)setCover:(UIImage*)cover art:(UIImage*)art forGameAtIndex:(NSInteger)index {
@@ -442,6 +450,7 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   [body_ release];
   [card_views_ removeAllObjects];
   [grid_views_ removeAllObjects];
+  [hero_ removeFromSuperview];
   hero_ = nil;
   grid_ = nil;
   const CGRect safe = [self safeBounds];
@@ -798,38 +807,61 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
 // ---------------------------------------------------------------------------
 - (void)buildShelf {
   const CGRect safe = [self safeBounds];
-  const CGFloat height = body_.bounds.size.height;
+  const CGRect body = body_.frame;
   const CGFloat left = CGRectGetMinX(safe) + kPad;
   const CGFloat width = safe.size.width - kPad * 2;
   const BOOL vertical = self.vertical;
+  // The art runs to the screen's edges, behind the header, and fades into
+  // the library; the grid starts where it has faded and its covers fade out
+  // under it as they scroll up.
+  CGRect hero_frame;
   CGRect grid_frame;
   if (vertical) {
-    const CGFloat hero_height = std::round(std::clamp<CGFloat>(height * 0.44, 200, 460));
-    hero_ = [[[UIView alloc] initWithFrame:CGRectMake(left, 6, width, hero_height)] autorelease];
-    grid_frame = CGRectMake(left, hero_height + 18, width, std::max<CGFloat>(height - hero_height - 18, 0));
-    // Larger covers when upright: three across.
+    const CGFloat art_bottom =
+        CGRectGetMinY(body) + std::round(std::clamp<CGFloat>(body.size.height * 0.5, 230, 520));
+    hero_frame = CGRectMake(0, 0, self.bounds.size.width, art_bottom);
+    const CGFloat grid_top = art_bottom - CGRectGetMinY(body) - 26;
+    grid_frame = CGRectMake(left, grid_top, width, std::max<CGFloat>(body.size.height - grid_top, 0));
     columns_ = width >= 600 ? 4 : 3;
   } else {
-    const CGFloat hero_width = std::round(std::min<CGFloat>(400, width * 0.42));
-    hero_ = [[[UIView alloc] initWithFrame:CGRectMake(left, 6, hero_width, height - 18)]
-        autorelease];
-    const CGFloat grid_x = left + hero_width + kPad;
-    grid_frame = CGRectMake(grid_x, 6, CGRectGetMaxX(safe) - kPad - grid_x, height - 12);
+    const CGFloat text_width = std::round(std::min<CGFloat>(380, width * 0.4));
+    const CGFloat art_right = left + text_width + kPad * 2;
+    hero_frame = CGRectMake(0, 0, art_right, CGRectGetMaxY(body));
+    const CGFloat grid_x = left + text_width + kPad;
+    grid_frame = CGRectMake(grid_x, 0, CGRectGetMaxX(safe) - kPad - grid_x, body.size.height);
     columns_ = grid_frame.size.width >= 560 ? 5 : 4;
   }
-  hero_.layer.cornerRadius = 14;
+  hero_ = [[[UIView alloc] initWithFrame:hero_frame] autorelease];
   hero_.clipsToBounds = YES;
-  [body_ addSubview:hero_];
+  [self insertSubview:hero_ aboveSubview:body_];
 
-  grid_ = [[[UIScrollView alloc] initWithFrame:grid_frame] autorelease];
+  // The grid clips with soft edges, wide enough for a focused cover to grow.
+  const CGFloat margin = 10;
+  UIView* container = [[[UIView alloc]
+      initWithFrame:CGRectInset(grid_frame, -margin, 0)] autorelease];
+  container.clipsToBounds = YES;
+  CAGradientLayer* edges = [CAGradientLayer layer];
+  edges.frame = container.bounds;
+  const CGFloat h = std::max<CGFloat>(container.bounds.size.height, 1);
+  const CGFloat top_fade = (vertical ? 40 : 16) / h;
+  const CGFloat bottom_fade = 16 / h;
+  edges.colors = @[ (id)[UIColor clearColor].CGColor, (id)[UIColor blackColor].CGColor,
+                    (id)[UIColor blackColor].CGColor, (id)[UIColor clearColor].CGColor ];
+  edges.locations = @[ @0, @(top_fade), @(1 - bottom_fade), @1 ];
+  container.layer.mask = edges;
+  [body_ addSubview:container];
+
+  grid_ = [[[UIScrollView alloc] initWithFrame:CGRectInset(container.bounds, margin, 0)]
+      autorelease];
   grid_.showsVerticalScrollIndicator = NO;
   grid_.alwaysBounceVertical = YES;
   grid_.clipsToBounds = NO;
-  [body_ addSubview:grid_];
+  [container addSubview:grid_];
   const CGFloat gap = 12;
   const CGFloat cell =
       std::floor((grid_frame.size.width - gap * (columns_ - 1)) / columns_);
   const CGFloat cell_height = std::round(cell * kCoverAspect);
+  const CGFloat top_inset = vertical ? 34 : 16;
   for (NSInteger i = 0; i < NSInteger(games_.count); ++i) {
     UIControl* view = [[[UIControl alloc] init] autorelease];
     view.tag = i;
@@ -839,10 +871,11 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
     view.layer.shadowOffset = CGSizeMake(0, 3);
     view.isAccessibilityElement = YES;
     view.accessibilityLabel = games_[i].title;
-    view.frame = CGRectMake((i % columns_) * (cell + gap), 6 + (i / columns_) * (cell_height + gap),
-                            cell, cell_height);
+    view.frame = CGRectMake((i % columns_) * (cell + gap),
+                            top_inset + (i / columns_) * (cell_height + gap), cell, cell_height);
     UIView* cover = MakeCover(games_[i], 8);
     cover.frame = view.bounds;
+    cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [view addSubview:cover];
     [view addTarget:self action:@selector(gameTapped:) forControlEvents:UIControlEventTouchUpInside];
     UILongPressGestureRecognizer* hold = [[[UILongPressGestureRecognizer alloc]
@@ -853,8 +886,8 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
     [grid_views_ addObject:view];
   }
   const NSInteger rows = (NSInteger(games_.count) + columns_ - 1) / columns_;
-  grid_.contentSize = CGSizeMake(grid_frame.size.width, 12 + rows * (cell_height + gap));
-  grid_.contentInset = UIEdgeInsetsMake(0, 0, 8, 0);
+  grid_.contentSize =
+      CGSizeMake(grid_frame.size.width, top_inset + rows * (cell_height + gap) + 10);
   [self updateShelf:NO];
 }
 
@@ -862,13 +895,13 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   PromptPalette p = [self palette];
   UIButton* button = [UIButton buttonWithType:UIButtonTypeCustom];
   [button setTitle:title forState:UIControlStateNormal];
-  button.titleLabel.font = [UIFont systemFontOfSize:primary ? 15 : 13
+  button.titleLabel.font = [UIFont systemFontOfSize:primary ? 16 : 13
                                              weight:primary ? UIFontWeightBold
                                                             : UIFontWeightSemibold];
   button.titleLabel.adjustsFontSizeToFitWidth = YES;
   button.titleLabel.minimumScaleFactor = 0.8;
   [button setTitleColor:Color(primary ? kAccentText : p.text) forState:UIControlStateNormal];
-  button.backgroundColor = primary ? Color(kAccent) : Color(p.row, 0.9);
+  button.backgroundColor = primary ? Color(kAccent) : Color(p.row, 0.85);
   button.layer.cornerRadius = 10;
   if (!primary) {
     button.layer.borderWidth = 1;
@@ -878,20 +911,50 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   return button;
 }
 
-- (void)updateShelf:(BOOL)animated {
-  PromptPalette p = [self palette];
+// The grid's covers: the focused one larger and in front, the others a
+// little dimmed, as the cases are in Cards.
+- (void)styleGrid:(BOOL)animated {
+  UIControl* focused_view = nil;
   for (UIControl* view in grid_views_) {
-    const BOOL focused = view.tag == focus_;
-    view.layer.borderColor = (focused ? Color(kAccent) : [UIColor clearColor]).CGColor;
-    view.layer.shadowOpacity = focused ? 0.35 : 0.12;
-    view.layer.shadowRadius = focused ? 10 : 3;
-    view.accessibilityTraits =
-        UIAccessibilityTraitButton | (focused ? UIAccessibilityTraitSelected : 0);
+    if (view.tag == focus_) {
+      focused_view = view;
+    }
   }
-  if (focus_ >= 0 && focus_ < NSInteger(grid_views_.count)) {
-    CGRect frame = CGRectInset(grid_views_[focus_].frame, 0, -10);
+  if (focused_view) {
+    [grid_ bringSubviewToFront:focused_view];
+  }
+  void (^apply)(void) = ^{
+    for (UIControl* view in grid_views_) {
+      const BOOL focused = view == focused_view;
+      view.transform = focused ? CGAffineTransformMakeScale(1.1, 1.1) : CGAffineTransformIdentity;
+      view.alpha = focused ? 1.0 : 0.82;
+      view.layer.borderColor = (focused ? Color(kAccent) : [UIColor clearColor]).CGColor;
+      view.layer.shadowOpacity = focused ? 0.45 : 0.12;
+      view.layer.shadowRadius = focused ? 12 : 3;
+      view.accessibilityTraits =
+          UIAccessibilityTraitButton | (focused ? UIAccessibilityTraitSelected : 0);
+    }
+  };
+  if (animated) {
+    [UIView animateWithDuration:kMoveDuration
+                          delay:0
+                        options:UIViewAnimationOptionBeginFromCurrentState |
+                                UIViewAnimationOptionAllowUserInteraction |
+                                UIViewAnimationOptionCurveEaseOut
+                     animations:apply
+                     completion:nil];
+  } else {
+    apply();
+  }
+  if (focused_view) {
+    CGRect frame = CGRectInset(focused_view.frame, 0, -16);
     [grid_ scrollRectToVisible:frame animated:animated];
   }
+}
+
+- (void)updateShelf:(BOOL)animated {
+  PromptPalette p = [self palette];
+  [self styleGrid:animated];
 
   NSArray<UIView*>* old_views = [[hero_.subviews copy] autorelease];
   if (focus_ < 0 || !hero_) {
@@ -903,9 +966,10 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   XeniaConsoleLibraryGame* game = games_[focus_];
   const BOOL vertical = self.vertical;
   const CGSize size = hero_.bounds.size;
-  hero_.backgroundColor = Color(game.tileRGB ? game.tileRGB : p.row);
+  const CGRect safe = [self convertRect:[self safeBounds] toView:hero_];
 
-  // The art across the panel (the cover when there's no art).
+  // The art, fading into the library: towards the foot when upright, towards
+  // the grid when wide, and a little under the header.
   UIView* art_layer = [[[UIView alloc] initWithFrame:hero_.bounds] autorelease];
   art_layer.userInteractionEnabled = NO;
   UIImage* art_image = game.art ?: game.image;
@@ -915,41 +979,57 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
     art.clipsToBounds = YES;
     art.frame = art_layer.bounds;
     [art_layer addSubview:art];
+  } else {
+    UIView* tile = [[[UIView alloc] initWithFrame:art_layer.bounds] autorelease];
+    tile.backgroundColor = Color(game.tileRGB ? game.tileRGB : p.row);
+    [art_layer addSubview:tile];
   }
-  // Fading into the panel's colour at the foot, where the text sits.
-  UIView* fade = [[[UIView alloc] initWithFrame:art_layer.bounds] autorelease];
-  CAGradientLayer* gradient = [CAGradientLayer layer];
-  gradient.frame = fade.bounds;
-  const uint32_t base = self.theme == XeniaPromptThemeLight ? 0xF4F5F7 : 0x10151D;
-  gradient.colors = @[
-    (id)Color(base, 0).CGColor, (id)Color(base, 0.55).CGColor, (id)Color(base, 0.92).CGColor,
-    (id)Color(base, 0.97).CGColor
-  ];
-  gradient.locations = @[ @0.2, @0.5, @0.78, @1 ];
-  [fade.layer addSublayer:gradient];
-  [art_layer addSubview:fade];
+  CAGradientLayer* fade = [CAGradientLayer layer];
+  fade.frame = art_layer.bounds;
+  if (vertical) {
+    fade.colors = @[ (id)Color(0, 0.45).CGColor, (id)Color(0, 1).CGColor, (id)Color(0, 1).CGColor,
+                     (id)Color(0, 0).CGColor ];
+    fade.locations = @[ @0, @0.22, @0.5, @1 ];
+  } else {
+    fade.startPoint = CGPointMake(0, 0.5);
+    fade.endPoint = CGPointMake(1, 0.5);
+    fade.colors = @[ (id)Color(0, 1).CGColor, (id)Color(0, 0.85).CGColor,
+                     (id)Color(0, 0).CGColor ];
+    fade.locations = @[ @0, @0.6, @1 ];
+  }
+  art_layer.layer.mask = fade;
   [hero_ addSubview:art_layer];
 
-  // Bottom up: the buttons, the progress, the details, the badge, the title.
+  // A wash of the library's colour behind the text, so it reads over any art.
   UIView* text_layer = [[[UIView alloc] initWithFrame:hero_.bounds] autorelease];
-  const CGFloat inner_x = 16;
-  const CGFloat inner = size.width - inner_x * 2;
-  CGFloat y = size.height - 16;
-  const CGFloat button_height = 40;
-  if (size.height >= 170) {
-    y -= button_height;
-    const CGFloat play_width = std::round((inner - 10) * 0.45);
-    UIButton* play = [self shelfButton:@"Play" primary:YES action:@selector(playTapped)];
-    play.frame = CGRectMake(inner_x, y, play_width, button_height);
-    [text_layer addSubview:play];
-    UIButton* options = [self shelfButton:@"Game Options"
-                                  primary:NO
-                                   action:@selector(optionsTapped)];
-    options.frame = CGRectMake(inner_x + play_width + 10, y, inner - play_width - 10,
-                               button_height);
-    [text_layer addSubview:options];
-    y -= 12;
+  const uint32_t base = self.theme == XeniaPromptThemeLight ? 0xE9ECF0 : 0x10151D;
+  CAGradientLayer* wash = [CAGradientLayer layer];
+  wash.frame = text_layer.bounds;
+  wash.colors = @[ (id)Color(base, 0).CGColor, (id)Color(base, 0.55).CGColor,
+                   (id)Color(base, 0.85).CGColor ];
+  wash.locations = vertical ? @[ @0.45, @0.75, @1 ] : @[ @0.4, @0.72, @1 ];
+  [text_layer.layer addSublayer:wash];
+
+  const CGFloat inner_x = std::max<CGFloat>(CGRectGetMinX(safe), 0) + kPad;
+  const CGFloat inner =
+      vertical ? std::min<CGFloat>(size.width, CGRectGetMaxX(safe)) - kPad - inner_x
+               : size.width - kPad * 2 - inner_x;
+  CGFloat y = size.height - (vertical ? 34 : 14);
+  if (!vertical) {
+    // Clear of the footer.
+    y = std::min<CGFloat>(y, CGRectGetMaxY(safe) - 54);
   }
+  const CGFloat button_height = 42;
+  y -= button_height;
+  const CGFloat play_width = std::round((inner - 10) * 0.55);
+  UIButton* play = [self shelfButton:@"Play" primary:YES action:@selector(playTapped)];
+  play.frame = CGRectMake(inner_x, y, play_width, button_height);
+  [text_layer addSubview:play];
+  UIButton* options = [self shelfButton:@"Game Options" primary:NO action:@selector(optionsTapped)];
+  options.frame =
+      CGRectMake(inner_x + play_width + 10, y, inner - play_width - 10, button_height);
+  [text_layer addSubview:options];
+  y -= 14;
   if (game.progress >= 0) {
     y -= 4;
     UIView* track = [[[UIView alloc] initWithFrame:CGRectMake(inner_x, y, inner, 4)] autorelease];
@@ -964,32 +1044,37 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
     [text_layer addSubview:track];
     y -= 8;
   }
-  UIFont* detail_font = [UIFont systemFontOfSize:12];
-  for (NSString* line in @[ game.status ?: @"", game.subtitle ?: @"" ]) {
-    if (!line.length) {
-      continue;
-    }
-    const CGFloat h = WrappedHeight(line, detail_font, inner, 2);
+  UIFont* detail_font = [UIFont systemFontOfSize:13];
+  if (game.subtitle.length) {
+    const CGFloat h = WrappedHeight(game.subtitle, detail_font, inner, 2);
     y -= h;
-    UILabel* label = MakeLabel(line, detail_font, p.muted);
+    UILabel* label = MakeLabel(game.subtitle, detail_font, p.muted);
     WrapByWord(label, 2);
     label.frame = CGRectMake(inner_x, y, inner, h);
     [text_layer addSubview:label];
-    y -= 3;
+    y -= 6;
   }
+  // The title, with the compatibility badge at the end of its last line's
+  // row, as on the cases.
   UILabel* pill = MakePill(game);
+  CGFloat title_width = inner;
   if (pill) {
-    y -= 21;
-    pill.frame = CGRectMake(inner_x, y + 2, pill.bounds.size.width, 17);
-    [text_layer addSubview:pill];
+    title_width = std::max<CGFloat>(inner - pill.bounds.size.width - 10, inner * 0.5);
   }
-  UIFont* title_font = RoundedFont(vertical || size.width >= 320 ? 22 : 19, UIFontWeightBold);
-  const CGFloat title_height = WrappedHeight(game.title, title_font, inner, 3);
-  y -= title_height + 2;
+  UIFont* title_font = RoundedFont(vertical || size.width >= 320 ? 26 : 21, UIFontWeightBold);
+  const CGFloat title_height = WrappedHeight(game.title, title_font, title_width, 3);
+  y -= title_height;
   UILabel* title = MakeLabel(game.title, title_font, p.text);
   WrapByWord(title, 3);
-  title.frame = CGRectMake(inner_x, std::max<CGFloat>(y, 10), inner, title_height);
+  title.frame = CGRectMake(inner_x, std::max<CGFloat>(y, 8), title_width, title_height);
   [text_layer addSubview:title];
+  if (pill) {
+    const CGFloat line = std::ceil(title_font.lineHeight);
+    pill.frame = CGRectMake(inner_x + inner - pill.bounds.size.width,
+                            CGRectGetMaxY(title.frame) - line + (line - 17) / 2,
+                            pill.bounds.size.width, 17);
+    [text_layer addSubview:pill];
+  }
   [hero_ addSubview:text_layer];
 
   if (!animated) {
@@ -1003,15 +1088,18 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   const CGAffineTransform from = vertical ? CGAffineTransformMakeTranslation(0, 28)
                                           : CGAffineTransformMakeTranslation(-28, 0);
   art_layer.alpha = 0;
-  art_layer.transform = from;
+  art_layer.transform = CGAffineTransformConcat(from, CGAffineTransformMakeScale(1.03, 1.03));
   text_layer.alpha = 0;
   text_layer.transform = CGAffineTransformMakeTranslation(0, 10);
-  [UIView animateWithDuration:0.38
+  [UIView animateWithDuration:0.42
       delay:0
       options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
       animations:^{
         art_layer.alpha = 1;
         art_layer.transform = CGAffineTransformIdentity;
+        for (UIView* view in old_views) {
+          view.alpha = 0;
+        }
       }
       completion:^(__unused BOOL finished) {
         for (UIView* view in old_views) {
@@ -1029,15 +1117,30 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
                    completion:nil];
 }
 
+- (CGRect)focusedArtFrameInView:(UIView*)view {
+  if (hero_) {
+    return [hero_ convertRect:hero_.bounds toView:view];
+  }
+  if (focus_ >= 0 && focus_ < NSInteger(card_views_.count)) {
+    UIView* cover = [card_views_[focus_] viewWithTag:kCover];
+    return [cover convertRect:cover.bounds toView:view];
+  }
+  return CGRectZero;
+}
+
 // ---------------------------------------------------------------------------
 // Motion.
 // ---------------------------------------------------------------------------
 - (void)playEntrance {
-  if (!body_) {
+  if (!body_ || !games_.count) {
+    // Once the games are in (at start-up they arrive a moment later).
+    entrance_pending_ = YES;
     return;
   }
-  // The header and footer fade up; the games slide in from the right one
-  // after another and settle, slightly larger at first.
+  entrance_pending_ = NO;
+  entrance_started_ = CACurrentMediaTime();
+  // The header and footer fade up, the art fades in, and the games pop up
+  // into place one after another, as My Games fills on the dashboard.
   for (UIView* view in @[ header_, footer_ ]) {
     view.alpha = 0;
   }
@@ -1046,29 +1149,41 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
                      header_.alpha = 1;
                      footer_.alpha = 1;
                    }];
-  NSMutableArray<UIView*>* views = [NSMutableArray array];
   if (hero_) {
-    [views addObject:hero_];
+    hero_.alpha = 0;
+    hero_.transform = CGAffineTransformMakeScale(1.04, 1.04);
+    [UIView animateWithDuration:0.55
+                          delay:0.05
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+                       hero_.alpha = 1;
+                       hero_.transform = CGAffineTransformIdentity;
+                     }
+                     completion:nil];
   }
-  [views addObjectsFromArray:card_views_.count ? card_views_ : grid_views_];
+  NSArray<UIControl*>* views = card_views_.count ? card_views_ : grid_views_;
   const CGRect visible = [body_ convertRect:body_.bounds toView:nil];
   NSInteger order = 0;
-  for (UIView* view in views) {
+  for (UIControl* view in views) {
     const CGRect frame = [view.superview convertRect:view.frame toView:nil];
     if (!CGRectIntersectsRect(frame, CGRectInset(visible, -40, -40))) {
       continue;
     }
     const CGFloat target_alpha = view.alpha;
+    const CGAffineTransform target = view.transform;
     view.alpha = 0;
-    view.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(1.06, 1.06),
-                                             CGAffineTransformMakeTranslation(70, 0));
-    [UIView animateWithDuration:0.5
-                          delay:0.08 + std::min<NSInteger>(order, 12) * 0.035
-                        options:UIViewAnimationOptionCurveEaseOut |
-                                UIViewAnimationOptionAllowUserInteraction
+    view.transform = CGAffineTransformConcat(
+        target, CGAffineTransformConcat(CGAffineTransformMakeScale(0.86, 0.86),
+                                        CGAffineTransformMakeTranslation(0, 22)));
+    [UIView animateWithDuration:0.55
+                          delay:0.12 + std::min<NSInteger>(order, 14) * 0.04
+         usingSpringWithDamping:0.72
+          initialSpringVelocity:0
+                        options:UIViewAnimationOptionAllowUserInteraction
                      animations:^{
                        view.alpha = target_alpha;
-                       view.transform = CGAffineTransformIdentity;
+                       view.transform = target;
                      }
                      completion:nil];
     ++order;
@@ -1090,11 +1205,12 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
     return;
   }
   pressing_ = YES;
+  const CGAffineTransform base = view.transform;
   [UIView animateWithDuration:0.09
       delay:0
       options:UIViewAnimationOptionCurveEaseIn
       animations:^{
-        view.transform = CGAffineTransformMakeScale(0.93, 0.93);
+        view.transform = CGAffineTransformConcat(base, CGAffineTransformMakeScale(0.93, 0.93));
       }
       completion:^(__unused BOOL finished) {
         [UIView animateWithDuration:0.16
@@ -1103,7 +1219,7 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
             initialSpringVelocity:0
             options:0
             animations:^{
-              view.transform = CGAffineTransformIdentity;
+              view.transform = base;
             }
             completion:^(__unused BOOL finished_back) {
               pressing_ = NO;
@@ -1215,7 +1331,15 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
 // ---------------------------------------------------------------------------
 // The launch curtain.
 // ---------------------------------------------------------------------------
-@implementation XeniaGameLaunchCurtain
+@implementation XeniaGameLaunchCurtain {
+  UIView* wash_;
+  UIImageView* art_view_;
+  CAGradientLayer* art_mask_;
+  UIView* dim_view_;
+  UIView* loading_;
+  CGSize settled_size_;
+  BOOL settled_;
+}
 
 + (instancetype)curtainInView:(UIView*)host {
   XeniaGameLaunchCurtain* curtain =
@@ -1228,13 +1352,21 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   return curtain;
 }
 
-- (void)fadeToBlackWithCompletion:(void (^)(void))completion {
+- (void)dealloc {
+  [wash_ release];
+  [art_view_ release];
+  [art_mask_ release];
+  [dim_view_ release];
+  [loading_ release];
+  [super dealloc];
+}
+
+- (void)fadeToBlackOver:(NSTimeInterval)duration completion:(void (^)(void))completion {
   void (^done)(void) = [[completion copy] autorelease];
   self.backgroundColor = [UIColor blackColor];
   self.alpha = 0;
-  // The dashboard's launch: everything dims to black over most of a second.
-  [UIView animateWithDuration:0.75
-      delay:0.05
+  [UIView animateWithDuration:duration
+      delay:0.03
       options:UIViewAnimationOptionCurveEaseIn
       animations:^{
         self.alpha = 1;
@@ -1246,85 +1378,190 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
       }];
 }
 
+- (void)fadeToBlackWithCompletion:(void (^)(void))completion {
+  // The dashboard's launch: everything dims to black over most of a second.
+  [self fadeToBlackOver:0.75 completion:completion];
+}
+
+// Where the art rests: upright, the full width at its own shape in the
+// middle, its top and bottom fading into the page; wide, the whole screen,
+// dimmed.
+- (CGRect)restingArtFrame {
+  const CGSize size = self.bounds.size;
+  const CGSize image = art_view_.image.size;
+  if (size.height > size.width && image.width > 0 && image.height > 0) {
+    const CGFloat h = std::min<CGFloat>(std::round(size.width * image.height / image.width),
+                                        size.height);
+    return CGRectMake(0, std::round((size.height - h) / 2), size.width, h);
+  }
+  return self.bounds;
+}
+
+- (BOOL)upright {
+  return self.bounds.size.height > self.bounds.size.width;
+}
+
+- (void)layoutLoading {
+  const CGSize size = self.bounds.size;
+  loading_.frame = CGRectMake(24, std::round(size.height / 2 - 70), size.width - 48, 150);
+}
+
+// The art at rest for the screen's shape, drifting slowly larger while the
+// game loads.
+- (void)settleArt {
+  settled_ = YES;
+  settled_size_ = self.bounds.size;
+  [art_view_.layer removeAllAnimations];
+  art_view_.transform = CGAffineTransformIdentity;
+  art_view_.frame = [self restingArtFrame];
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  art_mask_.frame = art_view_.bounds;
+  art_mask_.locations =
+      [self upright] ? @[ @0, @0.16, @0.74, @1 ] : @[ @0, @0, @1, @1 ];
+  [CATransaction commit];
+  dim_view_.alpha = [self upright] ? 0.2 : 0.45;
+  [self layoutLoading];
+  [UIView animateWithDuration:8
+                        delay:0
+                      options:UIViewAnimationOptionCurveLinear
+                   animations:^{
+                     art_view_.transform = CGAffineTransformMakeScale(1.06, 1.06);
+                   }
+                   completion:nil];
+}
+
+- (void)layoutSubviews {
+  [super layoutSubviews];
+  // Turned (a game asks for landscape): the art takes the new shape.
+  if (settled_ && !CGSizeEqualToSize(settled_size_, self.bounds.size)) {
+    [self settleArt];
+  }
+}
+
 - (void)revealArt:(UIImage*)art
             title:(NSString*)title
-         vertical:(BOOL)vertical
+             from:(CGRect)start
+          baseRGB:(uint32_t)base_rgb
        completion:(void (^)(void))completion {
   void (^done)(void) = [[completion copy] autorelease];
   self.alpha = 1;
-  UIView* stage = [[[UIView alloc] initWithFrame:self.bounds] autorelease];
-  stage.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-  stage.backgroundColor = [UIColor blackColor];
-  if (art) {
-    UIImageView* image = [[[UIImageView alloc] initWithImage:art] autorelease];
-    image.frame = stage.bounds;
-    image.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    // A wide piece of art fills the screen; a cover shows whole.
-    image.contentMode = art.size.width >= art.size.height ? UIViewContentModeScaleAspectFill
-                                                          : UIViewContentModeScaleAspectFit;
-    image.clipsToBounds = YES;
-    [stage addSubview:image];
-  } else if (title.length) {
-    UILabel* label = MakeLabel(title, RoundedFont(28, UIFontWeightBold), 0xFFFFFF);
-    label.textAlignment = NSTextAlignmentCenter;
-    WrapByWord(label, 3);
-    label.frame = CGRectInset(stage.bounds, 40, 40);
-    label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [stage addSubview:label];
-  }
-  [self addSubview:stage];
+  // The library fades away under a wash of its own colour...
+  wash_ = [[UIView alloc] initWithFrame:self.bounds];
+  wash_.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  wash_.backgroundColor = Color(base_rgb);
+  wash_.alpha = 0;
+  [self addSubview:wash_];
 
-  // A soft edge sweeps across: the library fades away from the bottom (from
-  // the left when wide) and the art takes its place.
-  const CGSize size = self.bounds.size;
-  CAGradientLayer* mask = [CAGradientLayer layer];
-  CGPoint from;
-  CGPoint to;
-  if (vertical) {
-    mask.bounds = CGRectMake(0, 0, size.width, size.height * 2);
-    mask.anchorPoint = CGPointMake(0, 0);
-    mask.colors = @[ (id)[UIColor clearColor].CGColor, (id)[UIColor blackColor].CGColor,
-                     (id)[UIColor blackColor].CGColor ];
-    mask.locations = @[ @0, @0.25, @1 ];
-    mask.startPoint = CGPointMake(0.5, 0);
-    mask.endPoint = CGPointMake(0.5, 1);
-    from = CGPointMake(0, size.height);
-    to = CGPointMake(0, -size.height * 0.5);
-  } else {
-    mask.bounds = CGRectMake(0, 0, size.width * 2, size.height);
-    mask.anchorPoint = CGPointMake(0, 0);
-    mask.colors = @[ (id)[UIColor blackColor].CGColor, (id)[UIColor blackColor].CGColor,
-                     (id)[UIColor clearColor].CGColor ];
-    mask.locations = @[ @0, @0.75, @1 ];
-    mask.startPoint = CGPointMake(0, 0.5);
-    mask.endPoint = CGPointMake(1, 0.5);
-    from = CGPointMake(-size.width * 2, 0);
-    to = CGPointMake(-size.width * 0.5, 0);
+  // ...while the art grows out of where it was, and its top and bottom close
+  // in, the bottom first.
+  art_view_ = [[UIImageView alloc] initWithImage:art];
+  art_view_.contentMode = UIViewContentModeScaleAspectFill;
+  art_view_.clipsToBounds = YES;
+  art_view_.frame = [self restingArtFrame];
+  art_mask_ = [[CAGradientLayer alloc] init];
+  art_mask_.frame = art_view_.bounds;
+  art_mask_.colors = @[ (id)[UIColor clearColor].CGColor, (id)[UIColor blackColor].CGColor,
+                        (id)[UIColor blackColor].CGColor, (id)[UIColor clearColor].CGColor ];
+  art_mask_.locations = @[ @0, @0, @1, @1 ];
+  art_view_.layer.mask = art_mask_;
+  dim_view_ = [[UIView alloc] initWithFrame:art_view_.bounds];
+  dim_view_.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  dim_view_.backgroundColor = [UIColor blackColor];
+  dim_view_.alpha = 0;
+  [art_view_ addSubview:dim_view_];
+  [self addSubview:art_view_];
+  if (!art) {
+    art_view_.hidden = YES;
   }
-  mask.position = to;
-  stage.layer.mask = mask;
-  [CATransaction begin];
-  [CATransaction setCompletionBlock:^{
-    // Done sweeping: no mask, so a rotation keeps the art whole.
-    stage.layer.mask = nil;
-    if (done) {
-      done();
-    }
-  }];
-  CABasicAnimation* sweep = [CABasicAnimation animationWithKeyPath:@"position"];
-  sweep.fromValue = [NSValue valueWithCGPoint:from];
-  sweep.toValue = [NSValue valueWithCGPoint:to];
-  sweep.duration = 0.7;
-  sweep.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-  [mask addAnimation:sweep forKey:@"sweep"];
-  [CATransaction commit];
+
+  // The title, a spinner and "Loading…" in the middle.
+  loading_ = [[UIView alloc] init];
+  loading_.alpha = 0;
+  [self layoutLoading];
+  const CGFloat loading_width = loading_.bounds.size.width;
+  const uint32_t text_rgb = art || base_rgb < 0x808080 ? 0xFFFFFF : 0x14181F;
+  UILabel* name = MakeLabel(title, RoundedFont(24, UIFontWeightBold), text_rgb);
+  name.textAlignment = NSTextAlignmentCenter;
+  WrapByWord(name, 2);
+  name.frame = CGRectMake(0, 0, loading_width, 60);
+  name.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+  name.layer.shadowColor = [UIColor blackColor].CGColor;
+  name.layer.shadowOpacity = art ? 0.6 : 0;
+  name.layer.shadowRadius = 6;
+  name.layer.shadowOffset = CGSizeZero;
+  [loading_ addSubview:name];
+  UIActivityIndicatorView* spinner = [[[UIActivityIndicatorView alloc]
+      initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge] autorelease];
+  spinner.color = Color(text_rgb);
+  spinner.frame = CGRectMake(0, 66, loading_width, 40);
+  spinner.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+  [spinner startAnimating];
+  [loading_ addSubview:spinner];
+  UILabel* status = MakeLabel(@"Loading…", [UIFont systemFontOfSize:17], text_rgb);
+  status.textAlignment = NSTextAlignmentCenter;
+  status.frame = CGRectMake(0, 112, loading_width, 28);
+  status.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+  [loading_ addSubview:status];
+  [self addSubview:loading_];
+
+  const CGRect rest = art_view_.frame;
+  if (!CGRectIsEmpty(start) && rest.size.width > 0) {
+    // From the art's place in the library, at the same width.
+    const CGFloat scale = std::clamp<CGFloat>(start.size.width / rest.size.width, 0.3, 1.5);
+    const CGPoint offset = CGPointMake(CGRectGetMidX(start) - CGRectGetMidX(rest),
+                                       CGRectGetMidY(start) - CGRectGetMidY(rest));
+    art_view_.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(scale, scale),
+                                                  CGAffineTransformMakeTranslation(offset.x, offset.y));
+  } else {
+    art_view_.alpha = 0;
+    art_view_.transform = CGAffineTransformMakeScale(0.94, 0.94);
+  }
+  const BOOL upright = [self upright];
+  [UIView animateWithDuration:0.5
+                        delay:0
+                      options:UIViewAnimationOptionCurveEaseInOut
+                   animations:^{
+                     wash_.alpha = 1;
+                   }
+                   completion:nil];
+  [UIView animateWithDuration:0.65
+      delay:0.05
+      usingSpringWithDamping:0.92
+      initialSpringVelocity:0
+      options:0
+      animations:^{
+        art_view_.alpha = 1;
+        art_view_.transform = CGAffineTransformIdentity;
+        dim_view_.alpha = upright ? 0.2 : 0.45;
+      }
+      completion:^(__unused BOOL finished) {
+        [self settleArt];
+        [UIView animateWithDuration:0.3
+                         animations:^{
+                           loading_.alpha = 1;
+                         }];
+        if (done) {
+          done();
+        }
+      }];
+  // The fades at the top and bottom grow in, the bottom one from further.
+  CABasicAnimation* close = [CABasicAnimation animationWithKeyPath:@"locations"];
+  close.fromValue = @[ @0, @0, @1, @1 ];
+  close.toValue = upright ? @[ @0, @0.16, @0.74, @1 ] : @[ @0, @0, @1, @1 ];
+  close.duration = 0.7;
+  close.beginTime = CACurrentMediaTime() + 0.1;
+  close.fillMode = kCAFillModeBackwards;
+  close.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+  art_mask_.locations = close.toValue;
+  [art_mask_ addAnimation:close forKey:@"close"];
 }
 
 - (void)liftAfter:(NSTimeInterval)delay {
   [self.superview bringSubviewToFront:self];
   [UIView animateWithDuration:0.5
       delay:std::max<NSTimeInterval>(delay, 0)
-      options:UIViewAnimationOptionCurveEaseInOut
+      options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState
       animations:^{
         self.alpha = 0;
       }

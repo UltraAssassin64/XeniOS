@@ -3705,3 +3705,10 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `installBackgroundFrom`); `consoleLaunchGameAtIndex`,
   `putConsoleLibraryCover`, `XeniaLibraryLayoutSetting`. UI sounds moved from
   Documents/ui_sounds to Documents/ui/sounds (moved on first use).
+- Build 1, fourth pass (owner's review, 2026-12-03): own names
+  `styleGrid`, `focusedArtFrameInView`, `entrance_pending_`,
+  `entrance_started_`; `XeniaGameLaunchCurtain` (`fadeToBlackOver`,
+  `revealArt:title:from:baseRGB:completion:`, `restingArtFrame`,
+  `settleArt`, `layoutLoading`, `upright`); `console_exit_curtain_`,
+  `console_exit_black_`, `console_exit_reveal_`, `beginConsoleExitCurtain`,
+  `liftConsoleExitCurtain`, `revealFromConsoleExitCurtain`.
