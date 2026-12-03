@@ -249,9 +249,13 @@ void LogKernelCallThreads() {
       // thread may hold it, so never wait for it here.
       auto& kernel_call_global = xe::global_critical_region::mutex();
       if (kernel_call_global.try_lock()) {
+        // The current-thread pseudo-handles (0xFFFFFFFE, as in a
+        // self-suspend) name the logging thread here, not the stuck one.
         if (auto kernel_call_xobject =
-                kernel_state()->object_table()->LookupObject<XObject>(
-                    kernel_call_handle, true)) {
+                kernel_call_handle >= 0xFFFFFFFE
+                    ? object_ref<XObject>()
+                    : kernel_state()->object_table()->LookupObject<XObject>(
+                          kernel_call_handle, true)) {
           kernel_call_object =
               fmt::format("object type {} name \"{}\"",
                           uint32_t(kernel_call_xobject->type()),
@@ -298,8 +302,10 @@ void LogKernelCallThreads() {
                     kernel_memory()->TranslateVirtual(kernel_call_handles) +
                     i * 4);
             auto kernel_call_wait_object =
-                kernel_state()->object_table()->LookupObject<XObject>(
-                    kernel_call_wait_handle, true);
+                kernel_call_wait_handle >= 0xFFFFFFFE
+                    ? object_ref<XObject>()
+                    : kernel_state()->object_table()->LookupObject<XObject>(
+                          kernel_call_wait_handle, true);
             fmt::format_to(std::back_inserter(kernel_call_wait_objects),
                            " {:08X} ", kernel_call_wait_handle);
             if (kernel_call_wait_object) {

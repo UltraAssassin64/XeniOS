@@ -158,13 +158,16 @@ XThread* XThread::GetCurrentFiberThread() {
 }
 
 uint32_t XThread::GetCurrentThreadHandle() {
+  // 0 on a host thread that is not an XThread (an iOS UI queue resolving the
+  // current-thread pseudo-handle while logging a stopped game's threads
+  // faulted here, and the fault repeated millions of times).
   XThread* thread = XThread::GetCurrentThread();
-  return thread->handle();
+  return thread ? thread->handle() : 0;
 }
 
 uint32_t XThread::GetCurrentThreadId() {
   XThread* thread = XThread::GetCurrentThread();
-  return thread->guest_object<X_KTHREAD>()->thread_id;
+  return thread ? uint32_t(thread->guest_object<X_KTHREAD>()->thread_id) : 0;
 }
 
 void XThread::OnHostThreadExitCleanup() {
