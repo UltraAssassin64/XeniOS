@@ -3712,3 +3712,27 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `settleArt`, `layoutLoading`, `upright`); `console_exit_curtain_`,
   `console_exit_black_`, `console_exit_reveal_`, `beginConsoleExitCurtain`,
   `liftConsoleExitCurtain`, `revealFromConsoleExitCurtain`.
+- Developer mode and touch debug buttons (owner's request, 2026-12-03): own
+  names cvar `ios_developer_mode` (auto/on/off); Info.plist key
+  `XeniaDeveloperBuild` (added by the CI workflow); `xe::IsDeveloperMode`,
+  `xe::SetDeveloperMode`, `xe::developer_mode_enabled`
+  (`xenia/base/developer_mode.h`); `XeniaIsDeveloperBuild`,
+  `XeniaRefreshDeveloperMode`, `IsDeveloperOnlySetting`; capture requests
+  `metal_frame_detail_request`, `metal_gpu_trace_request`,
+  `RequestFrameDetailLog`, `RequestGpuTrace`
+  (`xenia/gpu/metal/metal_capture_requests.h`), `gpu_trace_start_frames`;
+  `xe::hid::touch::SetTouchExtraButtons`, `CombinedTouchState`,
+  `touch_extra_buttons_`, `touch_extra_left_trigger_`,
+  `touch_extra_right_trigger_`; test achievement
+  (`kTestAchievement`, `xe_log_achievement_sound_state`,
+  `xe_show_test_achievement`, `xe_prompt_test_achievement`, NSUserDefaults
+  `XeniaTestAchievementName`, `XeniaTestAchievementGamerscore`); debug
+  buttons (`XeniaDebugButtonsView`, `XeniaDebugXInputButton`,
+  `kXeniaDebugXInputButtons`, `XeniaDebugXInputButtonNamed`,
+  `XeniaDebugButtonTitle`, `XeniaDebugFramesText`, `XeniaDebugButtonIsXInput`,
+  `XeniaDebugButtonsEnabled`, `XeniaDebugFrameChoices`, NSUserDefaults
+  `XeniaDebugButtons`, `XeniaDebugButtonsEnabled`; VC `debugButtonsView`,
+  `touch_editor_debug_button_`, `touchEditorDebugTapped`, `anchorSheet`,
+  `setDebugButtonAtIndex`, `presentFramesSheetTitled`,
+  `editDebugButtonAtIndex`, `chooseXInputForDebugButton`,
+  `chooseMacroForDebugButton`, `fireDebugButton`, `debugButtonAtIndex:held:`).

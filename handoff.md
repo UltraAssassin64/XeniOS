@@ -4197,6 +4197,35 @@ Changes:
   default validation tool. Not yet built on a Mac: Objective-C was only
   checked by reading.
 
+## Developer Mode and touch debug buttons (owner's request, 2026-12-03)
+
+- Settings > Developer > Developer Mode (`ios_developer_mode`: auto, on,
+  off). Auto follows the Info.plist key `XeniaDeveloperBuild`, which the CI
+  workflow adds (on); release builds lack it (off); Debug builds count as on.
+  Off hides the rows in `IsDeveloperOnlySetting` (frame captures, HUD, device
+  status, the XeniOS performance/accuracy experiments, pass timing,
+  hotspots, and the newer recompiler/Metal cvars in All Options) and forces
+  GPU pass timing, guest thread hotspots, the Metal HUD and device status
+  off at their use sites through `xe::IsDeveloperMode()`. Kept visible:
+  Xenia's own rows plus the per-game fixes Exact 24-bit Float Depth, Xbox 360
+  MSAA Sample Positions and Wait for the GPU at Game Fences. Real Occlusion
+  Queries stays developer-only until upstream's strict mode and per-game
+  checklist are ported.
+- Captures repeat: `RequestFrameDetailLog` / `RequestGpuTrace`
+  (metal_capture_requests.h) are taken by `IssueSwap` with exchange(0), so
+  every request starts a capture; a GPU trace asked for while one records is
+  logged and dropped. Trace folders get _2, _3 suffixes within a second.
+- Edit Touch Controls > "Debug: On/Off" (Developer Mode only): tap an empty
+  spot to add a button, tap a button to set it (Xbox 360 button, Open
+  Settings, Option Macro: Frame Detail Log / GPU Trace with N frames, Test
+  Achievement with name and gamerscore; or Remove), drag to move. In game a
+  tap fires the preset, a 0.5 s hold opens the choices and the pick fires at
+  once. Shown with a controller connected; Xbox 360 buttons on it reach the
+  game only while the on-screen controller is the active pad.
+- Test Achievement… in Settings > Diagnostics and UI & Theme > Pop-Ups:
+  pop-up plus sound, no profile change, and a "Test achievement" log line
+  with the sound file's state, mute, and the audio session category.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

@@ -52,9 +52,11 @@
 #endif
 
 #include "xenia/base/cvar.h"
+#include "xenia/base/developer_mode.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string.h"
 #include "xenia/config.h"
+#include "xenia/gpu/metal/metal_capture_requests.h"
 #include "xenia/hid/input.h"
 #include "xenia/hid/touch_input_driver_ios.h"
 #include "xenia/ui/apple_ui_flags.h"
@@ -73,6 +75,12 @@
 #include "xenia/xbox.h"
 
 DECLARE_path(log_file);
+DEFINE_string(ios_developer_mode, "auto",
+              "Developer Mode: shows the debugging settings (frame captures, "
+              "performance and accuracy experiments, diagnostics) and lets the "
+              "touch controls' debug buttons appear. auto: on in test builds "
+              "(CI), off in release builds. [auto, on, off]",
+              "UI");
 DEFINE_bool(ios_device_status, false,
             "Show the iOS version and the device's thermal state in the "
             "top-left corner while a game runs.",
@@ -152,6 +160,39 @@ DEFINE_path(achievement_sound_path, "",
             "UI");
 DECLARE_bool(show_achievement_notification);
 DECLARE_bool(mute);
+
+// Whether this build is a test build, which has Developer Mode on unless the
+// setting says otherwise: the CI workflow adds XeniaDeveloperBuild = YES to
+// Info.plist; a Debug build counts as one too.
+static bool XeniaIsDeveloperBuild() {
+  id flag = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"XeniaDeveloperBuild"];
+  if ([flag respondsToSelector:@selector(boolValue)]) {
+    return [flag boolValue];
+  }
+#ifndef NDEBUG
+  return true;
+#else
+  return false;
+#endif
+}
+
+// Works out Developer Mode (ios_developer_mode: auto, on or off) and stores it
+// for xe::IsDeveloperMode(). Called at startup, after the config is read, and
+// whenever the settings are saved.
+void XeniaRefreshDeveloperMode() {
+  std::string mode = cvars::ios_developer_mode;
+  std::transform(mode.begin(), mode.end(), mode.begin(),
+                 [](unsigned char c) { return char(std::tolower(c)); });
+  bool enabled;
+  if (mode == "on" || mode == "true" || mode == "1") {
+    enabled = true;
+  } else if (mode == "off" || mode == "false" || mode == "0") {
+    enabled = false;
+  } else {
+    enabled = XeniaIsDeveloperBuild();
+  }
+  xe::SetDeveloperMode(enabled);
+}
 
 // Forward declarations of the Objective-C classes.
 @class XeniaAppDelegate;
@@ -653,6 +694,8 @@ enum class IOSConfigAction {
   // action_arg: the XeniaBackgroundSlot.
   kChooseBackground,
   kRemoveBackgrounds,
+  // Shows the achievement pop-up and plays its sound, unlocking nothing.
+  kTestAchievement,
 };
 
 struct IOSConfigChoice {
@@ -1728,6 +1771,8 @@ int64_t TextChoiceIndex(const IOSConfigItem& item) {
   return -1;
 }
 
+bool IsDeveloperOnlySetting(const std::string& key);
+
 // Appends one section per config category containing every config variable
 // that the curated sections above do not already expose, so the whole config
 // file can be edited in the app. Bools become toggles and everything else is a
@@ -1748,7 +1793,8 @@ void AddAllConfigVarSettings(std::vector<IOSConfigSection>& sections) {
   }
   std::map<std::string, IOSConfigSection> by_category;
   for (const auto& [key, var] : *cvar::ConfigVars) {
-    if (!var || var->is_transient() || existing_keys.count(key)) {
+    if (!var || var->is_transient() || existing_keys.count(key) ||
+        (!xe::IsDeveloperMode() && IsDeveloperOnlySetting(key))) {
       continue;
     }
     IOSConfigItem item;
@@ -2328,6 +2374,88 @@ static void xe_play_achievement_sound() {
   if (![player play]) {
     XELOGW("Achievement sound did not start playing");
   }
+}
+
+// Logs what the achievement sound will do (the file, mute, the audio
+// session), for a test pop-up: whether a silent pop-up is a missing file, a
+// muted app or the ring/silent switch.
+static void xe_log_achievement_sound_state(NSString* name, uint32_t gamerscore) {
+  std::string sound = "none chosen";
+  if (!cvars::achievement_sound_path.empty()) {
+    std::error_code ec;
+    const std::filesystem::path path = cvars::achievement_sound_path;
+    const std::filesystem::path in_documents = xe_get_ios_documents_path() / path.filename();
+    if (std::filesystem::exists(path, ec)) {
+      sound = path.string() + " (found)";
+    } else if (std::filesystem::exists(in_documents, ec)) {
+      sound = in_documents.string() + " (found in Documents)";
+    } else {
+      sound = path.string() + " (NOT FOUND)";
+    }
+  }
+  AVAudioSession* session = [AVAudioSession sharedInstance];
+  XELOGI("Test achievement \"{}\" ({}G), not saved to any profile: sound {}, mute {}, "
+         "show_achievement_notification {}, audio session {} (options {:X}), volume {:.2f}",
+         name ? std::string([name UTF8String]) : std::string(), gamerscore, sound,
+         cvars::mute ? "on" : "off", cvars::show_achievement_notification ? "on" : "off",
+         session.category ? std::string([session.category UTF8String]) : std::string(),
+         uint64_t(session.categoryOptions), double(session.outputVolume));
+}
+
+// Shows a test achievement pop-up with its sound (defined with the console
+// theme helpers, below).
+static void xe_show_test_achievement(UIView* host, NSString* name, uint32_t gamerscore);
+
+// Asks for a test achievement's name and gamerscore (the last ones used
+// filled in), then calls |done| with them.
+static void xe_prompt_test_achievement(UIViewController* presenter, NSString* initial_name,
+                                       NSInteger initial_gamerscore,
+                                       void (^done)(NSString* name, uint32_t gamerscore)) {
+  NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+  NSString* name = initial_name ?: [defaults stringForKey:@"XeniaTestAchievementName"];
+  NSInteger gamerscore = initial_gamerscore >= 0
+                             ? initial_gamerscore
+                             : ([defaults objectForKey:@"XeniaTestAchievementGamerscore"]
+                                    ? [defaults integerForKey:@"XeniaTestAchievementGamerscore"]
+                                    : 10);
+  UIAlertController* alert = [UIAlertController
+      alertControllerWithTitle:@"Test Achievement"
+                       message:@"Shows the achievement pop-up and plays its sound. Nothing is "
+                               @"unlocked or saved to a profile."
+                preferredStyle:UIAlertControllerStyleAlert];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField* field) {
+    field.placeholder = @"Achievement name";
+    field.text = name.length ? name : @"Test Achievement";
+    field.clearButtonMode = UITextFieldViewModeWhileEditing;
+  }];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField* field) {
+    field.placeholder = @"Gamerscore";
+    field.text = [NSString stringWithFormat:@"%ld", long(gamerscore)];
+    field.keyboardType = UIKeyboardTypeNumberPad;
+  }];
+  void (^done_copy)(NSString*, uint32_t) = [[done copy] autorelease];
+  // Not retained by the OK action's block, which the alert itself holds.
+  __block UIAlertController* alert_ref = alert;
+  [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [alert addAction:[UIAlertAction
+                       actionWithTitle:@"OK"
+                                 style:UIAlertActionStyleDefault
+                               handler:^(__unused UIAlertAction* action) {
+                                 NSString* chosen_name = alert_ref.textFields[0].text;
+                                 if (!chosen_name.length) {
+                                   chosen_name = @"Test Achievement";
+                                 }
+                                 const NSInteger chosen_score = std::clamp<NSInteger>(
+                                     alert_ref.textFields[1].text.integerValue, 0, 1000);
+                                 [defaults setObject:chosen_name
+                                              forKey:@"XeniaTestAchievementName"];
+                                 [defaults setInteger:chosen_score
+                                               forKey:@"XeniaTestAchievementGamerscore"];
+                                 done_copy(chosen_name, uint32_t(chosen_score));
+                               }]];
+  [presenter presentViewController:alert animated:YES completion:nil];
 }
 
 // Whether a game is running or stopping (XeniaViewController's gameRunning and
@@ -4319,6 +4447,50 @@ xe::ui::ios::UISound UISoundForAction(IOSConfigAction action) {
   }
 }
 
+// Settings shown only in Developer Mode: the debugging and experimental
+// settings added for XeniOS, as opposed to Xenia's own and the few a game may
+// need changed. Real Occlusion Queries stays among them until it has a strict
+// mode and a per-game checklist, as upstream Xenia has.
+bool IsDeveloperOnlySetting(const std::string& key) {
+  static const std::set<std::string> kKeys = {
+      // Frame Capture.
+      "metal_frame_detail_log", "metal_gpu_trace_frames",
+      // Display.
+      "metal_hud", "metal_hud_elements", "metal_hud_alignment", "ios_device_status",
+      // Performance.
+      "metal_async_compile_wait_ms", "native_stencil_value_output",
+      "skip_unchanged_render_target_transfers", "msaa_samples_as_pixels",
+      "context_promote_vec128", "metal_render_pass_area_from_scissor",
+      "metal_inline_shader_constants",
+      // Accuracy.
+      "metal_shader_preserve_invariance", "metal_spirvcross_strip_nocontract_optnone",
+      "occlusion_query_enable",
+      // Diagnostics.
+      "metal_gpu_pass_timing", "log_guest_thread_hotspots",
+      // All Options: the recompiler, kernel and Metal experiments and
+      // logging added for XeniOS.
+      "a64_lfs_exponent_test", "a64_lfs_quiet_unobserved", "a64_stfs_skip_quiet_test",
+      "a64_vmx_fma_minmax_nan_in_tail", "a64_vmx_nan_fixup_in_tail", "accurate_base_priority",
+      "accurate_vmx_denormal_flush", "apu_worker_interactive_qos", "debug_dump_guest_code",
+      "debug_watch_guest_addresses", "debugprint_trap_log", "depth_clear_retarget_4x",
+      "emit_inline_mmio_checks", "fcmp_ordered_compares", "fold_single_round_trip",
+      "fpscr_summary_byte", "inline_loadclock", "kernel_call_repeat_threshold",
+      "log_lr_at_instruction", "log_lr_condition_gpr", "log_lr_condition_value",
+      "log_safepoint_pc", "metal_async_compile_wait_once",
+      "metal_async_compile_wait_started_only", "metal_async_depth_only_pipelines",
+      "metal_compile_threads_low_priority",
+      "metal_log_shader_hashes", "metal_msl_pipeline_archive",
+      "metal_resolve_keep_command_buffer", "metal_resolve_single_encoder",
+      "metal_shader_compiler", "metal_shader_fast_math", "metal_share_argument_encoders",
+      "metal_spirv2air_declaration_attributes", "metal_spirv2air_options",
+      "metal_spirv2air_probe", "metal_spirv2air_self_test", "metal_texture_load_batching",
+      "metal_uniform_buffers_max", "metal_vertex_shader_fast_math", "no_reserved_ops",
+      "no_round_to_single", "release_core_in_spin_waits", "sleep_zero_backoff_us",
+      "use_fast_dot_product",
+  };
+  return kKeys.count(key) != 0;
+}
+
 std::vector<IOSConfigSection> BuildIOSConfigSections() {
   std::vector<IOSConfigSection> sections;
 
@@ -4695,6 +4867,11 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                    "It plays alongside the game's audio and doesn't change it.");
   AddActionSetting(popups.items, IOSConfigAction::kClearAchievementSound,
                    "Remove Achievement Sound", "The pop-up shows without a sound.");
+  AddActionSetting(popups.items, IOSConfigAction::kTestAchievement, "Test Achievement…",
+                   "Shows the pop-up with a name and gamerscore of your choice and plays the "
+                   "sound, to check them. Nothing is unlocked or saved to a profile; "
+                   "xenia.log gets a \"Test achievement\" line saying whether the sound file "
+                   "was found.");
   AddBoolSetting(popups.items, "ios_tap_to_open_menu", "Tap To Open Menu",
                  "Tapping the game away from the on-screen controls opens the in-game "
                  "menu (the Guide in the Console theme). The on-screen menu button and a "
@@ -4815,11 +4992,52 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "the busy ones spend their time (\"Guest thread hotspots\" lines). Adds "
                  "a ~20 ms pause each time.",
                  true);
+  AddActionSetting(diagnostics.items, IOSConfigAction::kTestAchievement, "Test Achievement…",
+                   "Shows the achievement pop-up with a name and gamerscore of your choice "
+                   "and plays its sound. Nothing is unlocked or saved to a profile.");
   AddActionSetting(diagnostics.items, IOSConfigAction::kViewRecentLog, "View Live Log",
                    "Open a live-updating xenia.log viewer so you can capture boot failures "
                    "without Xcode.");
   if (!diagnostics.items.empty()) {
     sections.push_back(std::move(diagnostics));
+  }
+
+  IOSConfigSection developer;
+  developer.title = "Developer";
+  developer.footer = xe::IsDeveloperMode()
+                         ? "Developer Mode is on: the debugging settings are shown, and the "
+                           "touch controls can have debug buttons (Edit Touch Controls > Debug)."
+                         : "Developer Mode is off: only the everyday settings are shown, and "
+                           "the debugging overlays and logging stay off.";
+  AddStringChoiceSetting(developer.items, "ios_developer_mode", "Developer Mode",
+                         "Shows the frame capture, performance and accuracy experiments and "
+                         "diagnostics settings, the Metal HUD, and the touch controls' debug "
+                         "buttons. Automatic: on in test (CI) builds, off in release builds. "
+                         "Takes effect when saved; the Metal HUD after relaunching XeniOS.",
+                         "auto",
+                         {{XeniaIsDeveloperBuild() ? "Automatic (On in this build)"
+                                                   : "Automatic (Off in this build)",
+                           "auto"},
+                          {"On", "on"},
+                          {"Off", "off"}});
+  sections.push_back(std::move(developer));
+
+  // Without Developer Mode, the debugging rows go (their values stay as
+  // saved), and sections left empty with them.
+  if (!xe::IsDeveloperMode()) {
+    for (IOSConfigSection& section : sections) {
+      section.items.erase(std::remove_if(section.items.begin(), section.items.end(),
+                                         [](const IOSConfigItem& item) {
+                                           return item.storage == IOSConfigStorage::kConfigVar &&
+                                                  IsDeveloperOnlySetting(item.key);
+                                         }),
+                          section.items.end());
+    }
+    sections.erase(std::remove_if(sections.begin(), sections.end(),
+                                  [](const IOSConfigSection& section) {
+                                    return section.items.empty();
+                                  }),
+                   sections.end());
   }
 
   AddAllConfigVarSettings(sections);
@@ -4952,6 +5170,7 @@ bool ApplyIOSConfigSections(const std::vector<IOSConfigSection>& sections) {
     ok &= SetConfigVarBool("ios_console_prompts", true);
   }
   config::SaveConfig();
+  XeniaRefreshDeveloperMode();
   return ok;
 }
 
@@ -9999,6 +10218,13 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
       case IOSConfigAction::kChooseAchievementSound: {
         [self presentPickerForAction:item->action types:@[ UTTypeAudio ]];
       } break;
+      case IOSConfigAction::kTestAchievement: {
+        __block XeniaConfigViewController* weak_self = self;
+        xe_prompt_test_achievement(self, nil, -1, ^(NSString* name, uint32_t gamerscore) {
+          UIView* host = weak_self.navigationController.view ?: weak_self.view;
+          xe_show_test_achievement(host, name, gamerscore);
+        });
+      } break;
       case IOSConfigAction::kImportUISoundPack: {
         [self presentPickerForAction:item->action types:@[ UTTypeZIP, UTTypeFolder ]];
       } break;
@@ -10879,6 +11105,494 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
 @end
 
 // ---------------------------------------------------------------------------
+// XeniaDebugButtonsView - the touch controls' debug buttons (Developer Mode,
+// Edit Touch Controls > Debug): buttons placed anywhere on the screen, each an
+// Xbox 360 button, Open Settings, or an Option Macro (a frame detail log, a
+// GPU trace, a test achievement). They stay on screen with a controller
+// connected. Kept in NSUserDefaults under XeniaDebugButtons, one set for all
+// games.
+// ---------------------------------------------------------------------------
+
+static NSString* const kXeniaDebugButtonsKey = @"XeniaDebugButtons";
+static NSString* const kXeniaDebugButtonsEnabledKey = @"XeniaDebugButtonsEnabled";
+
+// The Xbox 360 buttons a debug button can be. Triggers have no button bit.
+struct XeniaDebugXInputButton {
+  NSString* name;
+  uint16_t bit;
+  int trigger;  // 0: none, 1: left, 2: right.
+};
+
+static const XeniaDebugXInputButton kXeniaDebugXInputButtons[] = {
+    {@"A", xe::hid::X_INPUT_GAMEPAD_A, 0},
+    {@"B", xe::hid::X_INPUT_GAMEPAD_B, 0},
+    {@"X", xe::hid::X_INPUT_GAMEPAD_X, 0},
+    {@"Y", xe::hid::X_INPUT_GAMEPAD_Y, 0},
+    {@"LB", xe::hid::X_INPUT_GAMEPAD_LEFT_SHOULDER, 0},
+    {@"RB", xe::hid::X_INPUT_GAMEPAD_RIGHT_SHOULDER, 0},
+    {@"LT", 0, 1},
+    {@"RT", 0, 2},
+    {@"Back", xe::hid::X_INPUT_GAMEPAD_BACK, 0},
+    {@"Start", xe::hid::X_INPUT_GAMEPAD_START, 0},
+    {@"Guide", xe::hid::X_INPUT_GAMEPAD_GUIDE, 0},
+    {@"L3", xe::hid::X_INPUT_GAMEPAD_LEFT_THUMB, 0},
+    {@"R3", xe::hid::X_INPUT_GAMEPAD_RIGHT_THUMB, 0},
+    {@"D-Pad Up", xe::hid::X_INPUT_GAMEPAD_DPAD_UP, 0},
+    {@"D-Pad Down", xe::hid::X_INPUT_GAMEPAD_DPAD_DOWN, 0},
+    {@"D-Pad Left", xe::hid::X_INPUT_GAMEPAD_DPAD_LEFT, 0},
+    {@"D-Pad Right", xe::hid::X_INPUT_GAMEPAD_DPAD_RIGHT, 0},
+};
+
+static const XeniaDebugXInputButton* XeniaDebugXInputButtonNamed(NSString* name) {
+  for (const XeniaDebugXInputButton& button : kXeniaDebugXInputButtons) {
+    if ([button.name isEqualToString:name]) {
+      return &button;
+    }
+  }
+  return nullptr;
+}
+
+// A debug button's action keys: "action" is "xinput" (with "button", a name
+// from kXeniaDebugXInputButtons), "settings", "frame_log" or "gpu_trace" (with
+// "frames"), or "achievement" (with "name" and "gamerscore"); "x" and "y" are
+// its center as a fraction of the screen.
+static NSString* XeniaDebugFramesText(NSInteger frames) {
+  return [NSString stringWithFormat:@"%ld frame%@", long(frames), frames == 1 ? @"" : @"s"];
+}
+
+static NSString* XeniaDebugButtonTitle(NSDictionary* button) {
+  NSString* action = button[@"action"];
+  const NSInteger frames = std::max<NSInteger>([button[@"frames"] integerValue], 1);
+  if ([action isEqualToString:@"settings"]) {
+    return @"Open Settings";
+  }
+  if ([action isEqualToString:@"frame_log"]) {
+    return [NSString stringWithFormat:@"Frame Detail Log, %@", XeniaDebugFramesText(frames)];
+  }
+  if ([action isEqualToString:@"gpu_trace"]) {
+    return [NSString stringWithFormat:@"GPU Trace, %@", XeniaDebugFramesText(frames)];
+  }
+  if ([action isEqualToString:@"achievement"]) {
+    NSString* name = button[@"name"];
+    return [NSString stringWithFormat:@"Test Achievement: %@, %ldG",
+                                      name.length ? name : @"Test Achievement",
+                                      long([button[@"gamerscore"] integerValue])];
+  }
+  NSString* name = button[@"button"];
+  return name.length ? name : @"A";
+}
+
+// Whether the debug buttons are turned on (Edit Touch Controls > Debug); only
+// in Developer Mode.
+static BOOL XeniaDebugButtonsEnabled() {
+  return xe::IsDeveloperMode() &&
+         [[NSUserDefaults standardUserDefaults] boolForKey:kXeniaDebugButtonsEnabledKey];
+}
+
+static BOOL XeniaDebugButtonIsXInput(NSDictionary* button) {
+  NSString* action = button[@"action"];
+  return !action.length || [action isEqualToString:@"xinput"];
+}
+
+@interface XeniaDebugButtonsView : UIView
+// Edit mode: a tap on an empty spot adds a button, a tap on a button edits it,
+// a drag moves it.
+@property(nonatomic, assign) BOOL editing;
+// Whether the on-screen controller has a control at the point (in this view's
+// coordinates): in edit mode, touches there go to the controller.
+@property(nonatomic, copy) BOOL (^padControlAtPoint)(CGPoint point);
+// In edit mode: the button at the index was tapped (or just added).
+@property(nonatomic, copy) void (^editHandler)(NSInteger index);
+// During the game: a button other than an Xbox 360 one was tapped, or held.
+@property(nonatomic, copy) void (^actionHandler)(NSInteger index, BOOL held);
+@property(nonatomic, readonly) NSArray<NSDictionary*>* buttons;
+- (void)replaceButtonAtIndex:(NSInteger)index with:(NSDictionary*)button;
+- (void)removeButtonAtIndex:(NSInteger)index;
+- (CGRect)frameOfButtonAtIndex:(NSInteger)index;
+// Lights the button up for a moment, to show its action fired.
+- (void)flashButtonAtIndex:(NSInteger)index;
+// Releases every button and reports the idle state.
+- (void)resetTouches;
+@end
+
+@implementation XeniaDebugButtonsView {
+  NSMutableArray<NSDictionary*>* buttons_;
+  // During the game: touches on buttons and the button each started on.
+  NSMutableArray<UITouch*>* touches_;
+  NSMutableArray<NSNumber*>* touch_buttons_;
+  // The touch on a macro button and whether its hold already fired.
+  UITouch* hold_touch_;
+  NSInteger hold_button_;
+  BOOL hold_fired_;
+  NSUInteger hold_generation_;
+  // Edit mode: the touch, the button it started on (-1: none), where it
+  // started, and whether it has moved far enough to be a drag.
+  UITouch* edit_touch_;
+  NSInteger edit_button_;
+  CGPoint edit_start_;
+  CGPoint edit_offset_;
+  BOOL edit_dragging_;
+  NSInteger flash_button_;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+  self = [super initWithFrame:frame];
+  if (self) {
+    self.opaque = NO;
+    self.backgroundColor = [UIColor clearColor];
+    self.multipleTouchEnabled = YES;
+    self.contentMode = UIViewContentModeRedraw;
+    buttons_ = [[NSMutableArray alloc] init];
+    touches_ = [[NSMutableArray alloc] init];
+    touch_buttons_ = [[NSMutableArray alloc] init];
+    hold_button_ = -1;
+    edit_button_ = -1;
+    flash_button_ = -1;
+    NSArray* saved =
+        [[NSUserDefaults standardUserDefaults] arrayForKey:kXeniaDebugButtonsKey];
+    for (id entry in saved) {
+      if ([entry isKindOfClass:[NSDictionary class]]) {
+        [buttons_ addObject:entry];
+      }
+    }
+  }
+  return self;
+}
+
+- (void)dealloc {
+  [buttons_ release];
+  [touches_ release];
+  [touch_buttons_ release];
+  [_padControlAtPoint release];
+  [_editHandler release];
+  [_actionHandler release];
+  [super dealloc];
+}
+
+- (NSArray<NSDictionary*>*)buttons {
+  return buttons_;
+}
+
+- (void)save {
+  [[NSUserDefaults standardUserDefaults] setObject:[[buttons_ copy] autorelease]
+                                            forKey:kXeniaDebugButtonsKey];
+}
+
+- (void)replaceButtonAtIndex:(NSInteger)index with:(NSDictionary*)button {
+  if (index < 0 || index >= NSInteger(buttons_.count) || !button) {
+    return;
+  }
+  buttons_[NSUInteger(index)] = button;
+  [self save];
+  [self setNeedsDisplay];
+}
+
+- (void)removeButtonAtIndex:(NSInteger)index {
+  if (index < 0 || index >= NSInteger(buttons_.count)) {
+    return;
+  }
+  [self resetTouches];
+  [buttons_ removeObjectAtIndex:NSUInteger(index)];
+  [self save];
+  [self setNeedsDisplay];
+}
+
+- (NSDictionary*)titleAttributes {
+  return @{
+    NSFontAttributeName : [UIFont boldSystemFontOfSize:13],
+    NSForegroundColorAttributeName : [UIColor whiteColor],
+  };
+}
+
+- (CGRect)frameOfButtonAtIndex:(NSInteger)index {
+  if (index < 0 || index >= NSInteger(buttons_.count)) {
+    return CGRectZero;
+  }
+  NSDictionary* button = buttons_[NSUInteger(index)];
+  const CGSize size = self.bounds.size;
+  const CGSize text = [XeniaDebugButtonTitle(button) sizeWithAttributes:[self titleAttributes]];
+  const CGFloat width = std::max(CGFloat(44.0), ceil(text.width) + 20.0);
+  const CGFloat height = 36.0;
+  const CGFloat x = std::clamp(CGFloat([button[@"x"] doubleValue]), CGFloat(0.0), CGFloat(1.0));
+  const CGFloat y = std::clamp(CGFloat([button[@"y"] doubleValue]), CGFloat(0.0), CGFloat(1.0));
+  return CGRectMake(x * size.width - width * 0.5, y * size.height - height * 0.5, width, height);
+}
+
+- (NSInteger)buttonIndexAtPoint:(CGPoint)point {
+  for (NSInteger i = NSInteger(buttons_.count) - 1; i >= 0; --i) {
+    if (CGRectContainsPoint(CGRectInset([self frameOfButtonAtIndex:i], -6.0, -6.0), point)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// Only the buttons take touches during the game; in edit mode, every spot but
+// the on-screen controller's controls (a tap there adds a button).
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+  if ([self buttonIndexAtPoint:point] >= 0) {
+    return YES;
+  }
+  if (!self.editing) {
+    return NO;
+  }
+  return !(self.padControlAtPoint && self.padControlAtPoint(point));
+}
+
+- (void)setEditing:(BOOL)editing {
+  if (_editing == editing) {
+    return;
+  }
+  [self resetTouches];
+  _editing = editing;
+  edit_touch_ = nil;
+  [self setNeedsDisplay];
+}
+
+- (void)reportState {
+  uint16_t buttons = 0;
+  uint8_t left_trigger = 0;
+  uint8_t right_trigger = 0;
+  for (NSNumber* index in touch_buttons_) {
+    NSDictionary* button = buttons_[index.unsignedIntegerValue];
+    const XeniaDebugXInputButton* xinput = XeniaDebugXInputButtonNamed(button[@"button"]);
+    if (!xinput) {
+      continue;
+    }
+    buttons |= xinput->bit;
+    if (xinput->trigger == 1) {
+      left_trigger = 255;
+    } else if (xinput->trigger == 2) {
+      right_trigger = 255;
+    }
+  }
+  xe::hid::touch::SetTouchExtraButtons(buttons, left_trigger, right_trigger);
+  [self setNeedsDisplay];
+}
+
+- (void)resetTouches {
+  hold_touch_ = nil;
+  hold_button_ = -1;
+  ++hold_generation_;
+  edit_touch_ = nil;
+  if (touches_.count) {
+    [touches_ removeAllObjects];
+    [touch_buttons_ removeAllObjects];
+  }
+  [self reportState];
+}
+
+- (void)holdTimerFired:(NSUInteger)generation {
+  if (generation != hold_generation_ || !hold_touch_ || hold_fired_) {
+    return;
+  }
+  hold_fired_ = YES;
+  if (self.actionHandler) {
+    self.actionHandler(hold_button_, YES);
+  }
+}
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  if (self.editing) {
+    if (edit_touch_) {
+      return;
+    }
+    UITouch* touch = touches.anyObject;
+    edit_touch_ = touch;
+    edit_start_ = [touch locationInView:self];
+    edit_button_ = [self buttonIndexAtPoint:edit_start_];
+    edit_dragging_ = NO;
+    if (edit_button_ >= 0) {
+      const CGRect frame = [self frameOfButtonAtIndex:edit_button_];
+      edit_offset_ = CGPointMake(CGRectGetMidX(frame) - edit_start_.x,
+                                 CGRectGetMidY(frame) - edit_start_.y);
+    }
+    return;
+  }
+  for (UITouch* touch in touches) {
+    const NSInteger index = [self buttonIndexAtPoint:[touch locationInView:self]];
+    if (index < 0) {
+      continue;
+    }
+    if (XeniaDebugButtonIsXInput(buttons_[NSUInteger(index)])) {
+      [touches_ addObject:touch];
+      [touch_buttons_ addObject:@(index)];
+      continue;
+    }
+    if (hold_touch_) {
+      continue;
+    }
+    // A macro: a tap fires it, holding it opens its choices.
+    hold_touch_ = touch;
+    hold_button_ = index;
+    hold_fired_ = NO;
+    const NSUInteger generation = ++hold_generation_;
+    __block XeniaDebugButtonsView* weak_self = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                     [weak_self holdTimerFired:generation];
+                   });
+  }
+  [self reportState];
+}
+
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  if (!self.editing || !edit_touch_ || ![touches containsObject:edit_touch_] ||
+      edit_button_ < 0) {
+    return;
+  }
+  const CGPoint point = [edit_touch_ locationInView:self];
+  if (!edit_dragging_ && hypot(point.x - edit_start_.x, point.y - edit_start_.y) < 8.0) {
+    return;
+  }
+  edit_dragging_ = YES;
+  const CGSize size = self.bounds.size;
+  NSMutableDictionary* button = [[buttons_[NSUInteger(edit_button_)] mutableCopy] autorelease];
+  button[@"x"] = @(std::clamp((point.x + edit_offset_.x) / std::max(size.width, CGFloat(1.0)),
+                              CGFloat(0.0), CGFloat(1.0)));
+  button[@"y"] = @(std::clamp((point.y + edit_offset_.y) / std::max(size.height, CGFloat(1.0)),
+                              CGFloat(0.0), CGFloat(1.0)));
+  buttons_[NSUInteger(edit_button_)] = button;
+  [self setNeedsDisplay];
+}
+
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  if (self.editing) {
+    if (!edit_touch_ || ![touches containsObject:edit_touch_]) {
+      return;
+    }
+    const CGPoint point = [edit_touch_ locationInView:self];
+    edit_touch_ = nil;
+    if (edit_dragging_) {
+      [self save];
+      return;
+    }
+    NSInteger index = edit_button_;
+    if (index < 0) {
+      // A new button where the screen was tapped, an A button until it's
+      // changed.
+      const CGSize size = self.bounds.size;
+      [buttons_ addObject:@{
+        @"action" : @"xinput",
+        @"button" : @"A",
+        @"x" : @(point.x / std::max(size.width, CGFloat(1.0))),
+        @"y" : @(point.y / std::max(size.height, CGFloat(1.0))),
+      }];
+      [self save];
+      index = NSInteger(buttons_.count) - 1;
+      [self setNeedsDisplay];
+    }
+    if (self.editHandler) {
+      self.editHandler(index);
+    }
+    return;
+  }
+  BOOL changed = NO;
+  for (UITouch* touch in touches) {
+    const NSUInteger position = [touches_ indexOfObjectIdenticalTo:touch];
+    if (position != NSNotFound) {
+      [touches_ removeObjectAtIndex:position];
+      [touch_buttons_ removeObjectAtIndex:position];
+      changed = YES;
+    }
+    if (touch == hold_touch_) {
+      const NSInteger index = hold_button_;
+      const BOOL fired = hold_fired_;
+      hold_touch_ = nil;
+      hold_button_ = -1;
+      ++hold_generation_;
+      // Lifted on the button before the hold: a tap.
+      if (!fired && event.type == UIEventTypeTouches &&
+          touch.phase == UITouchPhaseEnded && self.actionHandler) {
+        self.actionHandler(index, NO);
+      }
+    }
+  }
+  if (changed) {
+    [self reportState];
+  }
+}
+
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  if (self.editing) {
+    if (edit_touch_ && [touches containsObject:edit_touch_]) {
+      edit_touch_ = nil;
+      if (edit_dragging_) {
+        [self save];
+      }
+    }
+    return;
+  }
+  for (UITouch* touch in touches) {
+    if (touch == hold_touch_) {
+      // No tap: the touch was taken away (a sheet opened, the view hid).
+      hold_touch_ = nil;
+      hold_button_ = -1;
+      ++hold_generation_;
+    }
+  }
+  NSMutableSet* rest = [[touches mutableCopy] autorelease];
+  if (hold_touch_) {
+    [rest removeObject:hold_touch_];
+  }
+  [self touchesEnded:rest withEvent:event];
+}
+
+- (void)flashButtonAtIndex:(NSInteger)index {
+  flash_button_ = index;
+  [self setNeedsDisplay];
+  __block XeniaDebugButtonsView* weak_self = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.35 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   [weak_self endFlash:index];
+                 });
+}
+
+- (void)endFlash:(NSInteger)index {
+  if (flash_button_ == index) {
+    flash_button_ = -1;
+    [self setNeedsDisplay];
+  }
+}
+
+- (void)drawRect:(CGRect)rect {
+  NSDictionary* attributes = [self titleAttributes];
+  for (NSInteger i = 0; i < NSInteger(buttons_.count); ++i) {
+    const CGRect frame = [self frameOfButtonAtIndex:i];
+    BOOL pressed = i == flash_button_ || i == hold_button_;
+    for (NSNumber* index in touch_buttons_) {
+      pressed |= index.integerValue == i;
+    }
+    UIBezierPath* path = [UIBezierPath bezierPathWithRoundedRect:frame cornerRadius:8.0];
+    [(pressed ? [UIColor colorWithRed:0.2 green:0.65 blue:0.25 alpha:0.85]
+              : [UIColor colorWithWhite:0.0 alpha:0.6]) setFill];
+    [path fill];
+    [(self.editing ? [UIColor systemOrangeColor] : [UIColor colorWithWhite:1.0 alpha:0.6])
+        setStroke];
+    path.lineWidth = self.editing ? 2.0 : 1.0;
+    if (self.editing) {
+      const CGFloat dashes[] = {5.0, 3.0};
+      [path setLineDash:dashes count:2 phase:0.0];
+    }
+    [path stroke];
+    NSString* title = XeniaDebugButtonTitle(buttons_[NSUInteger(i)]);
+    const CGSize text = [title sizeWithAttributes:attributes];
+    [title drawAtPoint:CGPointMake(CGRectGetMidX(frame) - text.width * 0.5,
+                                   CGRectGetMidY(frame) - text.height * 0.5)
+        withAttributes:attributes];
+  }
+  if (self.editing && buttons_.count == 0) {
+    NSString* hint = @"Debug: tap an empty spot to add a button";
+    const CGSize text = [hint sizeWithAttributes:attributes];
+    [hint drawAtPoint:CGPointMake((self.bounds.size.width - text.width) * 0.5,
+                                  self.bounds.size.height * 0.5 - text.height * 0.5)
+        withAttributes:attributes];
+  }
+}
+
+@end
+
+// ---------------------------------------------------------------------------
 // XeniaViewController - manages the Metal view and game launcher UI.
 // ---------------------------------------------------------------------------
 @interface XeniaViewController : UIViewController <UIDocumentPickerDelegate,
@@ -10888,6 +11602,8 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
                                                    XeniaGameContentHost>
 @property(nonatomic, strong) XeniaMetalView* metalView;
 @property(nonatomic, strong) XeniaTouchPadView* touchPadView;
+// The touch controls' debug buttons (Developer Mode), above the controller.
+@property(nonatomic, strong) XeniaDebugButtonsView* debugButtonsView;
 @property(nonatomic, strong) UIView* launcherOverlay;
 @property(nonatomic, strong) UIButton* openGameButton;
 @property(nonatomic, strong) UIButton* settingsButton;
@@ -10979,6 +11695,18 @@ static BOOL XeniaConsoleThemeOn() {
 static XeniaPromptTheme XeniaPromptThemeSetting() {
   return ToLowerAsciiCopy(cvars::ios_prompt_theme) == "light" ? XeniaPromptThemeLight
                                                               : XeniaPromptThemeDark;
+}
+
+static void xe_show_test_achievement(UIView* host, NSString* name, uint32_t gamerscore) {
+  xe_log_achievement_sound_state(name, gamerscore);
+  xe_play_achievement_sound();
+  [XeniaAchievementToastView showInView:host
+                                   name:name
+                             gamerscore:gamerscore
+                                   icon:nil
+                                  theme:XeniaPromptThemeSetting()
+                               atBottom:YES
+                             completion:nil];
 }
 
 // The UI sound (Settings > UI Sounds) for a prompt's or a screen's sound.
@@ -11138,6 +11866,8 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
   UIButton* touch_editor_hide_button_;
   UISlider* touch_editor_opacity_slider_;
   UISegmentedControl* touch_editor_scope_;
+  // Turns the debug buttons on and off (shown in Developer Mode).
+  UIButton* touch_editor_debug_button_;
   NSLayoutConstraint* touch_editor_top_;
   NSLayoutConstraint* touch_editor_bottom_;
   // Xbox-style prompts: the view (built on first use), the prompts waiting
@@ -11207,6 +11937,28 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
     [weak_self updateTouchEditorBar];
   };
   [self.touchPadView loadLayoutForTitleID:0];
+
+  // Debug buttons (Developer Mode, Edit Touch Controls > Debug): above the
+  // on-screen controller and below every menu; shown with a controller
+  // connected too.
+  self.debugButtonsView =
+      [[[XeniaDebugButtonsView alloc] initWithFrame:self.view.bounds] autorelease];
+  self.debugButtonsView.autoresizingMask =
+      UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  self.debugButtonsView.hidden = YES;
+  [self.view addSubview:self.debugButtonsView];
+  self.debugButtonsView.padControlAtPoint = ^BOOL(CGPoint point) {
+    XeniaTouchPadView* pad = weak_self.touchPadView;
+    return !pad.hidden &&
+           [pad controlIndexAtPoint:[weak_self.debugButtonsView convertPoint:point
+                                                                       toView:pad]] >= 0;
+  };
+  self.debugButtonsView.editHandler = ^(NSInteger index) {
+    [weak_self editDebugButtonAtIndex:index];
+  };
+  self.debugButtonsView.actionHandler = ^(NSInteger index, BOOL held) {
+    [weak_self debugButtonAtIndex:index held:held];
+  };
 
   // Device status (Settings > Display): the iOS version and thermal state in
   // the top-left corner while a game runs. The Metal HUD shows neither on
@@ -12038,6 +12790,7 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
   // unsaved.
   if (self.touchPadView.editing && !self.gameRunning) {
     self.touchPadView.editing = NO;
+    self.debugButtonsView.editing = NO;
     touch_editor_bar_.hidden = YES;
     [self.touchPadView loadLayoutForTitleID:0];
   }
@@ -12075,12 +12828,26 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
     }
   }
 
+  // The debug buttons: while they're turned on in Developer Mode, over the
+  // game whether or not a controller is connected, and while editing.
+  const BOOL show_debug_buttons =
+      XeniaDebugButtonsEnabled() &&
+      (self.touchPadView.editing ||
+       (self.gameRunning && self.launcherOverlay.hidden && self.inGameMenuOverlay.hidden &&
+        !self.presentedViewController && !prompt_active && !screen_active));
+  if (self.debugButtonsView.hidden == show_debug_buttons) {
+    self.debugButtonsView.hidden = !show_debug_buttons;
+    if (!show_debug_buttons) {
+      [self.debugButtonsView resetTouches];
+    }
+  }
+
   // Device status: shown while a game is on screen, if enabled; the text
   // changes with the thermal state only.
-  const BOOL show_device_status = cvars::ios_device_status && self.gameRunning &&
-                                  self.launcherOverlay.hidden && self.inGameMenuOverlay.hidden &&
-                                  !self.presentedViewController && !prompt_active &&
-                                  !screen_active;
+  const BOOL show_device_status =
+      cvars::ios_device_status && xe::IsDeveloperMode() && self.gameRunning &&
+      self.launcherOverlay.hidden && self.inGameMenuOverlay.hidden &&
+      !self.presentedViewController && !prompt_active && !screen_active;
   if (show_device_status) {
     NSInteger thermal = static_cast<NSInteger>([NSProcessInfo processInfo].thermalState);
     if (thermal != device_status_thermal_) {
@@ -12914,7 +13681,7 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
   if (console_screen_view_ && [touch.view isDescendantOfView:console_screen_view_]) {
     return NO;
   }
-  return touch.view != self.touchPadView;
+  return touch.view != self.touchPadView && touch.view != self.debugButtonsView;
 }
 
 // ---- Touch layout editor: drag a control to move it; the bar sizes, hides
@@ -12961,6 +13728,9 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
   touch_editor_scope_ = [[UISegmentedControl alloc] initWithItems:@[ @"All Games", @"This Game" ]];
   touch_editor_scope_.selectedSegmentTintColor = [XeniaTheme accent];
 
+  touch_editor_debug_button_ =
+      [XeniaTouchEditorButton(@"Debug", self, @selector(touchEditorDebugTapped:)) retain];
+
   UIStackView* row = [[[UIStackView alloc] initWithArrangedSubviews:@[
     touch_editor_label_,
     XeniaTouchEditorButton(@"−", self, @selector(touchEditorSmallerTapped:)),
@@ -12969,6 +13739,7 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
     opacity_label,
     touch_editor_opacity_slider_,
     touch_editor_scope_,
+    touch_editor_debug_button_,
     XeniaTouchEditorButton(@"Reset", self, @selector(touchEditorResetTapped:)),
     XeniaTouchEditorButton(@"⇅", self, @selector(touchEditorMoveBarTapped:)),
     XeniaTouchEditorButton(@"Done", self, @selector(touchEditorDoneTapped:)),
@@ -13013,6 +13784,9 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
   // The menu control always shows, so the menu stays reachable.
   touch_editor_hide_button_.enabled = label != nil && ![label isEqualToString:@"☰"];
   touch_editor_opacity_slider_.value = float(pad.layoutOpacity);
+  touch_editor_debug_button_.hidden = !xe::IsDeveloperMode();
+  [touch_editor_debug_button_ setTitle:XeniaDebugButtonsEnabled() ? @"Debug: On" : @"Debug: Off"
+                              forState:UIControlStateNormal];
 }
 
 - (void)inGameEditControlsTapped:(UIButton*)sender {
@@ -13021,11 +13795,14 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
     [self buildTouchEditorBar];
   }
   [self.view bringSubviewToFront:self.touchPadView];
+  [self.view bringSubviewToFront:self.debugButtonsView];
   [self.view bringSubviewToFront:touch_editor_bar_];
   [touch_editor_scope_ setEnabled:self.touchPadView.layoutTitleID != 0 forSegmentAtIndex:1];
   touch_editor_scope_.selectedSegmentIndex = self.touchPadView.layoutIsPerGame ? 1 : 0;
   self.touchPadView.editing = YES;
   self.touchPadView.hidden = NO;
+  self.debugButtonsView.editing = XeniaDebugButtonsEnabled();
+  self.debugButtonsView.hidden = !XeniaDebugButtonsEnabled();
   touch_editor_bar_.hidden = NO;
   [self updateTouchEditorBar];
 }
@@ -13064,7 +13841,279 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
 - (void)touchEditorDoneTapped:(UIButton*)sender {
   [self.touchPadView saveLayoutPerGame:touch_editor_scope_.selectedSegmentIndex == 1];
   self.touchPadView.editing = NO;
+  self.debugButtonsView.editing = NO;
   touch_editor_bar_.hidden = YES;
+}
+
+// ---- Debug buttons (Developer Mode, Edit Touch Controls > Debug).
+
+- (void)touchEditorDebugTapped:(UIButton*)sender {
+  const BOOL enabled = !XeniaDebugButtonsEnabled();
+  [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kXeniaDebugButtonsEnabledKey];
+  self.debugButtonsView.editing = enabled;
+  self.debugButtonsView.hidden = !enabled;
+  [self updateTouchEditorBar];
+}
+
+// Where a sheet about the debug button at the index points from (iPad).
+- (void)anchorSheet:(UIAlertController*)sheet toDebugButton:(NSInteger)index {
+  UIPopoverPresentationController* popover = sheet.popoverPresentationController;
+  if (popover) {
+    popover.sourceView = self.debugButtonsView;
+    CGRect frame = [self.debugButtonsView frameOfButtonAtIndex:index];
+    if (CGRectIsEmpty(frame)) {
+      frame = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    }
+    popover.sourceRect = frame;
+  }
+}
+
+- (void)setDebugButtonAtIndex:(NSInteger)index values:(NSDictionary*)values {
+  NSArray<NSDictionary*>* buttons = self.debugButtonsView.buttons;
+  if (index < 0 || index >= NSInteger(buttons.count)) {
+    return;
+  }
+  NSDictionary* old = buttons[NSUInteger(index)];
+  NSMutableDictionary* button = [NSMutableDictionary dictionaryWithDictionary:values];
+  button[@"x"] = old[@"x"] ?: @0.5;
+  button[@"y"] = old[@"y"] ?: @0.5;
+  [self.debugButtonsView replaceButtonAtIndex:index with:button];
+}
+
+// A list of frame counts for a capture; |picked| gets the one chosen.
+- (void)presentFramesSheetTitled:(NSString*)title
+                         choices:(NSArray<NSNumber*>*)choices
+                       forButton:(NSInteger)index
+                          picked:(void (^)(NSInteger frames))picked {
+  UIAlertController* sheet =
+      [UIAlertController alertControllerWithTitle:title
+                                          message:nil
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  void (^picked_copy)(NSInteger) = [[picked copy] autorelease];
+  for (NSNumber* frames in choices) {
+    const NSInteger count = frames.integerValue;
+    [sheet addAction:[UIAlertAction actionWithTitle:XeniaDebugFramesText(count)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction* action) {
+                                              picked_copy(count);
+                                            }]];
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self anchorSheet:sheet toDebugButton:index];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+static NSArray<NSNumber*>* XeniaDebugFrameChoices(NSString* action) {
+  return [action isEqualToString:@"gpu_trace"] ? @[ @1, @2, @4, @8, @16 ]
+                                               : @[ @1, @2, @4, @16, @60 ];
+}
+
+// Edit mode: what the tapped debug button does.
+- (void)editDebugButtonAtIndex:(NSInteger)index {
+  if (self.presentedViewController || index < 0 ||
+      index >= NSInteger(self.debugButtonsView.buttons.count)) {
+    return;
+  }
+  __block XeniaViewController* weak_self = self;
+  NSDictionary* current = self.debugButtonsView.buttons[NSUInteger(index)];
+  UIAlertController* sheet =
+      [UIAlertController alertControllerWithTitle:XeniaDebugButtonTitle(current)
+                                          message:@"Drag the button to move it."
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  [sheet addAction:[UIAlertAction
+                       actionWithTitle:@"Xbox 360 Button…"
+                                 style:UIAlertActionStyleDefault
+                               handler:^(__unused UIAlertAction* action) {
+                                 [weak_self chooseXInputForDebugButton:index];
+                               }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Open Settings"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(__unused UIAlertAction* action) {
+                                            [weak_self setDebugButtonAtIndex:index
+                                                                      values:@{
+                                                                        @"action" : @"settings"
+                                                                      }];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Option Macro…"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(__unused UIAlertAction* action) {
+                                            [weak_self chooseMacroForDebugButton:index];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Remove Button"
+                                            style:UIAlertActionStyleDestructive
+                                          handler:^(__unused UIAlertAction* action) {
+                                            [weak_self.debugButtonsView removeButtonAtIndex:index];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self anchorSheet:sheet toDebugButton:index];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)chooseXInputForDebugButton:(NSInteger)index {
+  __block XeniaViewController* weak_self = self;
+  UIAlertController* sheet =
+      [UIAlertController alertControllerWithTitle:@"Xbox 360 Button"
+                                          message:nil
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  for (const XeniaDebugXInputButton& button : kXeniaDebugXInputButtons) {
+    NSString* name = button.name;
+    [sheet addAction:[UIAlertAction actionWithTitle:name
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction* action) {
+                                              [weak_self setDebugButtonAtIndex:index
+                                                                        values:@{
+                                                                          @"action" : @"xinput",
+                                                                          @"button" : name
+                                                                        }];
+                                            }]];
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self anchorSheet:sheet toDebugButton:index];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)chooseMacroForDebugButton:(NSInteger)index {
+  __block XeniaViewController* weak_self = self;
+  UIAlertController* sheet = [UIAlertController
+      alertControllerWithTitle:@"Option Macro"
+                       message:@"A tap in game fires it with the preset below; holding it "
+                               @"offers the other choices."
+                preferredStyle:UIAlertControllerStyleActionSheet];
+  NSArray<NSArray<NSString*>*>* captures = @[
+    @[ @"frame_log", @"Frame Detail Log…" ],
+    @[ @"gpu_trace", @"GPU Trace…" ],
+  ];
+  for (NSArray<NSString*>* capture in captures) {
+    NSString* kind = capture[0];
+    [sheet addAction:[UIAlertAction
+                         actionWithTitle:capture[1]
+                                   style:UIAlertActionStyleDefault
+                                 handler:^(__unused UIAlertAction* action) {
+                                   [weak_self
+                                       presentFramesSheetTitled:@"Frames to capture per tap"
+                                                        choices:XeniaDebugFrameChoices(kind)
+                                                      forButton:index
+                                                         picked:^(NSInteger frames) {
+                                                           [weak_self
+                                                               setDebugButtonAtIndex:index
+                                                                              values:@{
+                                                                                @"action" : kind,
+                                                                                @"frames" :
+                                                                                    @(frames)
+                                                                              }];
+                                                         }];
+                                 }]];
+  }
+  [sheet addAction:[UIAlertAction
+                       actionWithTitle:@"Test Achievement…"
+                                 style:UIAlertActionStyleDefault
+                               handler:^(__unused UIAlertAction* action) {
+                                 xe_prompt_test_achievement(
+                                     weak_self, nil, -1, ^(NSString* name, uint32_t gamerscore) {
+                                       [weak_self setDebugButtonAtIndex:index
+                                                                 values:@{
+                                                                   @"action" : @"achievement",
+                                                                   @"name" : name,
+                                                                   @"gamerscore" : @(gamerscore)
+                                                                 }];
+                                     });
+                               }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self anchorSheet:sheet toDebugButton:index];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// Runs a debug button's action; |frames| and |gamerscore| replace its preset
+// when not negative (a choice from the hold menu).
+- (void)fireDebugButton:(NSDictionary*)button
+                atIndex:(NSInteger)index
+                 frames:(NSInteger)frames
+             gamerscore:(NSInteger)gamerscore {
+  NSString* action = button[@"action"];
+  if ([action isEqualToString:@"settings"]) {
+    [self hideInGameMenuOverlay];
+    [self openSettingsTapped:nil];
+    return;
+  }
+  if (frames < 0) {
+    frames = std::max<NSInteger>([button[@"frames"] integerValue], 1);
+  }
+  if ([action isEqualToString:@"frame_log"]) {
+    XELOGI("Debug button: Frame Detail Log, {} frames", int64_t(frames));
+    xe::gpu::metal::RequestFrameDetailLog(uint32_t(frames));
+  } else if ([action isEqualToString:@"gpu_trace"]) {
+    XELOGI("Debug button: GPU Trace, {} frames", int64_t(frames));
+    xe::gpu::metal::RequestGpuTrace(uint32_t(frames));
+  } else if ([action isEqualToString:@"achievement"]) {
+    NSString* name = [button[@"name"] length] ? button[@"name"] : @"Test Achievement";
+    const uint32_t score =
+        uint32_t(gamerscore >= 0 ? gamerscore : [button[@"gamerscore"] integerValue]);
+    xe_log_achievement_sound_state(name, score);
+    // Through the queue, like a real one: it waits for a pop-up on screen.
+    [self showAchievementNamed:name gamerscore:score icon:nil];
+  } else {
+    return;
+  }
+  [self.debugButtonsView flashButtonAtIndex:index];
+}
+
+// During the game: a debug button tapped (its preset) or held (its choices,
+// each firing at once).
+- (void)debugButtonAtIndex:(NSInteger)index held:(BOOL)held {
+  if (index < 0 || index >= NSInteger(self.debugButtonsView.buttons.count)) {
+    return;
+  }
+  NSDictionary* button = [[self.debugButtonsView.buttons[NSUInteger(index)] retain] autorelease];
+  NSString* action = button[@"action"];
+  if (!held || [action isEqualToString:@"settings"]) {
+    [self fireDebugButton:button atIndex:index frames:-1 gamerscore:-1];
+    return;
+  }
+  if (self.presentedViewController) {
+    return;
+  }
+  __block XeniaViewController* weak_self = self;
+  if ([action isEqualToString:@"achievement"]) {
+    UIAlertController* sheet =
+        [UIAlertController alertControllerWithTitle:XeniaDebugButtonTitle(button)
+                                            message:@"Gamerscore"
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSNumber* score in @[ @5, @10, @15, @20, @25, @50, @100 ]) {
+      const NSInteger value = score.integerValue;
+      [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%ldG",
+                                                                                 long(value)]
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(__unused UIAlertAction* a) {
+                                                [weak_self fireDebugButton:button
+                                                                   atIndex:index
+                                                                    frames:-1
+                                                                gamerscore:value];
+                                              }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [self anchorSheet:sheet toDebugButton:index];
+    [self presentViewController:sheet animated:YES completion:nil];
+    return;
+  }
+  [self presentFramesSheetTitled:XeniaDebugButtonTitle(button)
+                         choices:XeniaDebugFrameChoices(action)
+                       forButton:index
+                          picked:^(NSInteger frames) {
+                            [weak_self fireDebugButton:button
+                                               atIndex:index
+                                                frames:frames
+                                            gamerscore:-1];
+                          }];
 }
 
 - (void)inGameSettingsTapped:(UIButton*)sender {

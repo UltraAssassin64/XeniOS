@@ -46,6 +46,7 @@
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/graphics_system.h"
+#include "xenia/gpu/metal/metal_capture_requests.h"
 #include "xenia/gpu/metal/metal_gpu_pass_timing.h"
 #include "xenia/gpu/metal/metal_graphics_system.h"
 #include "xenia/gpu/metal/metal_perf_counters.h"
@@ -3221,6 +3222,15 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
           uint32_t(frame_detail_setting_), std::memory_order_relaxed);
     }
   }
+  // A request from a debug button starts a capture every time, the value
+  // unchanged or not; one asked for during a capture restarts its count.
+  if (uint32_t requested_frames =
+          metal_frame_detail_request.exchange(0, std::memory_order_relaxed)) {
+    XELOGI("Frame detail: logging the next {} frames (requested)",
+           requested_frames);
+    metal_perf_counters.frame_detail_frames.store(requested_frames,
+                                                  std::memory_order_relaxed);
+  }
   frame_detail_passes_ = 0;
   frame_detail_draws_ = 0;
   zpd_frame_query_ends_ = 0;
@@ -3238,10 +3248,25 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       gpu_trace_frames_left_ = 0;
     }
   }
+  // From the setting when its value changed, or from a debug button's
+  // request whatever the setting holds.
+  uint32_t gpu_trace_start_frames = 0;
   if (cvars::metal_gpu_trace_frames != gpu_trace_setting_) {
     gpu_trace_setting_ = cvars::metal_gpu_trace_frames;
-    if (gpu_trace_setting_ > 0 && !gpu_trace_frames_left_ &&
-        trace_state_ == TraceState::kDisabled) {
+    if (gpu_trace_setting_ > 0) {
+      gpu_trace_start_frames = uint32_t(gpu_trace_setting_);
+    }
+  }
+  if (uint32_t requested_frames =
+          metal_gpu_trace_request.exchange(0, std::memory_order_relaxed)) {
+    gpu_trace_start_frames = requested_frames;
+  }
+  if (gpu_trace_start_frames) {
+    if (gpu_trace_frames_left_ || trace_state_ != TraceState::kDisabled) {
+      XELOGW("GPU trace: a recording is still running ({} frames left); the "
+             "new one is ignored",
+             gpu_trace_frames_left_);
+    } else {
       std::filesystem::path trace_path = cvars::trace_gpu_prefix;
       if (trace_path.is_relative() && kernel_state_ &&
           kernel_state_->emulator()) {
@@ -3253,9 +3278,19 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       char trace_folder[32];
       std::strftime(trace_folder, sizeof(trace_folder), "%Y-%m-%d_%H-%M-%S",
                     &trace_local_time);
-      trace_path /= trace_folder;
+      // Recordings asked for within the same second get folders of their own.
+      std::filesystem::path trace_dir = trace_path / trace_folder;
+      std::error_code trace_exists_error;
+      for (int trace_suffix = 2;
+           std::filesystem::exists(trace_dir, trace_exists_error) &&
+           trace_suffix < 100;
+           ++trace_suffix) {
+        trace_dir = trace_path / (std::string(trace_folder) + "_" +
+                                  std::to_string(trace_suffix));
+      }
+      trace_path = trace_dir;
       BeginTracing(trace_path);
-      gpu_trace_frames_left_ = uint32_t(gpu_trace_setting_);
+      gpu_trace_frames_left_ = gpu_trace_start_frames;
       XELOGI("GPU trace: recording the next {} frames into {}",
              gpu_trace_frames_left_, xe::path_to_utf8(trace_path));
     }

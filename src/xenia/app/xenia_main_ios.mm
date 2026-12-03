@@ -29,6 +29,7 @@
 
 #include "build/version.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/developer_mode.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/logging.h"
@@ -96,6 +97,9 @@ DEFINE_string(gpu, "metal", "Graphics system. Use: [metal]", "GPU");
 DEFINE_transient_path(target, "", "Specifies the target file to run.",
                       "General");
 DECLARE_bool(metal_hud);
+// windowed_app_main_ios.mm: works out Developer Mode from its setting and the
+// build, and stores it for xe::IsDeveloperMode().
+void XeniaRefreshDeveloperMode();
 DECLARE_string(metal_hud_alignment);
 DECLARE_string(metal_hud_elements);
 DECLARE_string(launch_module);
@@ -788,11 +792,13 @@ bool EmulatorAppIOS::OnInitialize() {
   XELOGI("iOS: Storage root: {}", storage_root);
 
   config::SetupConfig(storage_root);
+  XeniaRefreshDeveloperMode();
 
   // Metal performance HUD options (Settings > Display), for Metal to read when
   // it starts, which is later than this. main() turned the HUD on before the
   // config was read. Unsupported MTL_HUD_* values are ignored by Metal.
-  if (cvars::metal_hud) {
+  // Developer Mode off hides the HUD whatever its own setting says.
+  if (cvars::metal_hud && xe::IsDeveloperMode()) {
     if (!cvars::metal_hud_elements.empty()) {
       setenv("MTL_HUD_ELEMENTS", cvars::metal_hud_elements.c_str(), 1);
     }

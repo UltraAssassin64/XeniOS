@@ -651,6 +651,11 @@ jobs:
 
           ./tools/build_apple_release.sh --platform ios --stamp-bundle "$app_bundle"
 
+          # Test builds have Developer Mode on by default (Settings > Developer
+          # Mode > Automatic); release builds, which lack this key, have it off.
+          /usr/libexec/PlistBuddy -c 'Delete :XeniaDeveloperBuild' "$app_bundle/Info.plist" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c 'Add :XeniaDeveloperBuild bool true' "$app_bundle/Info.plist"
+
           # The game patch database (xenia-canary/game-patches), read from the
           # app's patches folder until Update Patches downloads a newer copy.
           patches_tmp="$(mktemp -d)"

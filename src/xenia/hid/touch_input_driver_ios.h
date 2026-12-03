@@ -28,6 +28,12 @@ void SetTouchState(uint16_t buttons, uint8_t left_trigger,
                    uint8_t right_trigger, int16_t thumb_lx, int16_t thumb_ly,
                    int16_t thumb_rx, int16_t thumb_ry);
 
+// Extra buttons held on the iOS touch controls' debug buttons, added to the
+// on-screen controller's state (so they reach the game while it is the active
+// controller). Same units as SetTouchState.
+void SetTouchExtraButtons(uint16_t buttons, uint8_t left_trigger,
+                          uint8_t right_trigger);
+
 // Creates the input driver that presents the on-screen controller as a
 // fallback gamepad: InputSystem binds it to player one only while no physical
 // controller is connected.
