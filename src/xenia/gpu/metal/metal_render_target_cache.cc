@@ -3309,10 +3309,66 @@ RenderTargetCache::RenderTarget* MetalRenderTargetCache::CreateRenderTarget(
   // between render target textures when EDRAM regions are aliased between
   // different RT configurations.
 
+  // Strip merge: transfers into a strip-merged render target write only its
+  // first band, and the first transfer takes the clear on first bind away,
+  // leaving the other bands uninitialized (seen as noise on GTA IV's loading
+  // screen). They're cleared now, as a new render target is on first bind.
+  if (key.strip_merged && ClearRenderTargetNow(render_target)) {
+    render_target->SetNeedsInitialClear(false);
+  }
+
   // Store in our map for later retrieval
   render_target_map_[key.key] = render_target;
 
   return render_target;
+}
+
+bool MetalRenderTargetCache::ClearRenderTargetNow(
+    MetalRenderTarget* render_target) {
+  MTL::Texture* texture = render_target->draw_texture();
+  if (!texture) {
+    return false;
+  }
+  MTL::CommandBuffer* command_buffer = command_processor_.EnsureCommandBuffer();
+  if (!command_buffer) {
+    return false;
+  }
+  command_processor_.EndRenderEncoder();
+  MTL::RenderPassDescriptor* descriptor =
+      MTL::RenderPassDescriptor::renderPassDescriptor();
+  if (!descriptor) {
+    return false;
+  }
+  if (render_target->key().is_depth) {
+    auto* depth_attachment = descriptor->depthAttachment();
+    depth_attachment->setTexture(texture);
+    depth_attachment->setLoadAction(MTL::LoadActionClear);
+    depth_attachment->setClearDepth(1.0);
+    depth_attachment->setStoreAction(MTL::StoreActionStore);
+    MTL::PixelFormat format = texture->pixelFormat();
+    if (format == MTL::PixelFormatDepth32Float_Stencil8 ||
+        format == MTL::PixelFormatDepth24Unorm_Stencil8 ||
+        format == MTL::PixelFormatX32_Stencil8) {
+      auto* stencil_attachment = descriptor->stencilAttachment();
+      stencil_attachment->setTexture(texture);
+      stencil_attachment->setLoadAction(MTL::LoadActionClear);
+      stencil_attachment->setClearStencil(0);
+      stencil_attachment->setStoreAction(MTL::StoreActionStore);
+    }
+  } else {
+    auto* color_attachment = descriptor->colorAttachments()->object(0);
+    color_attachment->setTexture(texture);
+    color_attachment->setLoadAction(MTL::LoadActionClear);
+    color_attachment->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 0.0));
+    color_attachment->setStoreAction(MTL::StoreActionStore);
+  }
+  MTL::RenderCommandEncoder* encoder = metal_gpu_pass_timer.RenderEncoder(
+      command_buffer, descriptor, "strip merge clear");
+  if (!encoder) {
+    return false;
+  }
+  encoder->endEncoding();
+  return true;
 }
 
 bool MetalRenderTargetCache::IsHostDepthEncodingDifferent(

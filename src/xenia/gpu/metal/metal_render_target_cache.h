@@ -241,6 +241,9 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   bool PerformStripMergeCopies(
       RenderTarget* source, RenderTarget* dest,
       const std::vector<StripMergeCopy>& copies) override;
+  // Clears the whole render target in a pass of its own now (ending the open
+  // render encoder), as its first bind would. False if it couldn't.
+  bool ClearRenderTargetNow(MetalRenderTarget* render_target);
 
  private:
   void RecordRenderTargetViewCreated();
