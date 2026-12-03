@@ -130,11 +130,12 @@ DEFINE_int32(ios_game_art_delay_ms, 3000,
              "With ios_launch_animation = art: how long the game's art stays on "
              "screen as the game starts, in milliseconds (100 to 5000).",
              "UI");
-DEFINE_string(ios_library_background, "off",
+DEFINE_string(ios_library_background, "layout",
               "Custom background art behind the Console theme's library "
               "(Documents/ui/backgrounds): off, single (bg_library), layout "
               "(bg_cards and bg_shelf) or orientation (bg_cards_vertical, "
-              "bg_cards_horizontal, bg_shelf_vertical and bg_shelf_horizontal).",
+              "bg_cards_horizontal, bg_shelf_vertical and bg_shelf_horizontal). "
+              "Slots without a file use the art built into the app.",
               "UI");
 DEFINE_int32(ios_library_background_dim, 35,
              "Percent of black over the library's background art (0 to 80), so "
@@ -2000,8 +2001,9 @@ static NSArray<NSString*>* XeniaBackgroundExtensions() {
   return @[ @"png", @"jpg", @"jpeg", @"heic", @"webp" ];
 }
 
-// The user's file for the slot, else the bundled one; nil if neither.
-static NSString* XeniaBackgroundPath(XeniaBackgroundSlot slot) {
+// The user's file for the slot (and, with |bundled|, else the art bundled
+// with the app); nil if none.
+static NSString* XeniaBackgroundPath(XeniaBackgroundSlot slot, BOOL bundled = YES) {
   NSString* name = [NSString stringWithUTF8String:XeniaBackgroundSlotName(slot)];
   NSString* folder = [NSString stringWithUTF8String:XeniaBackgroundsDirectory().c_str()];
   NSFileManager* files = [NSFileManager defaultManager];
@@ -2011,6 +2013,9 @@ static NSString* XeniaBackgroundPath(XeniaBackgroundSlot slot) {
     if ([files fileExistsAtPath:path]) {
       return path;
     }
+  }
+  if (!bundled) {
+    return nil;
   }
   for (NSString* extension in XeniaBackgroundExtensions()) {
     NSString* path = [[NSBundle mainBundle] pathForResource:name
@@ -4751,9 +4756,10 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
       "After changing Background, save to see its rows.";
   AddStringChoiceSetting(backgrounds.items, "ios_library_background", "Background",
                          "Art behind the library: one image, one per layout (Cards and "
-                         "Shelf), or one per layout and orientation. Off: the theme's "
+                         "Shelf), or one per layout and orientation. Slots without art of "
+                         "your own use the built-in Xbox-style art. Off: the theme's "
                          "gradient.",
-                         "off",
+                         "layout",
                          {{"Off", "off"},
                           {"One for the Library", "single"},
                           {"One per Layout", "layout"},
@@ -9513,7 +9519,8 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   [self applySettingsSearch:nil];
   hasPendingChanges_ = NO;
   self.tableView.tableHeaderView = [self restartNoticeHeaderView];
-  self.tableView.tableFooterView = [self versionFooterView];
+  self.tableView.tableFooterView =
+      page_ == "ui" && !game_title_id_ ? [self creditsFooterView] : [self versionFooterView];
   [self updateTableHeaderAndFooterLayout];
 
   if (page_.empty()) {
@@ -9621,6 +9628,47 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
     default:
       break;
   }
+}
+
+// UI & Theme: thanks for the built-in backgrounds, the artist's name linking
+// to their DeviantArt.
+- (UIView*)creditsFooterView {
+  UIView* footer = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, 1, 64)] autorelease];
+  footer.backgroundColor = [UIColor clearColor];
+  UITextView* text = [[[UITextView alloc] init] autorelease];
+  text.translatesAutoresizingMaskIntoConstraints = NO;
+  text.backgroundColor = [UIColor clearColor];
+  text.editable = NO;
+  text.scrollEnabled = NO;
+  text.textContainerInset = UIEdgeInsetsZero;
+  text.textContainer.lineFragmentPadding = 0;
+  NSMutableParagraphStyle* paragraph = [[[NSMutableParagraphStyle alloc] init] autorelease];
+  paragraph.alignment = NSTextAlignmentCenter;
+  UIFont* font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+  NSDictionary* plain = @{
+    NSFontAttributeName : font,
+    NSForegroundColorAttributeName : [XeniaTheme textMuted],
+    NSParagraphStyleAttributeName : paragraph,
+  };
+  NSMutableAttributedString* credit =
+      [[[NSMutableAttributedString alloc] initWithString:@"Thanks to " attributes:plain] autorelease];
+  NSMutableDictionary* link = [[plain mutableCopy] autorelease];
+  link[NSLinkAttributeName] = [NSURL URLWithString:@"https://www.deviantart.com/autisticdirtveggie"];
+  [credit appendAttributedString:[[[NSAttributedString alloc] initWithString:@"AutisticDirtVeggie"
+                                                                  attributes:link] autorelease]];
+  [credit appendAttributedString:[[[NSAttributedString alloc]
+                                     initWithString:@" for the Xbox-style backgrounds!"
+                                         attributes:plain] autorelease]];
+  text.attributedText = credit;
+  text.linkTextAttributes = @{NSForegroundColorAttributeName : [XeniaTheme accent]};
+  [footer addSubview:text];
+  [NSLayoutConstraint activateConstraints:@[
+    [text.topAnchor constraintEqualToAnchor:footer.topAnchor constant:12],
+    [text.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:24],
+    [text.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-24],
+    [text.bottomAnchor constraintEqualToAnchor:footer.bottomAnchor constant:-20],
+  ]];
+  return footer;
 }
 
 - (UIView*)versionFooterView {
@@ -16136,15 +16184,24 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
     };
     console_library_view_.backgroundProvider =
         ^UIImage*(XeniaConsoleLibraryLayout layout, BOOL vertical, BOOL* fit) {
-      for (XeniaBackgroundSlot slot :
-           XeniaBackgroundSlotsFor(layout == XeniaConsoleLibraryLayoutShelf, vertical)) {
-        NSString* path = XeniaBackgroundPath(slot);
-        UIImage* image = path ? XeniaLoadBackground(path) : nil;
-        if (image) {
-          if (fit) {
-            *fit = XeniaBackgroundFits(slot);
+      // The user's art for the most specific slot, else the art bundled
+      // with the app (bg_cards and bg_shelf, by AutisticDirtVeggie), the
+      // layout's own when only one background is used.
+      const BOOL shelf = layout == XeniaConsoleLibraryLayoutShelf;
+      std::vector<XeniaBackgroundSlot> slots = XeniaBackgroundSlotsFor(shelf, vertical);
+      for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1 && !slots.empty()) {
+          slots.push_back(shelf ? XeniaBackgroundSlot::kShelf : XeniaBackgroundSlot::kCards);
+        }
+        for (XeniaBackgroundSlot slot : slots) {
+          NSString* path = XeniaBackgroundPath(slot, pass == 1);
+          UIImage* image = path ? XeniaLoadBackground(path) : nil;
+          if (image) {
+            if (fit) {
+              *fit = XeniaBackgroundFits(slot);
+            }
+            return image;
           }
-          return image;
         }
       }
       return nil;

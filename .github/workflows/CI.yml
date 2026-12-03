@@ -656,6 +656,10 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Delete :XeniaDeveloperBuild' "$app_bundle/Info.plist" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c 'Add :XeniaDeveloperBuild bool true' "$app_bundle/Info.plist"
 
+          # The library's built-in backgrounds (the build copies them too).
+          mkdir -p "$app_bundle/ui_backgrounds"
+          cp -f assets/ui_backgrounds/*.jpg "$app_bundle/ui_backgrounds/"
+
           # The game patch database (xenia-canary/game-patches), read from the
           # app's patches folder until Update Patches downloads a newer copy.
           patches_tmp="$(mktemp -d)"

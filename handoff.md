@@ -4226,6 +4226,21 @@ Changes:
   pop-up plus sound, no profile change, and a "Test achievement" log line
   with the sound file's state, mute, and the audio session category.
 
+## Built-in library backgrounds (owner's request, 2026-12-03)
+
+- assets/ui_backgrounds/bg_cards.jpg (NXE-style wallpaper) and bg_shelf.jpg
+  (Metro dashboard wallpaper remake), both by AutisticDirtVeggie, scaled to
+  2560x1440 JPEG. The iOS postbuild and the CI artifact step copy them into
+  the app's ui_backgrounds/. The user's own art wins over built-in art at
+  every slot; in "single" mode with no art of the user's, the layout's
+  built-in art shows. `ios_library_background` defaults to `layout` (configs
+  saved earlier keep their value).
+- Credit at the bottom of Settings > UI & Theme: "Thanks to
+  AutisticDirtVeggie for the Xbox-style backgrounds!", the name linking to
+  https://www.deviantart.com/autisticdirtveggie.
+- Owed: reframe/crop and animated art for every background slot (with the
+  game art and profile picture work).
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

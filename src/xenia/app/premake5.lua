@@ -282,9 +282,15 @@ project("xenia-app")
     })
     local ios_lldbinit_installer =
         path.getabsolute(path.join(project_root, "tools", "ios", "install_lldbinit_xenios_jit.sh"))
+    -- The library's built-in backgrounds (by AutisticDirtVeggie), read from
+    -- the bundle's ui_backgrounds folder.
+    local ios_ui_backgrounds =
+        path.getabsolute(path.join(project_root, "assets", "ui_backgrounds"))
     postbuildcommands({
       'if [ -z "${XENIA_SKIP_LLDBINIT_INSTALL}" ]; then /bin/bash "'
           .. ios_lldbinit_installer .. '"; fi',
+      'mkdir -p "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_backgrounds" && cp -f "'
+          .. ios_ui_backgrounds .. '"/*.jpg "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_backgrounds/"',
     })
   filter({})
 

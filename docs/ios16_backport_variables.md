@@ -3736,3 +3736,9 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `setDebugButtonAtIndex`, `presentFramesSheetTitled`,
   `editDebugButtonAtIndex`, `chooseXInputForDebugButton`,
   `chooseMacroForDebugButton`, `fireDebugButton`, `debugButtonAtIndex:held:`).
+- Built-in backgrounds (owner's request, 2026-12-03): assets
+  `assets/ui_backgrounds/bg_cards.jpg` (NXE style) and `bg_shelf.jpg` (Metro
+  remake), both by AutisticDirtVeggie, copied into the bundle's
+  `ui_backgrounds/`; `XeniaBackgroundPath(slot, bundled)`;
+  `creditsFooterView` (UI & Theme page credit); `ios_library_background`
+  default now `layout`.
