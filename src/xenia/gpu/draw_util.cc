@@ -985,11 +985,14 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
                     uint32_t draw_resolution_scale_y,
                     bool fixed_rg16_truncated_to_minus_1_to_1,
                     bool fixed_rgba16_truncated_to_minus_1_to_1,
-                    ResolveInfo& info_out) {
+                    ResolveInfo& info_out, uint32_t strip_merge_bottom,
+                    uint32_t strip_merge_clear_bottom) {
   // Don't pass uninitialized values to shaders, not to leak data to frame
   // captures. Also initialize an invalid resolve to empty.
   info_out.coordinate_info.packed = 0;
   info_out.height_div_8 = 0;
+  info_out.strip_merge_clear_bottom =
+      strip_merge_bottom ? strip_merge_clear_bottom : 0;
 
   auto rb_copy_control = regs.Get<reg::RB_COPY_CONTROL>();
   info_out.rb_copy_control = rb_copy_control;
@@ -1088,6 +1091,13 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
   y0 = std::clamp(y0, int32_t(scissor.offset[1]), scissor_bottom);
   x1 = std::clamp(x1, int32_t(scissor.offset[0]), scissor_right);
   y1 = std::clamp(y1, int32_t(scissor.offset[1]), scissor_bottom);
+
+  // A strip-own resolve of a merged tiling session's first strip resolves
+  // every strip's rows at once: the first strip's band and the rows the later
+  // strips' own resolves reached below it (strip_merge.h, resolve_bottoms).
+  if (strip_merge_bottom && y1 > y0) {
+    y1 = std::max(y1, int32_t(strip_merge_bottom));
+  }
 
   assert_true(x0 <= x1 && y0 <= y1);
 

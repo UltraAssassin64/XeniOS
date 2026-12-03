@@ -21,6 +21,7 @@
 
 #include "xenia/base/ring_buffer.h"
 #include "xenia/gpu/register_file.h"
+#include "xenia/gpu/strip_merge.h"
 #include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/kernel/xthread.h"
@@ -362,6 +363,15 @@ class CommandProcessor {
 
   uint64_t bin_select_ = 0xFFFFFFFFull;
   uint64_t bin_mask_ = 0xFFFFFFFFull;
+
+  // Strip merge (strip_merge.h) PM4 hooks, while strip_merge_.recording().
+  void StripMergeNoteType3(uint32_t packet, uint32_t opcode, uint32_t count);
+  void StripMergeNoteType01(uint32_t packet);
+  void StripMergeOnBinSelect() {
+    strip_merge_.OnBinSelect(bin_select_, trace_writer_.is_open());
+  }
+  // Predicated tiling strips drawn as one; backends that can set its backend.
+  StripMerge strip_merge_;
 
   Shader* active_vertex_shader_ = nullptr;
   Shader* active_pixel_shader_ = nullptr;

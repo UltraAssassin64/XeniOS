@@ -71,6 +71,7 @@ DEFINE_bool(
     "Use sample_id in Metal transfer shaders for MSAA (sample-rate shading)",
     "GPU");
 DECLARE_bool(metal_render_pass_area_from_scissor);
+DECLARE_bool(clear_quad_dontcare_loads);
 DEFINE_bool(
     metal_resolve_single_encoder, true,
     "Encode a resolve's EDRAM dump and its copy to memory as one compute pass "
@@ -3308,10 +3309,66 @@ RenderTargetCache::RenderTarget* MetalRenderTargetCache::CreateRenderTarget(
   // between render target textures when EDRAM regions are aliased between
   // different RT configurations.
 
+  // Strip merge: transfers into a strip-merged render target write only its
+  // first band, and the first transfer takes the clear on first bind away,
+  // leaving the other bands uninitialized (seen as noise on GTA IV's loading
+  // screen). They're cleared now, as a new render target is on first bind.
+  if (key.strip_merged && ClearRenderTargetNow(render_target)) {
+    render_target->SetNeedsInitialClear(false);
+  }
+
   // Store in our map for later retrieval
   render_target_map_[key.key] = render_target;
 
   return render_target;
+}
+
+bool MetalRenderTargetCache::ClearRenderTargetNow(
+    MetalRenderTarget* render_target) {
+  MTL::Texture* texture = render_target->draw_texture();
+  if (!texture) {
+    return false;
+  }
+  MTL::CommandBuffer* command_buffer = command_processor_.EnsureCommandBuffer();
+  if (!command_buffer) {
+    return false;
+  }
+  command_processor_.EndRenderEncoder();
+  MTL::RenderPassDescriptor* descriptor =
+      MTL::RenderPassDescriptor::renderPassDescriptor();
+  if (!descriptor) {
+    return false;
+  }
+  if (render_target->key().is_depth) {
+    auto* depth_attachment = descriptor->depthAttachment();
+    depth_attachment->setTexture(texture);
+    depth_attachment->setLoadAction(MTL::LoadActionClear);
+    depth_attachment->setClearDepth(1.0);
+    depth_attachment->setStoreAction(MTL::StoreActionStore);
+    MTL::PixelFormat format = texture->pixelFormat();
+    if (format == MTL::PixelFormatDepth32Float_Stencil8 ||
+        format == MTL::PixelFormatDepth24Unorm_Stencil8 ||
+        format == MTL::PixelFormatX32_Stencil8) {
+      auto* stencil_attachment = descriptor->stencilAttachment();
+      stencil_attachment->setTexture(texture);
+      stencil_attachment->setLoadAction(MTL::LoadActionClear);
+      stencil_attachment->setClearStencil(0);
+      stencil_attachment->setStoreAction(MTL::StoreActionStore);
+    }
+  } else {
+    auto* color_attachment = descriptor->colorAttachments()->object(0);
+    color_attachment->setTexture(texture);
+    color_attachment->setLoadAction(MTL::LoadActionClear);
+    color_attachment->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 0.0));
+    color_attachment->setStoreAction(MTL::StoreActionStore);
+  }
+  MTL::RenderCommandEncoder* encoder = metal_gpu_pass_timer.RenderEncoder(
+      command_buffer, descriptor, "strip merge clear");
+  if (!encoder) {
+    return false;
+  }
+  encoder->endEncoding();
+  return true;
 }
 
 bool MetalRenderTargetCache::IsHostDepthEncodingDifferent(
@@ -3627,6 +3684,202 @@ MTL::Texture* MetalRenderTargetCache::GetStencilTextureView(
     render_target->SetStencilView(view);
   }
   return view;
+}
+
+bool MetalRenderTargetCache::PerformStripMergeCopies(
+    RenderTarget* source, RenderTarget* dest,
+    const std::vector<StripMergeCopy>& copies) {
+  auto* source_rt = static_cast<MetalRenderTarget*>(source);
+  auto* dest_rt = static_cast<MetalRenderTarget*>(dest);
+  if (!source_rt || !dest_rt) {
+    return false;
+  }
+  // The same format, samples and layout (a strip-merged render target and
+  // its twin): a blit of every sample, depth with its stencil in the same
+  // texture.
+  MTL::Texture* source_texture = source_rt->texture();
+  MTL::Texture* dest_texture = dest_rt->texture();
+  if (!source_texture || !dest_texture ||
+      source_texture->pixelFormat() != dest_texture->pixelFormat() ||
+      source_texture->sampleCount() != dest_texture->sampleCount() ||
+      source_texture->width() != dest_texture->width()) {
+    return false;
+  }
+  uint32_t scale_x = draw_resolution_scale_x();
+  uint32_t scale_y = draw_resolution_scale_y();
+  uint32_t texture_width = uint32_t(source_texture->width());
+  uint32_t source_height = uint32_t(source_texture->height());
+  uint32_t dest_height = uint32_t(dest_texture->height());
+  for (const StripMergeCopy& copy : copies) {
+    uint64_t x = uint64_t(copy.rectangle.x_pixels) * scale_x;
+    uint64_t width = uint64_t(copy.rectangle.width_pixels) * scale_x;
+    uint64_t source_y =
+        uint64_t(copy.rectangle.y_pixels + copy.source_y_offset) * scale_y;
+    uint64_t dest_y =
+        uint64_t(copy.rectangle.y_pixels + copy.dest_y_offset) * scale_y;
+    uint64_t height = uint64_t(copy.rectangle.height_pixels) * scale_y;
+    if (x + width > texture_width || source_y + height > source_height ||
+        dest_y + height > dest_height) {
+      return false;
+    }
+  }
+  MTL::CommandBuffer* command_buffer = command_processor_.EnsureCommandBuffer();
+  if (!command_buffer) {
+    return false;
+  }
+  command_processor_.EndRenderEncoder();
+  MTL::BlitCommandEncoder* blit =
+      metal_gpu_pass_timer.BlitEncoder(command_buffer, "strip merge copy");
+  if (!blit) {
+    return false;
+  }
+  for (const StripMergeCopy& copy : copies) {
+    if (!copy.rectangle.width_pixels || !copy.rectangle.height_pixels) {
+      continue;
+    }
+    MTL::Origin source_origin = MTL::Origin::Make(
+        copy.rectangle.x_pixels * scale_x,
+        (copy.rectangle.y_pixels + copy.source_y_offset) * scale_y, 0);
+    MTL::Origin dest_origin = MTL::Origin::Make(
+        copy.rectangle.x_pixels * scale_x,
+        (copy.rectangle.y_pixels + copy.dest_y_offset) * scale_y, 0);
+    MTL::Size size = MTL::Size::Make(copy.rectangle.width_pixels * scale_x,
+                                     copy.rectangle.height_pixels * scale_y, 1);
+    blit->copyFromTexture(source_texture, 0, 0, source_origin, size,
+                          dest_texture, 0, 0, dest_origin);
+  }
+  blit->endEncoding();
+  // The destination isn't cleared on its first bind any more.
+  dest_rt->SetNeedsInitialClear(false);
+  return true;
+}
+
+uint32_t MetalRenderTargetCache::SetClearQuadLoadActions(
+    MTL::RenderPassDescriptor* pass_descriptor, uint32_t area_width,
+    uint32_t area_height) {
+  const uint32_t overwrites = last_update_clear_quad_overwrites();
+  if (!::cvars::clear_quad_dontcare_loads || !overwrites || !pass_descriptor ||
+      pass_descriptor != cached_render_pass_descriptor_ ||
+      render_pass_descriptor_dirty_) {
+    return 0;
+  }
+  // The render area, as Metal takes it: the descriptor's, else the smallest
+  // attachment. Also the largest attachment, for the tile check below.
+  uint32_t attachments_min_width = UINT32_MAX;
+  uint32_t attachments_min_height = UINT32_MAX;
+  uint32_t attachments_max_width = 0;
+  uint32_t attachments_max_height = 0;
+  auto add_attachment = [&](MTL::RenderPassAttachmentDescriptor* attachment) {
+    MTL::Texture* texture = attachment ? attachment->texture() : nullptr;
+    if (!texture) {
+      return;
+    }
+    uint32_t width = uint32_t(texture->width());
+    uint32_t height = uint32_t(texture->height());
+    attachments_min_width = std::min(attachments_min_width, width);
+    attachments_min_height = std::min(attachments_min_height, height);
+    attachments_max_width = std::max(attachments_max_width, width);
+    attachments_max_height = std::max(attachments_max_height, height);
+  };
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    add_attachment(pass_descriptor->colorAttachments()->object(i));
+  }
+  add_attachment(pass_descriptor->depthAttachment());
+  add_attachment(pass_descriptor->stencilAttachment());
+  if (!attachments_max_width) {
+    return 0;
+  }
+  if (!area_width || !area_height) {
+    area_width = attachments_min_width;
+    area_height = attachments_min_height;
+  }
+  // The rectangle covers the whole surface width and its rows from the top,
+  // in guest pixels; as the host draws it, scaled.
+  const RegisterFile& regs = register_file();
+  auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  uint64_t covered_width =
+      uint64_t(rb_surface_info.surface_pitch) * draw_resolution_scale_x()
+      << last_update_samples_as_pixels_x_log2();
+  uint64_t covered_height =
+      uint64_t(last_update_clear_quad_rows()) * draw_resolution_scale_y()
+      << last_update_samples_as_pixels_y_log2();
+  // An attachment that isn't loaded is undefined in the whole render area.
+  if (covered_width < area_width || covered_height < area_height) {
+    return 0;
+  }
+  // Apple GPUs load and store whole tiles: where the render area ends inside
+  // a tile, a DontCare load leaves the tile's samples past the area undefined,
+  // and the store writes them over what the attachment held there. The area
+  // has to end on multiples of 32 pixels (the largest tile edge) or at the
+  // attachments' edges.
+  constexpr uint32_t kTileEdgeAlignment = 32;
+  if ((area_width % kTileEdgeAlignment && area_width < attachments_max_width) ||
+      (area_height % kTileEdgeAlignment &&
+       area_height < attachments_max_height)) {
+    return 0;
+  }
+  uint32_t mask = 0;
+  for (uint32_t i = 0; i <= xenos::kMaxColorRenderTargets; ++i) {
+    if (!(overwrites & (uint32_t(1) << i))) {
+      continue;
+    }
+    MetalRenderTarget* render_target =
+        i ? current_color_targets_[i - 1] : current_depth_target_;
+    MTL::RenderPassAttachmentDescriptor* attachment =
+        i ? static_cast<MTL::RenderPassAttachmentDescriptor*>(
+                pass_descriptor->colorAttachments()->object(i - 1))
+          : pass_descriptor->depthAttachment();
+    MTL::Texture* texture = attachment ? attachment->texture() : nullptr;
+    if (!render_target || !texture ||
+        texture != render_target->draw_texture() ||
+        attachment->loadAction() != MTL::LoadActionLoad) {
+      continue;
+    }
+    if (!i) {
+      // Stencil, in the same texture, is overwritten with depth (the rule
+      // takes depth only with all of stencil).
+      MTL::RenderPassStencilAttachmentDescriptor* stencil_attachment =
+          pass_descriptor->stencilAttachment();
+      if (stencil_attachment && stencil_attachment->texture() &&
+          (stencil_attachment->texture() != texture ||
+           stencil_attachment->loadAction() != MTL::LoadActionLoad)) {
+        continue;
+      }
+    }
+    mask |= uint32_t(1) << i;
+  }
+  if (mask) {
+    SetPassLoadActions(pass_descriptor, mask, MTL::LoadActionDontCare);
+    ++clear_quad_dontcare_passes_;
+  }
+  return mask;
+}
+
+void MetalRenderTargetCache::RestoreClearQuadLoadActions(
+    MTL::RenderPassDescriptor* pass_descriptor, uint32_t attachment_mask) {
+  if (attachment_mask && pass_descriptor) {
+    SetPassLoadActions(pass_descriptor, attachment_mask, MTL::LoadActionLoad);
+  }
+}
+
+void MetalRenderTargetCache::SetPassLoadActions(
+    MTL::RenderPassDescriptor* pass_descriptor, uint32_t attachment_mask,
+    MTL::LoadAction load_action) {
+  if (attachment_mask & 1) {
+    if (auto* depth_attachment = pass_descriptor->depthAttachment()) {
+      depth_attachment->setLoadAction(load_action);
+    }
+    auto* stencil_attachment = pass_descriptor->stencilAttachment();
+    if (stencil_attachment && stencil_attachment->texture()) {
+      stencil_attachment->setLoadAction(load_action);
+    }
+  }
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if (attachment_mask & (uint32_t(1) << (1 + i))) {
+      pass_descriptor->colorAttachments()->object(i)->setLoadAction(
+          load_action);
+    }
+  }
 }
 
 MTL::RenderPassDescriptor* MetalRenderTargetCache::GetRenderPassDescriptor(
@@ -4781,10 +5034,11 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
     return false;
   }
 
-  if (!draw_util::GetResolveInfo(regs, memory, *trace_writer_,
-                                 draw_resolution_scale_x(),
-                                 draw_resolution_scale_y(), fixed_rg16_trunc,
-                                 fixed_rgba16_trunc, resolve_info)) {
+  if (!draw_util::GetResolveInfo(
+          regs, memory, *trace_writer_, draw_resolution_scale_x(),
+          draw_resolution_scale_y(), fixed_rg16_trunc, fixed_rgba16_trunc,
+          resolve_info, strip_merge_resolve_bottom(),
+          strip_merge_resolve_clear_bottom())) {
     XELOGE("MetalRenderTargetCache::Resolve: GetResolveInfo failed");
     return false;
   }

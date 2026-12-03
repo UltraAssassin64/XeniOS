@@ -4187,6 +4187,70 @@ The fix (one PR, two settings, default on, Settings > Performance):
   clear rules (b1af182eb, efdafb9a6, 89f45b9a8, fab185b54, cfc731fca,
   8b5dacc83) on top of this.
 
+## Strip merge and DontCare loads (owner asked for all three steps in one build, 2026-12-03)
+
+Three commits, each revertible on its own (`git revert <sha>`):
+- Step 1, "Strip merge step 1: watch and verify predicated tiling, no
+  merging": upstream's StripMerge (strip_merge.h/.cc, verbatim from
+  xenios-jp but clang-formatted, `strip_merge` default changed to false) and
+  its PM4 hooks in pm4_command_processor_implement.h and CommandProcessor
+  (type 0/1/3 packets, bin select, BeforeDraw, OnSwap), Shader
+  `float_constants_with_effect` (from upstream 9f46abb35).
+  MetalCommandProcessor is the StripMerge::Backend: CheckDraw in IssueDraw,
+  NoteResolve in IssueCopy; StripMergeSeedCarry always returns false, so no
+  session ever plans to merge, and it logs "Strip merge: tiling verified,
+  would merge: ..." once per layout and a count every 600 verified sessions.
+  RenderTargetCache::Update has upstream's learning checks (a draw past the
+  strip's rows, NoteDrawTiles); the window offset stays in the host viewport,
+  so there is no window_offset_tiles. StripMergeMemoryUnfinished returns
+  false (no per-range tracking of in-flight GPU writes here; only learning
+  could be affected). Settings: "Check Tiled Strips" (`strip_merge`) and
+  "Log Every Tiled Strip Check" (`strip_merge_log`), both off. GTA IV is
+  expected to show 3 strips of 256 rows at 2x MSAA.
+- Step 3, "Don't load render targets a clear rectangle beginning a pass
+  overwrites": `clear_quad_dontcare_loads` ("Skip Loads Under Clears",
+  default on, needs `clear_quad_skip_transfers`). GetClearQuadOverwrite also
+  returns the pixel rows; Update keeps last_update_clear_quad_overwrites/rows.
+  IssueDraw doesn't begin the render pass for such a draw (SPIR-V path,
+  no open encoder or one for another descriptor): IssueDrawMsl begins it
+  just before the viewport setup, after the compile-pending skips and the
+  resolve-output split, with `clear_quad_pass_begin_` set, and
+  BeginCommandBuffer asks MetalRenderTargetCache::SetClearQuadLoadActions
+  for DontCare on the overwritten attachments (same texture as the current
+  target's draw_texture, load action Load, depth only with its stencil,
+  rectangle covering the render area, area ending on 32-pixel edges or the
+  attachments' edges); Load is restored right after the encoder is
+  created. Counted in the "Metal clear rectangles" perf line.
+- Step 2, "Strip merge step 2: draw every strip in the first one" (branch
+  claude/project-thread-kod6qk-all3 only; PR 15 has steps 1 and 3 alone).
+  Not upstream's banded transfers: RenderTargetKey gains `strip_merged`
+  (bit 27), selecting separate render targets that hold strip k in rows
+  [k*band_rows, (k+1)*band_rows) and own only the first strip's tiles in the
+  EDRAM ownership, so ordinary transfers in and out move band 0 alone.
+  render_target_cache_strip_merge.cc: BeginStripMerge (refuses scaled
+  resolution, bands taller than the render target, frames bigger than the
+  EDRAM), SeedStripMergeCarry (an unmerged session's strip k end state is
+  blitted into band k+1 of the merged twins: what strip k+1 starts with),
+  EndStripMerge (band N-1, band N-2 below a clipped last strip, is blitted
+  into the ordinary twin, which replaces the merged key in the ownership).
+  Bands 1+ start each later merged session from their own state a frame
+  before instead of the previous band's (exact when each strip's resolve
+  clears, as GTA IV's do). The blits are MetalRenderTargetCache::
+  PerformStripMergeCopies (copyFromTexture, same format and sample count).
+  Update binds the merged keys on the strip surface (height clamped to a
+  band, no samples-as-pixels, no 4x depth clear retarget). Draws: frame-space
+  ones draw once with the scissor BeforeDraw extends to the frame; ones
+  addressing the band are drawn per band by DrawStripMergeBands (viewport
+  moved down a band, scissor clamped to it; first-strip-only draws in band 0
+  only); the render area grows to strip_count*band_rows. Resolves:
+  NoteResolve's bottom goes through SetStripMergeResolveBottom into
+  GetResolveInfo (the area extended to it) and GetResolveCopyRectanglesToDump
+  (one rectangle of the merged render target, rows 0..bottom); a clearing one
+  clears every band down to clear_bottom. Setting "Merge Tiled Strips"
+  (`strip_merge`, off). Risks to look at first if GTA IV breaks with it on:
+  region blits of MSAA and depth-stencil textures, and the per-band
+  viewport shift.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.
