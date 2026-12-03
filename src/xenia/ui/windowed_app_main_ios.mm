@@ -52,14 +52,18 @@
 #endif
 
 #include "xenia/base/cvar.h"
+#include "xenia/base/developer_mode.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string.h"
 #include "xenia/config.h"
+#include "xenia/gpu/metal/metal_capture_requests.h"
 #include "xenia/hid/input.h"
 #include "xenia/hid/touch_input_driver_ios.h"
 #include "xenia/ui/apple_ui_flags.h"
 #include "xenia/ui/apple_ui_navigation.h"
 #include "xenia/ui/console_prompts_ios.h"
+#include "xenia/ui/console_library_ios.h"
+#include "xenia/ui/console_screens_ios.h"
 #include "xenia/ui/ui_sounds_ios.h"
 #include "xenia/ui/shader_cache_paths_ios.h"
 #include "xenia/ui/surface_ios.h"
@@ -71,6 +75,12 @@
 #include "xenia/xbox.h"
 
 DECLARE_path(log_file);
+DEFINE_string(ios_developer_mode, "auto",
+              "Developer Mode: shows the debugging settings (frame captures, "
+              "performance and accuracy experiments, diagnostics) and lets the "
+              "touch controls' debug buttons appear. auto: on in test builds "
+              "(CI), off in release builds. [auto, on, off]",
+              "UI");
 DEFINE_bool(ios_device_status, false,
             "Show the iOS version and the device's thermal state in the "
             "top-left corner while a game runs.",
@@ -90,15 +100,47 @@ DEFINE_bool(ios_keyboard_prompt, true,
             "Show the on-screen keyboard prompt when a game asks for text. Off: "
             "the prompt is cancelled at once.",
             "UI");
+DEFINE_string(ios_app_theme, "native",
+              "Look of the app's own screens: native (iOS) or console (the "
+              "profiles, achievements, patches and XeniOS Guide drawn like the "
+              "Xbox-style prompts, in their dark or light theme). Choosing "
+              "console turns ios_console_prompts on; it can be turned off "
+              "again.",
+              "UI");
 DEFINE_bool(ios_console_prompts, false,
             "Draw a game's sign-in, text entry, storage device and message "
             "prompts in the app, console style, navigable with a controller or "
             "by touch, in place of the iOS alerts.",
             "UI");
 DEFINE_bool(ios_prompt_sounds, true,
-            "Play the UI sounds (Documents/ui_sounds) in the Xbox-style "
+            "Play the UI sounds (Documents/ui/sounds) in the Xbox-style "
             "prompts.",
             "UI");
+DEFINE_string(ios_library_layout, "cards",
+              "Layout of the Console theme's library: cards (a carousel of game "
+              "cases) or shelf (the focused game's art over a grid of covers).",
+              "UI");
+DEFINE_string(ios_launch_animation, "xbox360",
+              "How a game starts from the Console theme's library: xbox360 (the "
+              "screen fades to black, as on the console), art (the library "
+              "fades away to the game's art, which stays for "
+              "ios_game_art_delay_ms) or off.",
+              "UI");
+DEFINE_int32(ios_game_art_delay_ms, 3000,
+             "With ios_launch_animation = art: how long the game's art stays on "
+             "screen as the game starts, in milliseconds (100 to 5000).",
+             "UI");
+DEFINE_string(ios_library_background, "layout",
+              "Custom background art behind the Console theme's library "
+              "(Documents/ui/backgrounds): off, single (bg_library), layout "
+              "(bg_cards and bg_shelf) or orientation (bg_cards_vertical, "
+              "bg_cards_horizontal, bg_shelf_vertical and bg_shelf_horizontal). "
+              "Slots without a file use the art built into the app.",
+              "UI");
+DEFINE_int32(ios_library_background_dim, 35,
+             "Percent of black over the library's background art (0 to 80), so "
+             "the games stay readable.",
+             "UI");
 DEFINE_string(ios_prompt_theme, "dark",
               "Look of the console-style prompts: dark or light.", "UI");
 DEFINE_string(ios_prompt_shift_button, "LT",
@@ -119,6 +161,39 @@ DEFINE_path(achievement_sound_path, "",
             "UI");
 DECLARE_bool(show_achievement_notification);
 DECLARE_bool(mute);
+
+// Whether this build is a test build, which has Developer Mode on unless the
+// setting says otherwise: the CI workflow adds XeniaDeveloperBuild = YES to
+// Info.plist; a Debug build counts as one too.
+static bool XeniaIsDeveloperBuild() {
+  id flag = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"XeniaDeveloperBuild"];
+  if ([flag respondsToSelector:@selector(boolValue)]) {
+    return [flag boolValue];
+  }
+#ifndef NDEBUG
+  return true;
+#else
+  return false;
+#endif
+}
+
+// Works out Developer Mode (ios_developer_mode: auto, on or off) and stores it
+// for xe::IsDeveloperMode(). Called at startup, after the config is read, and
+// whenever the settings are saved.
+void XeniaRefreshDeveloperMode() {
+  std::string mode = cvars::ios_developer_mode;
+  std::transform(mode.begin(), mode.end(), mode.begin(),
+                 [](unsigned char c) { return char(std::tolower(c)); });
+  bool enabled;
+  if (mode == "on" || mode == "true" || mode == "1") {
+    enabled = true;
+  } else if (mode == "off" || mode == "false" || mode == "0") {
+    enabled = false;
+  } else {
+    enabled = XeniaIsDeveloperBuild();
+  }
+  xe::SetDeveloperMode(enabled);
+}
 
 // Forward declarations of the Objective-C classes.
 @class XeniaAppDelegate;
@@ -615,6 +690,13 @@ enum class IOSConfigAction {
   kChooseUISoundClose,
   kChooseUISoundKeyboard,
   kRemoveUISounds,
+  // Settings > UI & Theme.
+  kOpenUIPage,
+  // action_arg: the XeniaBackgroundSlot.
+  kChooseBackground,
+  kRemoveBackgrounds,
+  // Shows the achievement pop-up and plays its sound, unlocking nothing.
+  kTestAchievement,
 };
 
 struct IOSConfigChoice {
@@ -637,12 +719,24 @@ struct IOSConfigItem {
   // kText rows with a fixed set of values: each choice's value as TOML text,
   // indexed by the choice's value. Empty for open-ended values.
   std::vector<std::string> text_choice_values;
+  // kAction rows: what the action works on (a background's slot).
+  int action_arg = 0;
+  // kChoiceInt32 rows drawn as a slider from slider_min to slider_max in
+  // slider_step steps, the value shown by slider_format: "seconds" (a value
+  // in milliseconds as "3.0 s") or "percent".
+  bool slider = false;
+  int64_t slider_min = 0;
+  int64_t slider_max = 0;
+  int64_t slider_step = 1;
+  std::string slider_format;
 };
 
 struct IOSConfigSection {
   std::string title;
   std::string footer;
   std::vector<IOSConfigItem> items;
+  // The settings page it's on: "" the main page, "ui" Settings > UI & Theme.
+  std::string page;
 };
 
 using IOSFocusNodeId = xe::ui::apple::FocusNodeId;
@@ -1252,13 +1346,54 @@ void AddStringChoiceSetting(std::vector<IOSConfigItem>& items, const std::string
 }
 
 void AddActionSetting(std::vector<IOSConfigItem>& items, IOSConfigAction action,
-                      const std::string& title, const std::string& subtitle) {
+                      const std::string& title, const std::string& subtitle,
+                      int action_arg = 0) {
   IOSConfigItem item;
   item.title = title;
   item.subtitle = subtitle;
   item.control_type = IOSConfigControlType::kAction;
   item.action = action;
+  item.action_arg = action_arg;
   items.push_back(std::move(item));
+}
+
+// An int32 config variable set with a slider.
+void AddSliderSetting(std::vector<IOSConfigItem>& items, const std::string& key,
+                      const std::string& title, const std::string& subtitle, int64_t fallback,
+                      int64_t min_value, int64_t max_value, int64_t step,
+                      const std::string& format) {
+  if (!HasConfigVar(key)) {
+    return;
+  }
+  IOSConfigItem item;
+  item.key = key;
+  item.title = title;
+  item.subtitle = subtitle;
+  item.control_type = IOSConfigControlType::kChoiceInt32;
+  item.choice_value = fallback;
+  ParseInt64String(GetConfigVarString(key, std::to_string(fallback)), &item.choice_value);
+  item.choice_value = std::clamp(item.choice_value, min_value, max_value);
+  item.slider = true;
+  item.slider_min = min_value;
+  item.slider_max = max_value;
+  item.slider_step = std::max<int64_t>(step, 1);
+  item.slider_format = format;
+  // A one-entry list keeps the choice code paths (per-game values) working.
+  item.choices.push_back({std::to_string(item.choice_value), item.choice_value});
+  items.push_back(std::move(item));
+}
+
+std::string SliderValueText(const IOSConfigItem& item) {
+  char text[32];
+  if (item.slider_format == "seconds") {
+    std::snprintf(text, sizeof(text), "%.1f s", double(item.choice_value) / 1000.0);
+    return text;
+  }
+  if (item.slider_format == "percent") {
+    std::snprintf(text, sizeof(text), "%lld%%", (long long)item.choice_value);
+    return text;
+  }
+  return std::to_string(item.choice_value);
 }
 
 // A setting's value as TOML text, in a form that is the same for equal values:
@@ -1637,6 +1772,8 @@ int64_t TextChoiceIndex(const IOSConfigItem& item) {
   return -1;
 }
 
+bool IsDeveloperOnlySetting(const std::string& key);
+
 // Appends one section per config category containing every config variable
 // that the curated sections above do not already expose, so the whole config
 // file can be edited in the app. Bools become toggles and everything else is a
@@ -1657,7 +1794,8 @@ void AddAllConfigVarSettings(std::vector<IOSConfigSection>& sections) {
   }
   std::map<std::string, IOSConfigSection> by_category;
   for (const auto& [key, var] : *cvar::ConfigVars) {
-    if (!var || var->is_transient() || existing_keys.count(key)) {
+    if (!var || var->is_transient() || existing_keys.count(key) ||
+        (!xe::IsDeveloperMode() && IsDeveloperOnlySetting(key))) {
       continue;
     }
     IOSConfigItem item;
@@ -1799,6 +1937,203 @@ std::string ToLowerAsciiCopy(std::string value) {
                  [](unsigned char c) { return std::tolower(c); });
   return value;
 }
+
+// ---- Library backgrounds (Settings > UI > Library Background), kept in
+// Documents/ui/backgrounds as bg_<slot>.<png|jpg|jpeg|heic>. A slot with no
+// file of the user's falls back to the art bundled with the app
+// (ui_backgrounds/<slot>.*), if any, then to the broader slot.
+
+enum class XeniaBackgroundSlot : int {
+  kLibrary = 0,
+  kCards,
+  kShelf,
+  kCardsVertical,
+  kCardsHorizontal,
+  kShelfVertical,
+  kShelfHorizontal,
+  kCount,
+};
+
+static const char* XeniaBackgroundSlotName(XeniaBackgroundSlot slot) {
+  static const char* const kNames[] = {
+      "bg_library",          "bg_cards",          "bg_shelf",           "bg_cards_vertical",
+      "bg_cards_horizontal", "bg_shelf_vertical", "bg_shelf_horizontal",
+  };
+  const int index = int(slot);
+  return index >= 0 && index < int(XeniaBackgroundSlot::kCount) ? kNames[index] : "";
+}
+
+static NSString* XeniaBackgroundSlotTitle(XeniaBackgroundSlot slot) {
+  switch (slot) {
+    case XeniaBackgroundSlot::kLibrary:
+      return @"Library";
+    case XeniaBackgroundSlot::kCards:
+      return @"Cards";
+    case XeniaBackgroundSlot::kShelf:
+      return @"Shelf";
+    case XeniaBackgroundSlot::kCardsVertical:
+      return @"Cards, Upright";
+    case XeniaBackgroundSlot::kCardsHorizontal:
+      return @"Cards, Wide";
+    case XeniaBackgroundSlot::kShelfVertical:
+      return @"Shelf, Upright";
+    case XeniaBackgroundSlot::kShelfHorizontal:
+      return @"Shelf, Wide";
+    default:
+      return @"";
+  }
+}
+
+static std::filesystem::path XeniaUIDirectory() {
+  NSArray* paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+  std::filesystem::path documents = paths.count > 0
+                                        ? std::filesystem::path([paths[0] UTF8String])
+                                        : std::filesystem::path([NSHomeDirectory() UTF8String]) /
+                                              "Documents";
+  return documents / "ui";
+}
+
+static std::filesystem::path XeniaBackgroundsDirectory() {
+  return XeniaUIDirectory() / "backgrounds";
+}
+
+static NSArray<NSString*>* XeniaBackgroundExtensions() {
+  return @[ @"png", @"jpg", @"jpeg", @"heic", @"webp" ];
+}
+
+// The user's file for the slot (and, with |bundled|, else the art bundled
+// with the app); nil if none.
+static NSString* XeniaBackgroundPath(XeniaBackgroundSlot slot, BOOL bundled = YES) {
+  NSString* name = [NSString stringWithUTF8String:XeniaBackgroundSlotName(slot)];
+  NSString* folder = [NSString stringWithUTF8String:XeniaBackgroundsDirectory().c_str()];
+  NSFileManager* files = [NSFileManager defaultManager];
+  for (NSString* extension in XeniaBackgroundExtensions()) {
+    NSString* path =
+        [folder stringByAppendingPathComponent:[name stringByAppendingPathExtension:extension]];
+    if ([files fileExistsAtPath:path]) {
+      return path;
+    }
+  }
+  if (!bundled) {
+    return nil;
+  }
+  for (NSString* extension in XeniaBackgroundExtensions()) {
+    NSString* path = [[NSBundle mainBundle] pathForResource:name
+                                                     ofType:extension
+                                                inDirectory:@"ui_backgrounds"];
+    if (path) {
+      return path;
+    }
+  }
+  return nil;
+}
+
+static NSString* XeniaBackgroundFitKey(XeniaBackgroundSlot slot) {
+  return [NSString stringWithFormat:@"XeniaBackgroundFit.%s", XeniaBackgroundSlotName(slot)];
+}
+
+// Scaled to fit (else cropped to fill), as chosen when the art was picked.
+static BOOL XeniaBackgroundFits(XeniaBackgroundSlot slot) {
+  return [[NSUserDefaults standardUserDefaults] boolForKey:XeniaBackgroundFitKey(slot)];
+}
+
+// Bumped whenever a background changes, so the library loads it again.
+static NSUInteger g_xenia_background_generation = 1;
+
+static NSString* XeniaBackgroundDescription(XeniaBackgroundSlot slot) {
+  NSString* path = XeniaBackgroundPath(slot);
+  if (!path) {
+    return @"None";
+  }
+  NSString* folder = [NSString stringWithUTF8String:XeniaBackgroundsDirectory().c_str()];
+  const BOOL bundled = ![path hasPrefix:folder];
+  return [NSString stringWithFormat:@"%@%@ · %@", path.lastPathComponent,
+                                    bundled ? @" (built in)" : @"",
+                                    XeniaBackgroundFits(slot) ? @"Scaled to fit"
+                                                              : @"Cropped to fill"];
+}
+
+// Copies the art into the slot (removing the slot's other file types) and
+// records how it's fitted.
+static bool XeniaInstallBackground(XeniaBackgroundSlot slot, const std::filesystem::path& source,
+                                   NSString* extension, BOOL fit, std::string* error) {
+  std::error_code ec;
+  const std::filesystem::path folder = XeniaBackgroundsDirectory();
+  std::filesystem::create_directories(folder, ec);
+  const std::string name = XeniaBackgroundSlotName(slot);
+  for (NSString* other in XeniaBackgroundExtensions()) {
+    std::filesystem::remove(folder / (name + "." + std::string([other UTF8String])), ec);
+  }
+  NSString* ext = extension.length ? extension.lowercaseString : @"png";
+  if (![XeniaBackgroundExtensions() containsObject:ext]) {
+    ext = @"png";
+  }
+  const std::filesystem::path destination = folder / (name + "." + std::string([ext UTF8String]));
+  ec.clear();
+  std::filesystem::copy_file(source, destination,
+                             std::filesystem::copy_options::overwrite_existing, ec);
+  if (ec) {
+    if (error) {
+      *error = ec.message();
+    }
+    return false;
+  }
+  [[NSUserDefaults standardUserDefaults] setBool:fit forKey:XeniaBackgroundFitKey(slot)];
+  ++g_xenia_background_generation;
+  return true;
+}
+
+static void XeniaRemoveBackgrounds() {
+  std::error_code ec;
+  std::filesystem::remove_all(XeniaBackgroundsDirectory(), ec);
+  for (int i = 0; i < int(XeniaBackgroundSlot::kCount); ++i) {
+    [[NSUserDefaults standardUserDefaults]
+        removeObjectForKey:XeniaBackgroundFitKey(XeniaBackgroundSlot(i))];
+  }
+  ++g_xenia_background_generation;
+}
+
+// The slots the library looks in for a layout and orientation, most
+// specific first, under the Library Background setting.
+static std::vector<XeniaBackgroundSlot> XeniaBackgroundSlotsFor(BOOL shelf, BOOL vertical) {
+  const std::string mode = ToLowerAsciiCopy(cvars::ios_library_background);
+  std::vector<XeniaBackgroundSlot> slots;
+  if (mode == "orientation") {
+    slots.push_back(shelf ? (vertical ? XeniaBackgroundSlot::kShelfVertical
+                                      : XeniaBackgroundSlot::kShelfHorizontal)
+                          : (vertical ? XeniaBackgroundSlot::kCardsVertical
+                                      : XeniaBackgroundSlot::kCardsHorizontal));
+  }
+  if (mode == "orientation" || mode == "layout") {
+    slots.push_back(shelf ? XeniaBackgroundSlot::kShelf : XeniaBackgroundSlot::kCards);
+  }
+  if (mode == "orientation" || mode == "layout" || mode == "single") {
+    slots.push_back(XeniaBackgroundSlot::kLibrary);
+  }
+  return slots;
+}
+
+// The decoded art, kept while its file and the generation stay the same.
+static UIImage* XeniaLoadBackground(NSString* path) {
+  static NSMutableDictionary<NSString*, UIImage*>* cache = nil;
+  static NSUInteger cache_generation = 0;
+  if (!cache) {
+    cache = [[NSMutableDictionary alloc] init];
+  }
+  if (cache_generation != g_xenia_background_generation) {
+    [cache removeAllObjects];
+    cache_generation = g_xenia_background_generation;
+  }
+  UIImage* image = cache[path];
+  if (!image) {
+    image = [UIImage imageWithContentsOfFile:path];
+    if (image) {
+      cache[path] = image;
+    }
+  }
+  return image;
+}
+
 
 bool LooksLikeHexIdentifier(const std::string& value, size_t min_length = 8,
                             size_t max_length = 32) {
@@ -2044,6 +2379,99 @@ static void xe_play_achievement_sound() {
   if (![player play]) {
     XELOGW("Achievement sound did not start playing");
   }
+}
+
+// Logs what the achievement sound will do (the file, mute, the audio
+// session), for a test pop-up: whether a silent pop-up is a missing file, a
+// muted app or the ring/silent switch.
+static void xe_log_achievement_sound_state(NSString* name, uint32_t gamerscore) {
+  std::string sound = "none chosen";
+  if (!cvars::achievement_sound_path.empty()) {
+    std::error_code ec;
+    const std::filesystem::path path = cvars::achievement_sound_path;
+    const std::filesystem::path in_documents = xe_get_ios_documents_path() / path.filename();
+    if (std::filesystem::exists(path, ec)) {
+      sound = path.string() + " (found)";
+    } else if (std::filesystem::exists(in_documents, ec)) {
+      sound = in_documents.string() + " (found in Documents)";
+    } else {
+      sound = path.string() + " (NOT FOUND)";
+    }
+  }
+  AVAudioSession* session = [AVAudioSession sharedInstance];
+  XELOGI("Test achievement \"{}\" ({}G), not saved to any profile: sound {}, mute {}, "
+         "show_achievement_notification {}, audio session {} (options {:X}), volume {:.2f}",
+         name ? std::string([name UTF8String]) : std::string(), gamerscore, sound,
+         cvars::mute ? "on" : "off", cvars::show_achievement_notification ? "on" : "off",
+         session.category ? std::string([session.category UTF8String]) : std::string(),
+         uint64_t(session.categoryOptions), double(session.outputVolume));
+}
+
+// Shows a test achievement pop-up with its sound, in the prompts' theme.
+static void xe_show_test_achievement(UIView* host, NSString* name, uint32_t gamerscore) {
+  xe_log_achievement_sound_state(name, gamerscore);
+  xe_play_achievement_sound();
+  [XeniaAchievementToastView
+      showInView:host
+            name:name
+      gamerscore:gamerscore
+            icon:nil
+           theme:ToLowerAsciiCopy(cvars::ios_prompt_theme) == "light" ? XeniaPromptThemeLight
+                                                                       : XeniaPromptThemeDark
+        atBottom:YES
+      completion:nil];
+}
+
+// Asks for a test achievement's name and gamerscore (the last ones used
+// filled in), then calls |done| with them.
+static void xe_prompt_test_achievement(UIViewController* presenter, NSString* initial_name,
+                                       NSInteger initial_gamerscore,
+                                       void (^done)(NSString* name, uint32_t gamerscore)) {
+  NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+  NSString* name = initial_name ?: [defaults stringForKey:@"XeniaTestAchievementName"];
+  NSInteger gamerscore = initial_gamerscore >= 0
+                             ? initial_gamerscore
+                             : ([defaults objectForKey:@"XeniaTestAchievementGamerscore"]
+                                    ? [defaults integerForKey:@"XeniaTestAchievementGamerscore"]
+                                    : 10);
+  UIAlertController* alert = [UIAlertController
+      alertControllerWithTitle:@"Test Achievement"
+                       message:@"Shows the achievement pop-up and plays its sound. Nothing is "
+                               @"unlocked or saved to a profile."
+                preferredStyle:UIAlertControllerStyleAlert];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField* field) {
+    field.placeholder = @"Achievement name";
+    field.text = name.length ? name : @"Test Achievement";
+    field.clearButtonMode = UITextFieldViewModeWhileEditing;
+  }];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField* field) {
+    field.placeholder = @"Gamerscore";
+    field.text = [NSString stringWithFormat:@"%ld", long(gamerscore)];
+    field.keyboardType = UIKeyboardTypeNumberPad;
+  }];
+  void (^done_copy)(NSString*, uint32_t) = [[done copy] autorelease];
+  // Not retained by the OK action's block, which the alert itself holds.
+  __block UIAlertController* alert_ref = alert;
+  [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [alert addAction:[UIAlertAction
+                       actionWithTitle:@"OK"
+                                 style:UIAlertActionStyleDefault
+                               handler:^(__unused UIAlertAction* action) {
+                                 NSString* chosen_name = alert_ref.textFields[0].text;
+                                 if (!chosen_name.length) {
+                                   chosen_name = @"Test Achievement";
+                                 }
+                                 const NSInteger chosen_score = std::clamp<NSInteger>(
+                                     alert_ref.textFields[1].text.integerValue, 0, 1000);
+                                 [defaults setObject:chosen_name
+                                              forKey:@"XeniaTestAchievementName"];
+                                 [defaults setInteger:chosen_score
+                                               forKey:@"XeniaTestAchievementGamerscore"];
+                                 done_copy(chosen_name, uint32_t(chosen_score));
+                               }]];
+  [presenter presentViewController:alert animated:YES completion:nil];
 }
 
 // Whether a game is running or stopping (XeniaViewController's gameRunning and
@@ -4035,6 +4463,50 @@ xe::ui::ios::UISound UISoundForAction(IOSConfigAction action) {
   }
 }
 
+// Settings shown only in Developer Mode: the debugging and experimental
+// settings added for XeniOS, as opposed to Xenia's own and the few a game may
+// need changed. Real Occlusion Queries stays among them until it has a strict
+// mode and a per-game checklist, as upstream Xenia has.
+bool IsDeveloperOnlySetting(const std::string& key) {
+  static const std::set<std::string> kKeys = {
+      // Frame Capture.
+      "metal_frame_detail_log", "metal_gpu_trace_frames",
+      // Display.
+      "metal_hud", "metal_hud_elements", "metal_hud_alignment", "ios_device_status",
+      // Performance.
+      "metal_async_compile_wait_ms", "native_stencil_value_output",
+      "skip_unchanged_render_target_transfers", "msaa_samples_as_pixels",
+      "context_promote_vec128", "metal_render_pass_area_from_scissor",
+      "metal_inline_shader_constants",
+      // Accuracy.
+      "metal_shader_preserve_invariance", "metal_spirvcross_strip_nocontract_optnone",
+      "occlusion_query_enable",
+      // Diagnostics.
+      "metal_gpu_pass_timing", "log_guest_thread_hotspots",
+      // All Options: the recompiler, kernel and Metal experiments and
+      // logging added for XeniOS.
+      "a64_lfs_exponent_test", "a64_lfs_quiet_unobserved", "a64_stfs_skip_quiet_test",
+      "a64_vmx_fma_minmax_nan_in_tail", "a64_vmx_nan_fixup_in_tail", "accurate_base_priority",
+      "accurate_vmx_denormal_flush", "apu_worker_interactive_qos", "debug_dump_guest_code",
+      "debug_watch_guest_addresses", "debugprint_trap_log", "depth_clear_retarget_4x",
+      "emit_inline_mmio_checks", "fcmp_ordered_compares", "fold_single_round_trip",
+      "fpscr_summary_byte", "inline_loadclock", "kernel_call_repeat_threshold",
+      "log_lr_at_instruction", "log_lr_condition_gpr", "log_lr_condition_value",
+      "log_safepoint_pc", "metal_async_compile_wait_once",
+      "metal_async_compile_wait_started_only", "metal_async_depth_only_pipelines",
+      "metal_compile_threads_low_priority",
+      "metal_log_shader_hashes", "metal_msl_pipeline_archive",
+      "metal_resolve_keep_command_buffer", "metal_resolve_single_encoder",
+      "metal_shader_compiler", "metal_shader_fast_math", "metal_share_argument_encoders",
+      "metal_spirv2air_declaration_attributes", "metal_spirv2air_options",
+      "metal_spirv2air_probe", "metal_spirv2air_self_test", "metal_texture_load_batching",
+      "metal_uniform_buffers_max", "metal_vertex_shader_fast_math", "no_reserved_ops",
+      "no_round_to_single", "release_core_in_spin_waits", "sleep_zero_backoff_us",
+      "use_fast_dot_product",
+  };
+  return kKeys.count(key) != 0;
+}
+
 std::vector<IOSConfigSection> BuildIOSConfigSections() {
   std::vector<IOSConfigSection> sections;
 
@@ -4249,40 +4721,112 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
     sections.push_back(std::move(accuracy));
   }
 
+  // The app's look and its menus have a page of their own (Settings > UI &
+  // Theme); the main page links to it.
   IOSConfigSection interface;
   interface.title = "Interface";
-  AddBoolSetting(interface.items, "ios_tap_to_open_menu", "Tap To Open Menu",
-                 "Tapping the game away from the on-screen controls opens the in-game "
-                 "menu. The on-screen menu button and a controller's Home button open "
-                 "it either way. Applies at once.",
-                 true);
-  AddBoolSetting(interface.items, "show_achievement_notification", "Achievement Pop-Up",
-                 "Shows a banner at the top of the screen when an achievement unlocks. "
-                 "Applies at once.",
-                 true);
-  AddActionSetting(interface.items, IOSConfigAction::kChooseAchievementSound,
-                   "Choose Achievement Sound…",
-                   "Plays with the pop-up. Pick an audio file; a copy is kept by the app. "
-                   "It plays alongside the game's audio and doesn't change it.");
-  AddActionSetting(interface.items, IOSConfigAction::kClearAchievementSound,
-                   "Remove Achievement Sound", "The pop-up shows without a sound.");
+  AddActionSetting(interface.items, IOSConfigAction::kOpenUIPage, "UI & Theme",
+                   "The app theme, the library and its backgrounds, how games start, "
+                   "the Xbox-style prompts, UI sounds and pop-ups.");
   sections.push_back(std::move(interface));
 
-  // The Xbox-style prompts: the switch, their look and the keyboard's
-  // buttons.
+  const bool console_theme = ToLowerAsciiCopy(cvars::ios_app_theme) == "console";
+
+  IOSConfigSection theme;
+  theme.page = "ui";
+  theme.title = "Theme";
+  AddStringChoiceSetting(theme.items, "ios_app_theme", "App Theme",
+                         "Console: the library, profiles, achievements, patches and the "
+                         "XeniOS Guide (in place of the in-game menu) are drawn console "
+                         "style, and the Xbox-style prompts are switched on. Native: the iOS "
+                         "screens, as before.",
+                         "native", {{"Native", "native"}, {"Console", "console"}});
+  AddStringChoiceSetting(theme.items, "ios_prompt_theme", "Colours",
+                         "Dark or light, for the console screens, the library and the "
+                         "Xbox-style prompts.",
+                         "dark", {{"Dark", "dark"}, {"Light", "light"}});
+  sections.push_back(std::move(theme));
+
+  IOSConfigSection library;
+  library.page = "ui";
+  library.title = "Library";
+  library.footer = console_theme ? "LB and RB switch the layout in the library too."
+                                 : "The Console theme's library. Native shows the iOS library.";
+  AddStringChoiceSetting(library.items, "ios_library_layout", "Layout",
+                         "Cards: a carousel of game cases. Shelf: the focused game's art "
+                         "over a grid of covers.",
+                         "cards", {{"Cards", "cards"}, {"Shelf", "shelf"}});
+  sections.push_back(std::move(library));
+
+  IOSConfigSection backgrounds;
+  backgrounds.page = "ui";
+  backgrounds.title = "Library Background";
+  backgrounds.footer =
+      "Kept in Files > XeniOS > ui > backgrounds. Wide art: 2880 x 1620; upright: 1620 x "
+      "2880; one image for both: 2880 x 2880 with what matters in the middle. PNG or JPEG. "
+      "After changing Background, save to see its rows.";
+  AddStringChoiceSetting(backgrounds.items, "ios_library_background", "Background",
+                         "Art behind the library: one image, one per layout (Cards and "
+                         "Shelf), or one per layout and orientation. Slots without art of "
+                         "your own use the built-in Xbox-style art. Off: the theme's "
+                         "gradient.",
+                         "layout",
+                         {{"Off", "off"},
+                          {"One for the Library", "single"},
+                          {"One per Layout", "layout"},
+                          {"Per Layout and Orientation", "orientation"}});
+  AddSliderSetting(backgrounds.items, "ios_library_background_dim", "Background Dim",
+                   "Darkens the art so the games stay readable.", 35, 0, 80, 5, "percent");
+  {
+    const std::string mode = ToLowerAsciiCopy(cvars::ios_library_background);
+    std::vector<XeniaBackgroundSlot> slots;
+    if (mode == "single") {
+      slots = {XeniaBackgroundSlot::kLibrary};
+    } else if (mode == "layout") {
+      slots = {XeniaBackgroundSlot::kCards, XeniaBackgroundSlot::kShelf};
+    } else if (mode == "orientation") {
+      slots = {XeniaBackgroundSlot::kCardsHorizontal, XeniaBackgroundSlot::kCardsVertical,
+               XeniaBackgroundSlot::kShelfHorizontal, XeniaBackgroundSlot::kShelfVertical};
+    }
+    for (XeniaBackgroundSlot slot : slots) {
+      AddActionSetting(backgrounds.items, IOSConfigAction::kChooseBackground,
+                       std::string("Choose ") + [XeniaBackgroundSlotTitle(slot) UTF8String] +
+                           " Background…",
+                       [XeniaBackgroundDescription(slot) UTF8String], int(slot));
+    }
+    if (!slots.empty()) {
+      AddActionSetting(backgrounds.items, IOSConfigAction::kRemoveBackgrounds,
+                       "Remove All Backgrounds", "Back to the theme's gradient.");
+    }
+  }
+  sections.push_back(std::move(backgrounds));
+
+  IOSConfigSection launch;
+  launch.page = "ui";
+  launch.title = "Game Launch";
+  launch.footer = "How a game starts from the Console theme's library.";
+  AddStringChoiceSetting(launch.items, "ios_launch_animation", "Launch Animation",
+                         "Xbox 360: the game dips, the screen fades to black and the game "
+                         "starts, as on the console. Game Art: the library fades away to "
+                         "the game's art, which stays for the delay below.",
+                         "xbox360",
+                         {{"Xbox 360", "xbox360"}, {"Game Art", "art"}, {"Off", "off"}});
+  AddSliderSetting(launch.items, "ios_game_art_delay_ms", "Game Art Delay",
+                   "How long the game's art stays on screen at startup, when not using the "
+                   "Xbox 360-style launch.",
+                   3000, 100, 5000, 100, "seconds");
+  sections.push_back(std::move(launch));
+
+  // The Xbox-style prompts: the switch and the keyboard's buttons.
   IOSConfigSection ui;
-  ui.title = "UI";
-  ui.footer =
-      "Shift works while held; Caps and Symbols toggle. Pick a different button for each. "
-      "UI Sounds shows up here once Xbox-Style Prompts is on and saved.";
+  ui.page = "ui";
+  ui.title = "Prompts & Keyboard";
+  ui.footer = "Shift works while held; Caps and Symbols toggle. Pick a different button for each.";
   AddBoolSetting(ui.items, "ios_console_prompts", "Xbox-Style Prompts",
                  "Shows a game's sign-in, keyboard, storage device and message prompts "
                  "as console-style menus drawn in the app, navigable with a controller "
                  "or by touch. Off: iOS alerts. Applies to the next prompt.",
                  false);
-  AddStringChoiceSetting(ui.items, "ios_prompt_theme", "Theme",
-                         "The look of the Xbox-style prompts.", "dark",
-                         {{"Dark", "dark"}, {"Light", "light"}});
   const std::vector<std::pair<std::string, std::string>> prompt_buttons = {
       {"LT", "LT"}, {"RT", "RT"}, {"L3", "L3"}, {"R3", "R3"}};
   AddStringChoiceSetting(ui.items, "ios_prompt_shift_button", "Keyboard Shift Button",
@@ -4291,26 +4835,25 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                          "Turns capitals on or off.", "L3", prompt_buttons);
   AddStringChoiceSetting(ui.items, "ios_prompt_symbols_button", "Keyboard Symbols Button",
                          "Switches the keys to symbols and back.", "RT", prompt_buttons);
-  if (!ui.items.empty()) {
-    sections.push_back(std::move(ui));
-  }
+  sections.push_back(std::move(ui));
 
-  // Their sounds, kept in Documents/ui_sounds.
-  if (cvars::ios_console_prompts) {
-    IOSConfigSection ui_sounds;
-    ui_sounds.title = "UI Sounds";
+  // Their sounds, kept in Documents/ui/sounds.
+  IOSConfigSection ui_sounds;
+  ui_sounds.page = "ui";
+  ui_sounds.title = "Sounds";
+  if (cvars::ios_console_prompts || console_theme) {
     ui_sounds.footer =
-        "Kept in Files > XeniOS > ui_sounds as open, navigate, input, close and keyboard "
+        "Kept in Files > XeniOS > ui > sounds as open, navigate, input, close and keyboard "
         "(any audio type). Numbered copies such as keyboard_1 and keyboard_2 play in turn. "
         "A sounds.toml in the folder can name the files instead, under [sounds], as a path "
         "or a list of paths relative to the folder. A sound with no file is silent.";
-    AddBoolSetting(ui_sounds.items, "ios_prompt_sounds", "Prompt Sounds",
-                   "Plays the sounds below in the Xbox-style prompts. Muting audio mutes "
-                   "them too.",
+    AddBoolSetting(ui_sounds.items, "ios_prompt_sounds", "UI Sounds",
+                   "Plays the sounds below in the Xbox-style prompts, the Guide and the "
+                   "library. Muting audio mutes them too.",
                    true);
     AddActionSetting(ui_sounds.items, IOSConfigAction::kImportUISoundPack,
                      "Import Sound Pack…",
-                     "A .zip or a folder laid out like ui_sounds. Replaces the sounds "
+                     "A .zip or a folder laid out like ui/sounds. Replaces the sounds "
                      "below.");
     const std::pair<IOSConfigAction, xe::ui::ios::UISound> sound_rows[] = {
         {IOSConfigAction::kChooseUISoundOpen, xe::ui::ios::UISound::kOpen},
@@ -4327,6 +4870,31 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                      "Every prompt goes silent.");
     sections.push_back(std::move(ui_sounds));
   }
+
+  IOSConfigSection popups;
+  popups.page = "ui";
+  popups.title = "Pop-Ups & Menus";
+  AddBoolSetting(popups.items, "show_achievement_notification", "Achievement Pop-Up",
+                 "Shows a pop-up at the bottom of the screen when an achievement "
+                 "unlocks, in the Xbox-style prompts' theme. Applies at once.",
+                 true);
+  AddActionSetting(popups.items, IOSConfigAction::kChooseAchievementSound,
+                   "Choose Achievement Sound…",
+                   "Plays with the pop-up. Pick an audio file; a copy is kept by the app. "
+                   "It plays alongside the game's audio and doesn't change it.");
+  AddActionSetting(popups.items, IOSConfigAction::kClearAchievementSound,
+                   "Remove Achievement Sound", "The pop-up shows without a sound.");
+  AddActionSetting(popups.items, IOSConfigAction::kTestAchievement, "Test Achievement…",
+                   "Shows the pop-up with a name and gamerscore of your choice and plays the "
+                   "sound, to check them. Nothing is unlocked or saved to a profile; "
+                   "xenia.log gets a \"Test achievement\" line saying whether the sound file "
+                   "was found.");
+  AddBoolSetting(popups.items, "ios_tap_to_open_menu", "Tap To Open Menu",
+                 "Tapping the game away from the on-screen controls opens the in-game "
+                 "menu (the Guide in the Console theme). The on-screen menu button and a "
+                 "controller's Home button open it either way. Applies at once.",
+                 true);
+  sections.push_back(std::move(popups));
 
   IOSConfigSection audio;
   audio.title = "Audio";
@@ -4441,11 +5009,52 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "the busy ones spend their time (\"Guest thread hotspots\" lines). Adds "
                  "a ~20 ms pause each time.",
                  true);
+  AddActionSetting(diagnostics.items, IOSConfigAction::kTestAchievement, "Test Achievement…",
+                   "Shows the achievement pop-up with a name and gamerscore of your choice "
+                   "and plays its sound. Nothing is unlocked or saved to a profile.");
   AddActionSetting(diagnostics.items, IOSConfigAction::kViewRecentLog, "View Live Log",
                    "Open a live-updating xenia.log viewer so you can capture boot failures "
                    "without Xcode.");
   if (!diagnostics.items.empty()) {
     sections.push_back(std::move(diagnostics));
+  }
+
+  IOSConfigSection developer;
+  developer.title = "Developer";
+  developer.footer = xe::IsDeveloperMode()
+                         ? "Developer Mode is on: the debugging settings are shown, and the "
+                           "touch controls can have debug buttons (Edit Touch Controls > Debug)."
+                         : "Developer Mode is off: only the everyday settings are shown, and "
+                           "the debugging overlays and logging stay off.";
+  AddStringChoiceSetting(developer.items, "ios_developer_mode", "Developer Mode",
+                         "Shows the frame capture, performance and accuracy experiments and "
+                         "diagnostics settings, the Metal HUD, and the touch controls' debug "
+                         "buttons. Automatic: on in test (CI) builds, off in release builds. "
+                         "Takes effect when saved; the Metal HUD after relaunching XeniOS.",
+                         "auto",
+                         {{XeniaIsDeveloperBuild() ? "Automatic (On in this build)"
+                                                   : "Automatic (Off in this build)",
+                           "auto"},
+                          {"On", "on"},
+                          {"Off", "off"}});
+  sections.push_back(std::move(developer));
+
+  // Without Developer Mode, the debugging rows go (their values stay as
+  // saved), and sections left empty with them.
+  if (!xe::IsDeveloperMode()) {
+    for (IOSConfigSection& section : sections) {
+      section.items.erase(std::remove_if(section.items.begin(), section.items.end(),
+                                         [](const IOSConfigItem& item) {
+                                           return item.storage == IOSConfigStorage::kConfigVar &&
+                                                  IsDeveloperOnlySetting(item.key);
+                                         }),
+                          section.items.end());
+    }
+    sections.erase(std::remove_if(sections.begin(), sections.end(),
+                                  [](const IOSConfigSection& section) {
+                                    return section.items.empty();
+                                  }),
+                   sections.end());
   }
 
   AddAllConfigVarSettings(sections);
@@ -4490,6 +5099,8 @@ bool OnlyFrameDetailLogChanged(const std::vector<IOSConfigSection>& sections) {
 
 bool ApplyIOSConfigSections(const std::vector<IOSConfigSection>& sections) {
   bool ok = true;
+  const bool was_console_theme = cvars::ios_app_theme == "console";
+  const bool prompts_before = cvars::ios_console_prompts;
   for (const IOSConfigSection& section : sections) {
     for (const IOSConfigItem& item : section.items) {
       switch (item.control_type) {
@@ -4569,7 +5180,14 @@ bool ApplyIOSConfigSections(const std::vector<IOSConfigSection>& sections) {
       }
     }
   }
+  // Switching to the console theme turns the Xbox-style prompts on, unless
+  // their switch was changed in the same save.
+  if (!was_console_theme && cvars::ios_app_theme == "console" &&
+      cvars::ios_console_prompts == prompts_before && !prompts_before) {
+    ok &= SetConfigVarBool("ios_console_prompts", true);
+  }
   config::SaveConfig();
+  XeniaRefreshDeveloperMode();
   return ok;
 }
 
@@ -5371,7 +5989,9 @@ titleForHeaderInSection:(NSInteger)section {
 - (NSString*)tableView:(UITableView* __unused)tableView
 titleForFooterInSection:(NSInteger)section {
   if (section == 0) {
-    return @"Create and sign in profiles used by Xbox Live emulation.";
+    return @"Create and sign in profiles used by Xbox Live emulation. Swipe a profile to "
+           @"turn its Xbox Live on or off (offline: nothing connects to a server) or to sign "
+           @"it out.";
   }
   if (profiles_.empty()) {
     return @"No profiles created yet.";
@@ -5414,12 +6034,13 @@ titleForFooterInSection:(NSInteger)section {
   NSString* gamertag = ToNSString(profile.gamertag);
   cell.textLabel.text = gamertag;
   cell.textLabel.textColor = [XeniaTheme textPrimary];
+  NSString* live = profile.live_enabled ? @" · Xbox Live" : @"";
   if (profile.signed_in) {
-    cell.detailTextLabel.text =
-        [NSString stringWithFormat:@"Signed in on slot %u", profile.signed_in_slot];
+    cell.detailTextLabel.text = [NSString
+        stringWithFormat:@"Signed in on slot %u%@", profile.signed_in_slot, live];
     cell.accessoryType = UITableViewCellAccessoryCheckmark;
   } else {
-    cell.detailTextLabel.text = @"Not signed in";
+    cell.detailTextLabel.text = [@"Not signed in" stringByAppendingString:live];
   }
   cell.detailTextLabel.textColor = [XeniaTheme textSecondary];
   return cell;
@@ -5500,6 +6121,54 @@ titleForFooterInSection:(NSInteger)section {
   } else if (on_status_) {
     on_status_(@"Failed to sign in profile.");
   }
+}
+
+// Swipe: Xbox Live on or off, and Sign Out.
+- (UISwipeActionsConfiguration*)tableView:(UITableView* __unused)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath*)indexPath {
+  xe::ui::IOSProfileService* service = app_context_ ? app_context_->profile_service() : nullptr;
+  if (!service || indexPath.section != 1 || indexPath.row < 0 ||
+      indexPath.row >= static_cast<NSInteger>(profiles_.size())) {
+    return nil;
+  }
+  const auto& profile = profiles_[indexPath.row];
+  const uint64_t xuid = profile.xuid;
+  const bool live = profile.live_enabled;
+  NSMutableArray<UIContextualAction*>* actions = [NSMutableArray array];
+  if (profile.signed_in) {
+    UIContextualAction* sign_out = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal
+                            title:@"Sign Out"
+                          handler:^(UIContextualAction* __unused action,
+                                    UIView* __unused source_view,
+                                    void (^completion)(BOOL)) {
+                            const bool ok = service->SignOut(xuid);
+                            if (on_status_) {
+                              on_status_(ok ? @"Signed out." : @"Failed to sign out.");
+                            }
+                            [self reloadProfiles];
+                            completion(ok);
+                          }];
+    sign_out.backgroundColor = [UIColor systemGrayColor];
+    [actions addObject:sign_out];
+  }
+  UIContextualAction* live_action = [UIContextualAction
+      contextualActionWithStyle:UIContextualActionStyleNormal
+                          title:live ? @"Live Off" : @"Live On"
+                        handler:^(UIContextualAction* __unused action,
+                                  UIView* __unused source_view, void (^completion)(BOOL)) {
+                          const bool ok = service->SetLiveEnabled(xuid, !live);
+                          if (on_status_) {
+                            on_status_(!ok   ? @"Failed to change Xbox Live."
+                                       : live ? @"Xbox Live off for that profile."
+                                              : @"Xbox Live on for that profile.");
+                          }
+                          [self reloadProfiles];
+                          completion(ok);
+                        }];
+  live_action.backgroundColor = [UIColor systemGreenColor];
+  [actions addObject:live_action];
+  return [UISwipeActionsConfiguration configurationWithActions:actions];
 }
 
 @end
@@ -8636,9 +9305,12 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
 
 @end
 
-@interface XeniaConfigViewController () <UISearchBarDelegate, UIDocumentPickerDelegate>
+@interface XeniaConfigViewController () <UISearchBarDelegate, UIDocumentPickerDelegate,
+                                         PHPickerViewControllerDelegate>
 // The settings of one game (its config/<title id>.config.toml overrides).
 - (instancetype)initWithGameTitleId:(uint32_t)title_id title:(NSString*)title;
+// A page of its own (IOSConfigSection::page): "ui" is Settings > UI & Theme.
+- (instancetype)initWithPage:(NSString*)page;
 @end
 
 @implementation XeniaConfigViewController {
@@ -8655,8 +9327,12 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   NSString* game_title_;
   std::vector<IOSConfigSection> global_sections_;
   // The row whose document picker is open: the achievement sound, a UI
-  // sound or a UI sound pack.
+  // sound or a UI sound pack, or a background (its slot in
+  // picker_action_arg_).
   IOSConfigAction picker_action_;
+  int picker_action_arg_;
+  // The page shown: "" the main page.
+  std::string page_;
 }
 
 - (instancetype)initWithGameTitleId:(uint32_t)title_id title:(NSString*)title {
@@ -8666,6 +9342,35 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
     game_title_ = [title copy];
   }
   return self;
+}
+
+- (instancetype)initWithPage:(NSString*)page {
+  self = [super initWithStyle:UITableViewStyleInsetGrouped];
+  if (self) {
+    page_ = page.length ? std::string([page UTF8String]) : std::string();
+  }
+  return self;
+}
+
+// The sections of the page shown, with their saved values.
+- (std::vector<IOSConfigSection>)sectionsForPage {
+  std::vector<IOSConfigSection> sections = BuildIOSConfigSections();
+  const std::string page = game_title_id_ ? std::string() : page_;
+  sections.erase(std::remove_if(sections.begin(), sections.end(),
+                                [&page](const IOSConfigSection& section) {
+                                  return section.page != page;
+                                }),
+                 sections.end());
+  return sections;
+}
+
+// Back a page from a page of its own, else out of Settings.
+- (void)leaveSettingsPage {
+  if (!page_.empty() && self.navigationController.viewControllers.count > 1) {
+    [self.navigationController popViewControllerAnimated:YES];
+  } else {
+    [self dismissViewControllerAnimated:YES completion:nil];
+  }
 }
 
 // In a game's settings, whether the row at the index path differs from the
@@ -8797,7 +9502,10 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   if (@available(iOS 15.0, *)) {
     self.tableView.sectionHeaderTopPadding = 0;
   }
-  sections_ = BuildIOSConfigSections();
+  sections_ = [self sectionsForPage];
+  if (page_ == "ui") {
+    self.title = @"UI & Theme";
+  }
   if (game_title_id_) {
     // Only config variables can be set per game; the rows start from the
     // global values with the game's overrides on top.
@@ -8822,13 +9530,25 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   [self applySettingsSearch:nil];
   hasPendingChanges_ = NO;
   self.tableView.tableHeaderView = [self restartNoticeHeaderView];
-  self.tableView.tableFooterView = [self versionFooterView];
+  self.tableView.tableFooterView =
+      page_ == "ui" && !game_title_id_ ? [self creditsFooterView] : [self versionFooterView];
   [self updateTableHeaderAndFooterLayout];
 
-  self.navigationItem.leftBarButtonItem =
-      [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
-                                                    target:self
-                                                    action:@selector(cancelTapped:)];
+  if (page_.empty()) {
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+                                                      target:self
+                                                      action:@selector(cancelTapped:)];
+  } else {
+    // Back, asking first when there are unsaved changes.
+    self.navigationItem.hidesBackButton = YES;
+    self.navigationItem.leftBarButtonItem = [[[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"chevron.backward"]
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(cancelTapped:)] autorelease];
+    self.navigationItem.leftBarButtonItem.accessibilityLabel = @"Back";
+  }
   saveButton_ = [[UIBarButtonItem alloc] initWithTitle:@"Save"
                                                  style:UIBarButtonItemStyleDone
                                                 target:self
@@ -8848,7 +9568,7 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   // presented by this controller while active and block its alerts.
   UISearchBar* search = [[[UISearchBar alloc] init] autorelease];
   search.delegate = self;
-  search.placeholder = @"Search Settings";
+  search.placeholder = page_.empty() ? @"Search Settings" : @"Search UI & Theme";
   search.searchBarStyle = UISearchBarStyleMinimal;
   search.autocorrectionType = UITextAutocorrectionTypeNo;
   search.autocapitalizationType = UITextAutocapitalizationTypeNone;
@@ -8919,6 +9639,47 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
     default:
       break;
   }
+}
+
+// UI & Theme: thanks for the built-in backgrounds, the artist's name linking
+// to their DeviantArt.
+- (UIView*)creditsFooterView {
+  UIView* footer = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, 1, 64)] autorelease];
+  footer.backgroundColor = [UIColor clearColor];
+  UITextView* text = [[[UITextView alloc] init] autorelease];
+  text.translatesAutoresizingMaskIntoConstraints = NO;
+  text.backgroundColor = [UIColor clearColor];
+  text.editable = NO;
+  text.scrollEnabled = NO;
+  text.textContainerInset = UIEdgeInsetsZero;
+  text.textContainer.lineFragmentPadding = 0;
+  NSMutableParagraphStyle* paragraph = [[[NSMutableParagraphStyle alloc] init] autorelease];
+  paragraph.alignment = NSTextAlignmentCenter;
+  UIFont* font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+  NSDictionary* plain = @{
+    NSFontAttributeName : font,
+    NSForegroundColorAttributeName : [XeniaTheme textMuted],
+    NSParagraphStyleAttributeName : paragraph,
+  };
+  NSMutableAttributedString* credit =
+      [[[NSMutableAttributedString alloc] initWithString:@"Thanks to " attributes:plain] autorelease];
+  NSMutableDictionary* link = [[plain mutableCopy] autorelease];
+  link[NSLinkAttributeName] = [NSURL URLWithString:@"https://www.deviantart.com/autisticdirtveggie"];
+  [credit appendAttributedString:[[[NSAttributedString alloc] initWithString:@"AutisticDirtVeggie"
+                                                                  attributes:link] autorelease]];
+  [credit appendAttributedString:[[[NSAttributedString alloc]
+                                     initWithString:@" for the Xbox-style backgrounds!"
+                                         attributes:plain] autorelease]];
+  text.attributedText = credit;
+  text.linkTextAttributes = @{NSForegroundColorAttributeName : [XeniaTheme accent]};
+  [footer addSubview:text];
+  [NSLayoutConstraint activateConstraints:@[
+    [text.topAnchor constraintEqualToAnchor:footer.topAnchor constant:12],
+    [text.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:24],
+    [text.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-24],
+    [text.bottomAnchor constraintEqualToAnchor:footer.bottomAnchor constant:-20],
+  ]];
+  return footer;
 }
 
 - (UIView*)versionFooterView {
@@ -9119,7 +9880,21 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   content.prefersSideBySideTextAndSecondaryText = NO;
   content.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(12.0, 0.0, 12.0, 0.0);
 
-  if (item->control_type == IOSConfigControlType::kToggle) {
+  if (item->slider) {
+    content.secondaryText = ToNSString(SliderValueText(*item) + " · " + item->subtitle);
+    UISlider* slider = [[[UISlider alloc] initWithFrame:CGRectMake(0, 0, 150, 34)] autorelease];
+    slider.minimumValue = float(item->slider_min);
+    slider.maximumValue = float(item->slider_max);
+    slider.value = float(item->choice_value);
+    slider.accessibilityLabel = ToNSString(item->title);
+    [slider addTarget:self
+                  action:@selector(sliderChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    cell.contentConfiguration = content;
+    cell.accessoryView = slider;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+  } else if (item->control_type == IOSConfigControlType::kToggle) {
     content.secondaryText = ToNSString(item->subtitle);
     if ([self isGameOverrideAtIndexPath:indexPath]) {
       content.secondaryText =
@@ -9167,6 +9942,36 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   return cell;
 }
 
+// A slider row: snaps to its steps and shows the value as it moves.
+- (void)sliderChanged:(UISlider*)sender {
+  CGPoint point = [sender convertPoint:CGPointZero toView:self.tableView];
+  NSIndexPath* indexPath = [self.tableView indexPathForRowAtPoint:point];
+  IOSConfigItem* item = indexPath ? [self itemAtIndexPath:indexPath] : nullptr;
+  if (!item || !item->slider) {
+    return;
+  }
+  const int64_t step = std::max<int64_t>(item->slider_step, 1);
+  int64_t value = item->slider_min +
+                  int64_t(std::llround((double(sender.value) - double(item->slider_min)) /
+                                       double(step))) *
+                      step;
+  value = std::clamp(value, item->slider_min, item->slider_max);
+  sender.value = float(value);
+  if (value == item->choice_value) {
+    return;
+  }
+  item->choice_value = value;
+  item->choices.assign(1, IOSConfigChoice{std::to_string(value), value});
+  UITableViewCell* cell = [self.tableView cellForRowAtIndexPath:indexPath];
+  if ([cell.contentConfiguration isKindOfClass:[UIListContentConfiguration class]]) {
+    UIListContentConfiguration* content =
+        [[(UIListContentConfiguration*)cell.contentConfiguration copy] autorelease];
+    content.secondaryText = ToNSString(SliderValueText(*item) + " · " + item->subtitle);
+    cell.contentConfiguration = content;
+  }
+  [self markPendingChanges];
+}
+
 - (void)toggleChanged:(UISwitch*)sender {
   CGPoint point = [sender convertPoint:CGPointZero toView:self.tableView];
   NSIndexPath* indexPath = [self.tableView indexPathForRowAtPoint:point];
@@ -9192,6 +9997,149 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
     }
   }
   [self.tableView reloadData];
+}
+
+// Shows the background rows' current files after a change.
+- (void)refreshBackgroundRows {
+  for (IOSConfigSection& section : sections_) {
+    for (IOSConfigItem& item : section.items) {
+      if (item.action == IOSConfigAction::kChooseBackground) {
+        item.subtitle =
+            [XeniaBackgroundDescription(XeniaBackgroundSlot(item.action_arg)) UTF8String];
+      }
+    }
+  }
+  [self.tableView reloadData];
+}
+
+// A background from Photos or Files.
+- (void)chooseBackgroundForSlot:(int)slot sourceView:(UIView*)source_view {
+  UIAlertController* sheet = [UIAlertController
+      alertControllerWithTitle:[NSString stringWithFormat:@"%@ Background",
+                                                          XeniaBackgroundSlotTitle(
+                                                              XeniaBackgroundSlot(slot))]
+                       message:nil
+                preferredStyle:UIAlertControllerStyleActionSheet];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Photos"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(__unused UIAlertAction* action) {
+                                            picker_action_ = IOSConfigAction::kChooseBackground;
+                                            picker_action_arg_ = slot;
+                                            PHPickerConfiguration* configuration =
+                                                [[[PHPickerConfiguration alloc] init]
+                                                    autorelease];
+                                            configuration.filter = [PHPickerFilter imagesFilter];
+                                            configuration.selectionLimit = 1;
+                                            PHPickerViewController* picker =
+                                                [[[PHPickerViewController alloc]
+                                                    initWithConfiguration:configuration]
+                                                    autorelease];
+                                            picker.delegate = self;
+                                            [self presentViewController:picker
+                                                               animated:YES
+                                                             completion:nil];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Files"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(__unused UIAlertAction* action) {
+                                            picker_action_arg_ = slot;
+                                            [self presentPickerForAction:IOSConfigAction::
+                                                                             kChooseBackground
+                                                                   types:@[ UTTypeImage ]];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  sheet.popoverPresentationController.sourceView = source_view ?: self.view;
+  sheet.popoverPresentationController.sourceRect =
+      source_view ? source_view.bounds : CGRectMake(self.view.bounds.size.width / 2, 80, 1, 1);
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// Asks how the art fits the screen, then copies it into the slot.
+- (void)installBackgroundFrom:(const std::filesystem::path&)source
+                    extension:(NSString*)extension
+                         slot:(int)slot {
+  const std::filesystem::path held_source = source;
+  NSString* held_extension = [[extension copy] autorelease];
+  void (^install)(BOOL) = ^(BOOL fit) {
+    std::string error;
+    const bool ok = XeniaInstallBackground(XeniaBackgroundSlot(slot), held_source,
+                                           held_extension, fit, &error);
+    std::error_code ec;
+    // The picker's copy, in the app's temporary folder.
+    if (held_source.string().find("/tmp/") != std::string::npos) {
+      std::filesystem::remove(held_source, ec);
+    }
+    [self refreshBackgroundRows];
+    if (!ok) {
+      xe_present_ok_alert(self, @"Library Background",
+                          ToNSString("The image could not be copied: " + error));
+    }
+  };
+  void (^held_install)(BOOL) = [[install copy] autorelease];
+  UIAlertController* fit = [UIAlertController
+      alertControllerWithTitle:@"Fit the Background"
+                       message:@"Crop to Fill covers the whole screen, cutting the edges that "
+                               @"don't fit. Scale to Fit shows the whole image, with the theme's "
+                               @"colour around it."
+                preferredStyle:UIAlertControllerStyleAlert];
+  [fit addAction:[UIAlertAction actionWithTitle:@"Crop to Fill"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(__unused UIAlertAction* action) {
+                                          held_install(NO);
+                                        }]];
+  [fit addAction:[UIAlertAction actionWithTitle:@"Scale to Fit"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(__unused UIAlertAction* action) {
+                                          held_install(YES);
+                                        }]];
+  [self presentViewController:fit animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController*)picker didFinishPicking:(NSArray<PHPickerResult*>*)results {
+  const int slot = picker_action_arg_;
+  picker_action_ = IOSConfigAction::kNone;
+  [picker dismissViewControllerAnimated:YES completion:nil];
+  NSItemProvider* provider = results.firstObject.itemProvider;
+  if (!provider || ![provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
+    return;
+  }
+  [provider
+      loadFileRepresentationForTypeIdentifier:UTTypeImage.identifier
+                            completionHandler:^(NSURL* url, NSError* error) {
+                              // The file is gone once this returns: copy it now.
+                              NSString* copy = nil;
+                              NSString* extension = url.pathExtension.lowercaseString;
+                              if (url && !error) {
+                                copy = [NSTemporaryDirectory()
+                                    stringByAppendingPathComponent:
+                                        [NSString stringWithFormat:@"background-%@.%@",
+                                                                   [NSUUID UUID].UUIDString,
+                                                                   extension.length ? extension
+                                                                                    : @"png"]];
+                                if (![[NSFileManager defaultManager] copyItemAtPath:url.path
+                                                                             toPath:copy
+                                                                              error:nil]) {
+                                  copy = nil;
+                                }
+                              }
+                              NSString* held_copy = [copy retain];
+                              NSString* held_extension = [extension retain];
+                              dispatch_async(dispatch_get_main_queue(), ^{
+                                if (held_copy) {
+                                  [self installBackgroundFrom:std::filesystem::path(
+                                                                  [held_copy UTF8String])
+                                                    extension:held_extension
+                                                         slot:slot];
+                                } else {
+                                  xe_present_ok_alert(self, @"Library Background",
+                                                      @"The photo could not be read.");
+                                }
+                                [held_copy release];
+                                [held_extension release];
+                              });
+                            }];
 }
 
 - (void)presentPickerForAction:(IOSConfigAction)action types:(NSArray<UTType*>*)types {
@@ -9255,6 +10203,14 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   NSURL* url = urls[0];
   const IOSConfigAction picker_action = picker_action_;
   picker_action_ = IOSConfigAction::kNone;
+  if (picker_action == IOSConfigAction::kChooseBackground) {
+    // The picker's copy (asCopy) is in the app's inbox; it's copied again
+    // into the slot.
+    [self installBackgroundFrom:std::filesystem::path([url.path UTF8String])
+                      extension:url.pathExtension
+                           slot:picker_action_arg_];
+    return;
+  }
   if (picker_action == IOSConfigAction::kImportUISoundPack ||
       UISoundForAction(picker_action) != xe::ui::ios::UISound::kCount) {
     [self handlePickedUISoundURL:url action:picker_action];
@@ -9291,7 +10247,7 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
 
 - (void)tableView:(UITableView*)tableView didSelectRowAtIndexPath:(NSIndexPath*)indexPath {
   IOSConfigItem* item = [self itemAtIndexPath:indexPath];
-  if (!item || item->control_type == IOSConfigControlType::kToggle) {
+  if (!item || item->control_type == IOSConfigControlType::kToggle || item->slider) {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     return;
   }
@@ -9303,8 +10259,30 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
         XeniaLogViewController* log_vc = [[XeniaLogViewController alloc] init];
         [self.navigationController pushViewController:log_vc animated:YES];
       } break;
+      case IOSConfigAction::kOpenUIPage: {
+        XeniaConfigViewController* page =
+            [[[XeniaConfigViewController alloc] initWithPage:@"ui"] autorelease];
+        [self.navigationController pushViewController:page animated:YES];
+      } break;
+      case IOSConfigAction::kChooseBackground: {
+        [self chooseBackgroundForSlot:item->action_arg
+                           sourceView:[tableView cellForRowAtIndexPath:indexPath]];
+      } break;
+      case IOSConfigAction::kRemoveBackgrounds: {
+        XeniaRemoveBackgrounds();
+        [self refreshBackgroundRows];
+        xe_present_ok_alert(self, @"Library Background",
+                            @"The library shows the theme's gradient again.");
+      } break;
       case IOSConfigAction::kChooseAchievementSound: {
         [self presentPickerForAction:item->action types:@[ UTTypeAudio ]];
+      } break;
+      case IOSConfigAction::kTestAchievement: {
+        __block XeniaConfigViewController* weak_self = self;
+        xe_prompt_test_achievement(self, nil, -1, ^(NSString* name, uint32_t gamerscore) {
+          UIView* host = weak_self.navigationController.view ?: weak_self.view;
+          xe_show_test_achievement(host, name, gamerscore);
+        });
       } break;
       case IOSConfigAction::kImportUISoundPack: {
         [self presentPickerForAction:item->action types:@[ UTTypeZIP, UTTypeFolder ]];
@@ -9506,7 +10484,7 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
 
 - (void)cancelTapped:(id)sender {
   if (!hasPendingChanges_) {
-    [self dismissViewControllerAnimated:YES completion:nil];
+    [self leaveSettingsPage];
     return;
   }
 
@@ -9520,8 +10498,7 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   [confirm addAction:[UIAlertAction actionWithTitle:@"Discard"
                                               style:UIAlertActionStyleDestructive
                                             handler:^(__unused UIAlertAction* action) {
-                                              [self dismissViewControllerAnimated:YES
-                                                                       completion:nil];
+                                              [self leaveSettingsPage];
                                             }]];
   [self presentViewController:confirm animated:YES completion:nil];
 }
@@ -9560,6 +10537,20 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
                                                                             completion:nil];
                                                  }]];
     [self presentViewController:game_alert animated:YES completion:nil];
+    return;
+  }
+  if (!page_.empty()) {
+    // A page of its own stays open, showing the rows its new values bring
+    // (a background's slots, the sounds).
+    BOOL page_saved = ApplyIOSConfigSections(sections_) ? YES : NO;
+    ++g_xenia_background_generation;
+    hasPendingChanges_ = NO;
+    saveButton_.enabled = NO;
+    sections_ = [self sectionsForPage];
+    [self applySettingsSearch:nil];
+    xe_present_ok_alert(self, page_saved ? @"Saved" : @"Save Completed With Warnings",
+                        page_saved ? @"The UI and theme settings apply now."
+                                   : @"Some settings could not be applied. Check xenia.log.");
     return;
   }
   BOOL only_frame_detail_log = OnlyFrameDetailLogChanged(sections_) ? YES : NO;
@@ -10173,6 +11164,494 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
 @end
 
 // ---------------------------------------------------------------------------
+// XeniaDebugButtonsView - the touch controls' debug buttons (Developer Mode,
+// Edit Touch Controls > Debug): buttons placed anywhere on the screen, each an
+// Xbox 360 button, Open Settings, or an Option Macro (a frame detail log, a
+// GPU trace, a test achievement). They stay on screen with a controller
+// connected. Kept in NSUserDefaults under XeniaDebugButtons, one set for all
+// games.
+// ---------------------------------------------------------------------------
+
+static NSString* const kXeniaDebugButtonsKey = @"XeniaDebugButtons";
+static NSString* const kXeniaDebugButtonsEnabledKey = @"XeniaDebugButtonsEnabled";
+
+// The Xbox 360 buttons a debug button can be. Triggers have no button bit.
+struct XeniaDebugXInputButton {
+  NSString* name;
+  uint16_t bit;
+  int trigger;  // 0: none, 1: left, 2: right.
+};
+
+static const XeniaDebugXInputButton kXeniaDebugXInputButtons[] = {
+    {@"A", xe::hid::X_INPUT_GAMEPAD_A, 0},
+    {@"B", xe::hid::X_INPUT_GAMEPAD_B, 0},
+    {@"X", xe::hid::X_INPUT_GAMEPAD_X, 0},
+    {@"Y", xe::hid::X_INPUT_GAMEPAD_Y, 0},
+    {@"LB", xe::hid::X_INPUT_GAMEPAD_LEFT_SHOULDER, 0},
+    {@"RB", xe::hid::X_INPUT_GAMEPAD_RIGHT_SHOULDER, 0},
+    {@"LT", 0, 1},
+    {@"RT", 0, 2},
+    {@"Back", xe::hid::X_INPUT_GAMEPAD_BACK, 0},
+    {@"Start", xe::hid::X_INPUT_GAMEPAD_START, 0},
+    {@"Guide", xe::hid::X_INPUT_GAMEPAD_GUIDE, 0},
+    {@"L3", xe::hid::X_INPUT_GAMEPAD_LEFT_THUMB, 0},
+    {@"R3", xe::hid::X_INPUT_GAMEPAD_RIGHT_THUMB, 0},
+    {@"D-Pad Up", xe::hid::X_INPUT_GAMEPAD_DPAD_UP, 0},
+    {@"D-Pad Down", xe::hid::X_INPUT_GAMEPAD_DPAD_DOWN, 0},
+    {@"D-Pad Left", xe::hid::X_INPUT_GAMEPAD_DPAD_LEFT, 0},
+    {@"D-Pad Right", xe::hid::X_INPUT_GAMEPAD_DPAD_RIGHT, 0},
+};
+
+static const XeniaDebugXInputButton* XeniaDebugXInputButtonNamed(NSString* name) {
+  for (const XeniaDebugXInputButton& button : kXeniaDebugXInputButtons) {
+    if ([button.name isEqualToString:name]) {
+      return &button;
+    }
+  }
+  return nullptr;
+}
+
+// A debug button's action keys: "action" is "xinput" (with "button", a name
+// from kXeniaDebugXInputButtons), "settings", "frame_log" or "gpu_trace" (with
+// "frames"), or "achievement" (with "name" and "gamerscore"); "x" and "y" are
+// its center as a fraction of the screen.
+static NSString* XeniaDebugFramesText(NSInteger frames) {
+  return [NSString stringWithFormat:@"%ld frame%@", long(frames), frames == 1 ? @"" : @"s"];
+}
+
+static NSString* XeniaDebugButtonTitle(NSDictionary* button) {
+  NSString* action = button[@"action"];
+  const NSInteger frames = std::max<NSInteger>([button[@"frames"] integerValue], 1);
+  if ([action isEqualToString:@"settings"]) {
+    return @"Open Settings";
+  }
+  if ([action isEqualToString:@"frame_log"]) {
+    return [NSString stringWithFormat:@"Frame Detail Log, %@", XeniaDebugFramesText(frames)];
+  }
+  if ([action isEqualToString:@"gpu_trace"]) {
+    return [NSString stringWithFormat:@"GPU Trace, %@", XeniaDebugFramesText(frames)];
+  }
+  if ([action isEqualToString:@"achievement"]) {
+    NSString* name = button[@"name"];
+    return [NSString stringWithFormat:@"Test Achievement: %@, %ldG",
+                                      name.length ? name : @"Test Achievement",
+                                      long([button[@"gamerscore"] integerValue])];
+  }
+  NSString* name = button[@"button"];
+  return name.length ? name : @"A";
+}
+
+// Whether the debug buttons are turned on (Edit Touch Controls > Debug); only
+// in Developer Mode.
+static BOOL XeniaDebugButtonsEnabled() {
+  return xe::IsDeveloperMode() &&
+         [[NSUserDefaults standardUserDefaults] boolForKey:kXeniaDebugButtonsEnabledKey];
+}
+
+static BOOL XeniaDebugButtonIsXInput(NSDictionary* button) {
+  NSString* action = button[@"action"];
+  return !action.length || [action isEqualToString:@"xinput"];
+}
+
+@interface XeniaDebugButtonsView : UIView
+// Edit mode: a tap on an empty spot adds a button, a tap on a button edits it,
+// a drag moves it.
+@property(nonatomic, assign) BOOL editing;
+// Whether the on-screen controller has a control at the point (in this view's
+// coordinates): in edit mode, touches there go to the controller.
+@property(nonatomic, copy) BOOL (^padControlAtPoint)(CGPoint point);
+// In edit mode: the button at the index was tapped (or just added).
+@property(nonatomic, copy) void (^editHandler)(NSInteger index);
+// During the game: a button other than an Xbox 360 one was tapped, or held.
+@property(nonatomic, copy) void (^actionHandler)(NSInteger index, BOOL held);
+@property(nonatomic, readonly) NSArray<NSDictionary*>* buttons;
+- (void)replaceButtonAtIndex:(NSInteger)index with:(NSDictionary*)button;
+- (void)removeButtonAtIndex:(NSInteger)index;
+- (CGRect)frameOfButtonAtIndex:(NSInteger)index;
+// Lights the button up for a moment, to show its action fired.
+- (void)flashButtonAtIndex:(NSInteger)index;
+// Releases every button and reports the idle state.
+- (void)resetTouches;
+@end
+
+@implementation XeniaDebugButtonsView {
+  NSMutableArray<NSDictionary*>* buttons_;
+  // During the game: touches on buttons and the button each started on.
+  NSMutableArray<UITouch*>* touches_;
+  NSMutableArray<NSNumber*>* touch_buttons_;
+  // The touch on a macro button and whether its hold already fired.
+  UITouch* hold_touch_;
+  NSInteger hold_button_;
+  BOOL hold_fired_;
+  NSUInteger hold_generation_;
+  // Edit mode: the touch, the button it started on (-1: none), where it
+  // started, and whether it has moved far enough to be a drag.
+  UITouch* edit_touch_;
+  NSInteger edit_button_;
+  CGPoint edit_start_;
+  CGPoint edit_offset_;
+  BOOL edit_dragging_;
+  NSInteger flash_button_;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+  self = [super initWithFrame:frame];
+  if (self) {
+    self.opaque = NO;
+    self.backgroundColor = [UIColor clearColor];
+    self.multipleTouchEnabled = YES;
+    self.contentMode = UIViewContentModeRedraw;
+    buttons_ = [[NSMutableArray alloc] init];
+    touches_ = [[NSMutableArray alloc] init];
+    touch_buttons_ = [[NSMutableArray alloc] init];
+    hold_button_ = -1;
+    edit_button_ = -1;
+    flash_button_ = -1;
+    NSArray* saved =
+        [[NSUserDefaults standardUserDefaults] arrayForKey:kXeniaDebugButtonsKey];
+    for (id entry in saved) {
+      if ([entry isKindOfClass:[NSDictionary class]]) {
+        [buttons_ addObject:entry];
+      }
+    }
+  }
+  return self;
+}
+
+- (void)dealloc {
+  [buttons_ release];
+  [touches_ release];
+  [touch_buttons_ release];
+  [_padControlAtPoint release];
+  [_editHandler release];
+  [_actionHandler release];
+  [super dealloc];
+}
+
+- (NSArray<NSDictionary*>*)buttons {
+  return buttons_;
+}
+
+- (void)save {
+  [[NSUserDefaults standardUserDefaults] setObject:[[buttons_ copy] autorelease]
+                                            forKey:kXeniaDebugButtonsKey];
+}
+
+- (void)replaceButtonAtIndex:(NSInteger)index with:(NSDictionary*)button {
+  if (index < 0 || index >= NSInteger(buttons_.count) || !button) {
+    return;
+  }
+  buttons_[NSUInteger(index)] = button;
+  [self save];
+  [self setNeedsDisplay];
+}
+
+- (void)removeButtonAtIndex:(NSInteger)index {
+  if (index < 0 || index >= NSInteger(buttons_.count)) {
+    return;
+  }
+  [self resetTouches];
+  [buttons_ removeObjectAtIndex:NSUInteger(index)];
+  [self save];
+  [self setNeedsDisplay];
+}
+
+- (NSDictionary*)titleAttributes {
+  return @{
+    NSFontAttributeName : [UIFont boldSystemFontOfSize:13],
+    NSForegroundColorAttributeName : [UIColor whiteColor],
+  };
+}
+
+- (CGRect)frameOfButtonAtIndex:(NSInteger)index {
+  if (index < 0 || index >= NSInteger(buttons_.count)) {
+    return CGRectZero;
+  }
+  NSDictionary* button = buttons_[NSUInteger(index)];
+  const CGSize size = self.bounds.size;
+  const CGSize text = [XeniaDebugButtonTitle(button) sizeWithAttributes:[self titleAttributes]];
+  const CGFloat width = std::max(CGFloat(44.0), ceil(text.width) + 20.0);
+  const CGFloat height = 36.0;
+  const CGFloat x = std::clamp(CGFloat([button[@"x"] doubleValue]), CGFloat(0.0), CGFloat(1.0));
+  const CGFloat y = std::clamp(CGFloat([button[@"y"] doubleValue]), CGFloat(0.0), CGFloat(1.0));
+  return CGRectMake(x * size.width - width * 0.5, y * size.height - height * 0.5, width, height);
+}
+
+- (NSInteger)buttonIndexAtPoint:(CGPoint)point {
+  for (NSInteger i = NSInteger(buttons_.count) - 1; i >= 0; --i) {
+    if (CGRectContainsPoint(CGRectInset([self frameOfButtonAtIndex:i], -6.0, -6.0), point)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// Only the buttons take touches during the game; in edit mode, every spot but
+// the on-screen controller's controls (a tap there adds a button).
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+  if ([self buttonIndexAtPoint:point] >= 0) {
+    return YES;
+  }
+  if (!self.editing) {
+    return NO;
+  }
+  return !(self.padControlAtPoint && self.padControlAtPoint(point));
+}
+
+- (void)setEditing:(BOOL)editing {
+  if (_editing == editing) {
+    return;
+  }
+  [self resetTouches];
+  _editing = editing;
+  edit_touch_ = nil;
+  [self setNeedsDisplay];
+}
+
+- (void)reportState {
+  uint16_t buttons = 0;
+  uint8_t left_trigger = 0;
+  uint8_t right_trigger = 0;
+  for (NSNumber* index in touch_buttons_) {
+    NSDictionary* button = buttons_[index.unsignedIntegerValue];
+    const XeniaDebugXInputButton* xinput = XeniaDebugXInputButtonNamed(button[@"button"]);
+    if (!xinput) {
+      continue;
+    }
+    buttons |= xinput->bit;
+    if (xinput->trigger == 1) {
+      left_trigger = 255;
+    } else if (xinput->trigger == 2) {
+      right_trigger = 255;
+    }
+  }
+  xe::hid::touch::SetTouchExtraButtons(buttons, left_trigger, right_trigger);
+  [self setNeedsDisplay];
+}
+
+- (void)resetTouches {
+  hold_touch_ = nil;
+  hold_button_ = -1;
+  ++hold_generation_;
+  edit_touch_ = nil;
+  if (touches_.count) {
+    [touches_ removeAllObjects];
+    [touch_buttons_ removeAllObjects];
+  }
+  [self reportState];
+}
+
+- (void)holdTimerFired:(NSUInteger)generation {
+  if (generation != hold_generation_ || !hold_touch_ || hold_fired_) {
+    return;
+  }
+  hold_fired_ = YES;
+  if (self.actionHandler) {
+    self.actionHandler(hold_button_, YES);
+  }
+}
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  if (self.editing) {
+    if (edit_touch_) {
+      return;
+    }
+    UITouch* touch = touches.anyObject;
+    edit_touch_ = touch;
+    edit_start_ = [touch locationInView:self];
+    edit_button_ = [self buttonIndexAtPoint:edit_start_];
+    edit_dragging_ = NO;
+    if (edit_button_ >= 0) {
+      const CGRect frame = [self frameOfButtonAtIndex:edit_button_];
+      edit_offset_ = CGPointMake(CGRectGetMidX(frame) - edit_start_.x,
+                                 CGRectGetMidY(frame) - edit_start_.y);
+    }
+    return;
+  }
+  for (UITouch* touch in touches) {
+    const NSInteger index = [self buttonIndexAtPoint:[touch locationInView:self]];
+    if (index < 0) {
+      continue;
+    }
+    if (XeniaDebugButtonIsXInput(buttons_[NSUInteger(index)])) {
+      [touches_ addObject:touch];
+      [touch_buttons_ addObject:@(index)];
+      continue;
+    }
+    if (hold_touch_) {
+      continue;
+    }
+    // A macro: a tap fires it, holding it opens its choices.
+    hold_touch_ = touch;
+    hold_button_ = index;
+    hold_fired_ = NO;
+    const NSUInteger generation = ++hold_generation_;
+    __block XeniaDebugButtonsView* weak_self = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                     [weak_self holdTimerFired:generation];
+                   });
+  }
+  [self reportState];
+}
+
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  if (!self.editing || !edit_touch_ || ![touches containsObject:edit_touch_] ||
+      edit_button_ < 0) {
+    return;
+  }
+  const CGPoint point = [edit_touch_ locationInView:self];
+  if (!edit_dragging_ && hypot(point.x - edit_start_.x, point.y - edit_start_.y) < 8.0) {
+    return;
+  }
+  edit_dragging_ = YES;
+  const CGSize size = self.bounds.size;
+  NSMutableDictionary* button = [[buttons_[NSUInteger(edit_button_)] mutableCopy] autorelease];
+  button[@"x"] = @(std::clamp((point.x + edit_offset_.x) / std::max(size.width, CGFloat(1.0)),
+                              CGFloat(0.0), CGFloat(1.0)));
+  button[@"y"] = @(std::clamp((point.y + edit_offset_.y) / std::max(size.height, CGFloat(1.0)),
+                              CGFloat(0.0), CGFloat(1.0)));
+  buttons_[NSUInteger(edit_button_)] = button;
+  [self setNeedsDisplay];
+}
+
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  if (self.editing) {
+    if (!edit_touch_ || ![touches containsObject:edit_touch_]) {
+      return;
+    }
+    const CGPoint point = [edit_touch_ locationInView:self];
+    edit_touch_ = nil;
+    if (edit_dragging_) {
+      [self save];
+      return;
+    }
+    NSInteger index = edit_button_;
+    if (index < 0) {
+      // A new button where the screen was tapped, an A button until it's
+      // changed.
+      const CGSize size = self.bounds.size;
+      [buttons_ addObject:@{
+        @"action" : @"xinput",
+        @"button" : @"A",
+        @"x" : @(point.x / std::max(size.width, CGFloat(1.0))),
+        @"y" : @(point.y / std::max(size.height, CGFloat(1.0))),
+      }];
+      [self save];
+      index = NSInteger(buttons_.count) - 1;
+      [self setNeedsDisplay];
+    }
+    if (self.editHandler) {
+      self.editHandler(index);
+    }
+    return;
+  }
+  BOOL changed = NO;
+  for (UITouch* touch in touches) {
+    const NSUInteger position = [touches_ indexOfObjectIdenticalTo:touch];
+    if (position != NSNotFound) {
+      [touches_ removeObjectAtIndex:position];
+      [touch_buttons_ removeObjectAtIndex:position];
+      changed = YES;
+    }
+    if (touch == hold_touch_) {
+      const NSInteger index = hold_button_;
+      const BOOL fired = hold_fired_;
+      hold_touch_ = nil;
+      hold_button_ = -1;
+      ++hold_generation_;
+      // Lifted on the button before the hold: a tap.
+      if (!fired && event.type == UIEventTypeTouches &&
+          touch.phase == UITouchPhaseEnded && self.actionHandler) {
+        self.actionHandler(index, NO);
+      }
+    }
+  }
+  if (changed) {
+    [self reportState];
+  }
+}
+
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+  if (self.editing) {
+    if (edit_touch_ && [touches containsObject:edit_touch_]) {
+      edit_touch_ = nil;
+      if (edit_dragging_) {
+        [self save];
+      }
+    }
+    return;
+  }
+  for (UITouch* touch in touches) {
+    if (touch == hold_touch_) {
+      // No tap: the touch was taken away (a sheet opened, the view hid).
+      hold_touch_ = nil;
+      hold_button_ = -1;
+      ++hold_generation_;
+    }
+  }
+  NSMutableSet* rest = [[touches mutableCopy] autorelease];
+  if (hold_touch_) {
+    [rest removeObject:hold_touch_];
+  }
+  [self touchesEnded:rest withEvent:event];
+}
+
+- (void)flashButtonAtIndex:(NSInteger)index {
+  flash_button_ = index;
+  [self setNeedsDisplay];
+  __block XeniaDebugButtonsView* weak_self = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.35 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   [weak_self endFlash:index];
+                 });
+}
+
+- (void)endFlash:(NSInteger)index {
+  if (flash_button_ == index) {
+    flash_button_ = -1;
+    [self setNeedsDisplay];
+  }
+}
+
+- (void)drawRect:(CGRect)rect {
+  NSDictionary* attributes = [self titleAttributes];
+  for (NSInteger i = 0; i < NSInteger(buttons_.count); ++i) {
+    const CGRect frame = [self frameOfButtonAtIndex:i];
+    BOOL pressed = i == flash_button_ || i == hold_button_;
+    for (NSNumber* index in touch_buttons_) {
+      pressed |= index.integerValue == i;
+    }
+    UIBezierPath* path = [UIBezierPath bezierPathWithRoundedRect:frame cornerRadius:8.0];
+    [(pressed ? [UIColor colorWithRed:0.2 green:0.65 blue:0.25 alpha:0.85]
+              : [UIColor colorWithWhite:0.0 alpha:0.6]) setFill];
+    [path fill];
+    [(self.editing ? [UIColor systemOrangeColor] : [UIColor colorWithWhite:1.0 alpha:0.6])
+        setStroke];
+    path.lineWidth = self.editing ? 2.0 : 1.0;
+    if (self.editing) {
+      const CGFloat dashes[] = {5.0, 3.0};
+      [path setLineDash:dashes count:2 phase:0.0];
+    }
+    [path stroke];
+    NSString* title = XeniaDebugButtonTitle(buttons_[NSUInteger(i)]);
+    const CGSize text = [title sizeWithAttributes:attributes];
+    [title drawAtPoint:CGPointMake(CGRectGetMidX(frame) - text.width * 0.5,
+                                   CGRectGetMidY(frame) - text.height * 0.5)
+        withAttributes:attributes];
+  }
+  if (self.editing && buttons_.count == 0) {
+    NSString* hint = @"Debug: tap an empty spot to add a button";
+    const CGSize text = [hint sizeWithAttributes:attributes];
+    [hint drawAtPoint:CGPointMake((self.bounds.size.width - text.width) * 0.5,
+                                  self.bounds.size.height * 0.5 - text.height * 0.5)
+        withAttributes:attributes];
+  }
+}
+
+@end
+
+// ---------------------------------------------------------------------------
 // XeniaViewController - manages the Metal view and game launcher UI.
 // ---------------------------------------------------------------------------
 @interface XeniaViewController : UIViewController <UIDocumentPickerDelegate,
@@ -10182,6 +11661,8 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
                                                    XeniaGameContentHost>
 @property(nonatomic, strong) XeniaMetalView* metalView;
 @property(nonatomic, strong) XeniaTouchPadView* touchPadView;
+// The touch controls' debug buttons (Developer Mode), above the controller.
+@property(nonatomic, strong) XeniaDebugButtonsView* debugButtonsView;
 @property(nonatomic, strong) UIView* launcherOverlay;
 @property(nonatomic, strong) UIButton* openGameButton;
 @property(nonatomic, strong) UIButton* settingsButton;
@@ -10264,6 +11745,145 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
                   notTitleUpdate:(BOOL*)not_title_update_out;
 @end
 
+// ---- Console theme helpers (Settings > Interface > App Theme).
+
+static BOOL XeniaConsoleThemeOn() {
+  return ToLowerAsciiCopy(cvars::ios_app_theme) == "console";
+}
+
+static XeniaPromptTheme XeniaPromptThemeSetting() {
+  return ToLowerAsciiCopy(cvars::ios_prompt_theme) == "light" ? XeniaPromptThemeLight
+                                                              : XeniaPromptThemeDark;
+}
+
+// The UI sound (Settings > UI Sounds) for a prompt's or a screen's sound.
+static void XeniaPlayPromptSound(XeniaPromptSound sound) {
+  xe::ui::ios::UISound ui_sound = xe::ui::ios::UISound::kInput;
+  switch (sound) {
+    case XeniaPromptSoundOpen:
+      ui_sound = xe::ui::ios::UISound::kOpen;
+      break;
+    case XeniaPromptSoundNavigate:
+      ui_sound = xe::ui::ios::UISound::kNavigate;
+      break;
+    case XeniaPromptSoundInput:
+      ui_sound = xe::ui::ios::UISound::kInput;
+      break;
+    case XeniaPromptSoundClose:
+      ui_sound = xe::ui::ios::UISound::kClose;
+      break;
+    case XeniaPromptSoundKeyboard:
+      ui_sound = xe::ui::ios::UISound::kKeyboard;
+      break;
+  }
+  xe::ui::ios::PlayUISound(ui_sound);
+}
+
+static UIImage* XeniaImageFromBytes(const std::vector<uint8_t>& bytes) {
+  if (bytes.empty()) {
+    return nil;
+  }
+  return [UIImage imageWithData:[NSData dataWithBytes:bytes.data() length:bytes.size()]];
+}
+
+// A FILETIME as a date ("2 Dec 2026"); nil for none.
+static NSString* XeniaFiletimeDateString(uint64_t filetime) {
+  if (!filetime) {
+    return nil;
+  }
+  const double seconds = double(filetime) / 1e7 - 11644473600.0;
+  if (seconds <= 0) {
+    return nil;
+  }
+  return [NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:seconds]
+                                        dateStyle:NSDateFormatterMediumStyle
+                                        timeStyle:NSDateFormatterNoStyle];
+}
+
+// The image cropped to a square and drawn at `side` pixels, as a PNG (a
+// gamer picture).
+static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
+  if (!image || image.size.width <= 0 || image.size.height <= 0) {
+    return {};
+  }
+  UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat preferredFormat];
+  format.scale = 1;
+  format.opaque = YES;
+  UIGraphicsImageRenderer* renderer =
+      [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side) format:format]
+          autorelease];
+  NSData* data = [renderer PNGDataWithActions:^(__unused UIGraphicsImageRendererContext* context) {
+    const CGSize size = image.size;
+    const CGFloat scale = side / std::min(size.width, size.height);
+    const CGSize drawn = CGSizeMake(size.width * scale, size.height * scale);
+    [[UIColor blackColor] setFill];
+    UIRectFill(CGRectMake(0, 0, side, side));
+    [image drawInRect:CGRectMake((side - drawn.width) / 2, (side - drawn.height) / 2, drawn.width,
+                                 drawn.height)];
+  }];
+  const uint8_t* bytes = static_cast<const uint8_t*>(data.bytes);
+  return std::vector<uint8_t>(bytes, bytes + data.length);
+}
+
+// Hands a document or photo picker's result to a block, so a screen can use
+// a picker without being its delegate. The caller keeps it while the picker
+// shows (the picker's delegate isn't retained).
+@interface XeniaPickerRelay : NSObject <UIDocumentPickerDelegate, PHPickerViewControllerDelegate>
+// nil when cancelled.
+@property(nonatomic, copy) void (^onDocument)(NSURL* url);
+@property(nonatomic, copy) void (^onImage)(UIImage* image);
+@end
+
+@implementation XeniaPickerRelay
+
+- (void)dealloc {
+  [_onDocument release];
+  [_onImage release];
+  [super dealloc];
+}
+
+- (void)finishDocument:(NSURL*)url {
+  void (^handler)(NSURL*) = [[_onDocument retain] autorelease];
+  self.onDocument = nil;
+  if (handler) {
+    handler(url);
+  }
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController* __unused)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
+  [self finishDocument:urls.firstObject];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController* __unused)controller {
+  [self finishDocument:nil];
+}
+
+- (void)picker:(PHPickerViewController*)picker didFinishPicking:(NSArray<PHPickerResult*>*)results {
+  void (^handler)(UIImage*) = [[_onImage retain] autorelease];
+  self.onImage = nil;
+  [picker dismissViewControllerAnimated:YES completion:nil];
+  if (!handler) {
+    return;
+  }
+  NSItemProvider* provider = results.firstObject.itemProvider;
+  if (!provider || ![provider canLoadObjectOfClass:[UIImage class]]) {
+    handler(nil);
+    return;
+  }
+  [provider loadObjectOfClass:[UIImage class]
+            completionHandler:^(id<NSItemProviderReading> object, NSError* __unused error) {
+              UIImage* image = [object isKindOfClass:[UIImage class]] ? (UIImage*)object : nil;
+              [image retain];
+              dispatch_async(dispatch_get_main_queue(), ^{
+                handler(image);
+                [image release];
+              });
+            }];
+}
+
+@end
+
 @implementation XeniaViewController {
   std::vector<IOSDiscoveredGame> discovered_games_;
   NSDictionary* compat_data_;
@@ -10293,6 +11913,8 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   UIButton* touch_editor_hide_button_;
   UISlider* touch_editor_opacity_slider_;
   UISegmentedControl* touch_editor_scope_;
+  // Turns the debug buttons on and off (shown in Developer Mode).
+  UIButton* touch_editor_debug_button_;
   NSLayoutConstraint* touch_editor_top_;
   NSLayoutConstraint* touch_editor_bottom_;
   // Xbox-style prompts: the view (built on first use), the prompts waiting
@@ -10300,6 +11922,19 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   XeniaConsolePromptView* console_prompt_view_;
   NSMutableArray* console_prompt_queue_;
   BOOL console_prompt_running_;
+  // The Console theme's screens (built on first use), and the picker relay
+  // kept while one of their pickers shows.
+  XeniaConsoleScreenView* console_screen_view_;
+  XeniaPickerRelay* picker_relay_;
+  // The Console theme's library over the launcher (while that theme is on).
+  XeniaConsoleLibraryView* console_library_view_;
+  NSUInteger console_library_background_generation_;
+  BOOL console_launching_;
+  // Leaving a game in the Console theme: the black the game fades to, whether
+  // it's fully black yet, and whether the library should come up once it is.
+  XeniaGameLaunchCurtain* console_exit_curtain_;
+  BOOL console_exit_black_;
+  BOOL console_exit_reveal_;
 }
 
 - (void)setGameRunning:(BOOL)game_running {
@@ -10349,6 +11984,28 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
     [weak_self updateTouchEditorBar];
   };
   [self.touchPadView loadLayoutForTitleID:0];
+
+  // Debug buttons (Developer Mode, Edit Touch Controls > Debug): above the
+  // on-screen controller and below every menu; shown with a controller
+  // connected too.
+  self.debugButtonsView =
+      [[[XeniaDebugButtonsView alloc] initWithFrame:self.view.bounds] autorelease];
+  self.debugButtonsView.autoresizingMask =
+      UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  self.debugButtonsView.hidden = YES;
+  [self.view addSubview:self.debugButtonsView];
+  self.debugButtonsView.padControlAtPoint = ^BOOL(CGPoint point) {
+    XeniaTouchPadView* pad = weak_self.touchPadView;
+    return !pad.hidden &&
+           [pad controlIndexAtPoint:[weak_self.debugButtonsView convertPoint:point
+                                                                       toView:pad]] >= 0;
+  };
+  self.debugButtonsView.editHandler = ^(NSInteger index) {
+    [weak_self editDebugButtonAtIndex:index];
+  };
+  self.debugButtonsView.actionHandler = ^(NSInteger index, BOOL held) {
+    [weak_self debugButtonAtIndex:index held:held];
+  };
 
   // Device status (Settings > Display): the iOS version and thermal state in
   // the top-left corner while a game runs. The Metal HUD shows neither on
@@ -10449,6 +12106,7 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
       }
     }
     [self.importedGamesCollectionView reloadData];
+    [self refreshConsoleLibrary];
     [self rebuildLauncherFocusGraph];
     [self applyLauncherFocusVisuals];
   });
@@ -10480,6 +12138,7 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
     }
   }
   [self.importedGamesCollectionView reloadData];
+    [self refreshConsoleLibrary];
   [self rebuildLauncherFocusGraph];
   [self applyLauncherFocusVisuals];
 }
@@ -11065,6 +12724,11 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
     return NO;
   }
 
+  if (actions.guide && XeniaConsoleThemeOn()) {
+    [self hideInGameMenuOverlay];
+    [self openConsoleGuide];
+    return YES;
+  }
   if (actions.guide) {
     if (self.inGameMenuOverlay.hidden) {
       self.inGameMenuOverlay.alpha = 0.0;
@@ -11173,16 +12837,26 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   // unsaved.
   if (self.touchPadView.editing && !self.gameRunning) {
     self.touchPadView.editing = NO;
+    self.debugButtonsView.editing = NO;
     touch_editor_bar_.hidden = YES;
     [self.touchPadView loadLayoutForTitleID:0];
   }
   // The in-game menu or a sheet over the running game holds the game's input
   // like a XAM dialog, so the presses that navigate and close it don't reach
   // the game.
+  [self syncConsoleLibrary];
+  // A game is starting from the library (its launch animation): no input
+  // until it has.
+  if (console_launching_) {
+    controller_navigation_mapper_.Reset();
+    return;
+  }
   const BOOL prompt_active = [self consolePromptActive];
+  const BOOL screen_active = [self consoleScreenActive];
+  const BOOL library_active = [self consoleLibraryActive] && !self.presentedViewController;
   const BOOL system_ui = self.gameRunning && self.launcherOverlay.hidden &&
                          (!self.inGameMenuOverlay.hidden || self.presentedViewController ||
-                          self.touchPadView.editing || prompt_active);
+                          self.touchPadView.editing || prompt_active || screen_active);
   if (system_ui != system_ui_reported_ && self.appContext) {
     system_ui_reported_ = system_ui;
     self.appContext->SetSystemUIActive(system_ui);
@@ -11193,7 +12867,7 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   const BOOL hide_touch_pad =
       !self.touchPadView.editing &&
       (!self.gameRunning || !self.launcherOverlay.hidden || !self.inGameMenuOverlay.hidden ||
-       self.presentedViewController || controller_connected || prompt_active);
+       self.presentedViewController || controller_connected || prompt_active || screen_active);
   if (self.touchPadView.hidden != hide_touch_pad) {
     self.touchPadView.hidden = hide_touch_pad;
     if (hide_touch_pad) {
@@ -11201,11 +12875,26 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
     }
   }
 
+  // The debug buttons: while they're turned on in Developer Mode, over the
+  // game whether or not a controller is connected, and while editing.
+  const BOOL show_debug_buttons =
+      XeniaDebugButtonsEnabled() &&
+      (self.touchPadView.editing ||
+       (self.gameRunning && self.launcherOverlay.hidden && self.inGameMenuOverlay.hidden &&
+        !self.presentedViewController && !prompt_active && !screen_active));
+  if (self.debugButtonsView.hidden == show_debug_buttons) {
+    self.debugButtonsView.hidden = !show_debug_buttons;
+    if (!show_debug_buttons) {
+      [self.debugButtonsView resetTouches];
+    }
+  }
+
   // Device status: shown while a game is on screen, if enabled; the text
   // changes with the thermal state only.
-  const BOOL show_device_status = cvars::ios_device_status && self.gameRunning &&
-                                  self.launcherOverlay.hidden && self.inGameMenuOverlay.hidden &&
-                                  !self.presentedViewController && !prompt_active;
+  const BOOL show_device_status =
+      cvars::ios_device_status && xe::IsDeveloperMode() && self.gameRunning &&
+      self.launcherOverlay.hidden && self.inGameMenuOverlay.hidden &&
+      !self.presentedViewController && !prompt_active && !screen_active;
   if (show_device_status) {
     NSInteger thermal = static_cast<NSInteger>([NSProcessInfo processInfo].thermalState);
     if (thermal != device_status_thermal_) {
@@ -11239,8 +12928,10 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   }
 
   // An Xbox-style prompt takes the controller, whether or not controller
-  // navigation of the app's menus is on.
-  if (prompt_active) {
+  // navigation of the app's menus is on, then a Console theme screen (unless
+  // a sheet, such as a picker, is over it).
+  if (prompt_active || (screen_active && !self.presentedViewController) ||
+      (library_active && !screen_active)) {
     if (!controller_connected) {
       controller_navigation_mapper_.Reset();
       return;
@@ -11264,7 +12955,13 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
     }
     const xe::ui::apple::ControllerActionSet prompt_actions =
         controller_navigation_mapper_.Update(prompt_state, GetNowMs());
-    [console_prompt_view_ handleControllerState:prompt_state actions:prompt_actions];
+    if (prompt_active) {
+      [console_prompt_view_ handleControllerState:prompt_state actions:prompt_actions];
+    } else if (screen_active) {
+      [console_screen_view_ handleControllerState:prompt_state actions:prompt_actions];
+    } else {
+      [console_library_view_ handleControllerState:prompt_state actions:prompt_actions];
+    }
     return;
   }
 
@@ -11926,86 +13623,18 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
   achievement_showing_ = YES;
   NSArray* entry = [[achievement_queue_[0] retain] autorelease];
   [achievement_queue_ removeObjectAtIndex:0];
-
-  UIVisualEffectView* banner = [[[UIVisualEffectView alloc]
-      initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterialDark]]
-      autorelease];
-  banner.translatesAutoresizingMaskIntoConstraints = NO;
-  banner.layer.cornerRadius = 16.0;
-  banner.clipsToBounds = YES;
-  banner.userInteractionEnabled = NO;
-
-  UIImage* icon_image = [UIImage imageWithData:entry[2]];
-  UIImageView* icon_view = [[[UIImageView alloc]
-      initWithImage:icon_image ?: [UIImage systemImageNamed:@"trophy.fill"]] autorelease];
-  icon_view.translatesAutoresizingMaskIntoConstraints = NO;
-  icon_view.contentMode = UIViewContentModeScaleAspectFit;
-  icon_view.tintColor = [UIColor systemYellowColor];
-  icon_view.layer.cornerRadius = 6.0;
-  icon_view.clipsToBounds = YES;
-
-  UILabel* heading = [[[UILabel alloc] init] autorelease];
-  heading.translatesAutoresizingMaskIntoConstraints = NO;
-  heading.text = @"Achievement unlocked";
-  heading.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-  heading.textColor = [UIColor colorWithWhite:1.0 alpha:0.7];
-
-  UILabel* title = [[[UILabel alloc] init] autorelease];
-  title.translatesAutoresizingMaskIntoConstraints = NO;
-  title.text = [NSString stringWithFormat:@"%@G · %@", entry[1], entry[0]];
-  title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
-  title.textColor = [UIColor whiteColor];
-  title.lineBreakMode = NSLineBreakByTruncatingTail;
-
-  [banner.contentView addSubview:icon_view];
-  [banner.contentView addSubview:heading];
-  [banner.contentView addSubview:title];
-  [self.view addSubview:banner];
-  NSLayoutConstraint* top =
-      [banner.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor
-                                       constant:-120.0];
-  [NSLayoutConstraint activateConstraints:@[
-    top,
-    [banner.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-    [banner.widthAnchor constraintLessThanOrEqualToConstant:420.0],
-    [banner.widthAnchor constraintGreaterThanOrEqualToConstant:260.0],
-    [banner.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.leadingAnchor
-                                                      constant:16.0],
-    [icon_view.leadingAnchor constraintEqualToAnchor:banner.contentView.leadingAnchor
-                                            constant:12.0],
-    [icon_view.centerYAnchor constraintEqualToAnchor:banner.contentView.centerYAnchor],
-    [icon_view.widthAnchor constraintEqualToConstant:44.0],
-    [icon_view.heightAnchor constraintEqualToConstant:44.0],
-    [heading.leadingAnchor constraintEqualToAnchor:icon_view.trailingAnchor constant:12.0],
-    [heading.trailingAnchor constraintEqualToAnchor:banner.contentView.trailingAnchor
-                                           constant:-16.0],
-    [heading.topAnchor constraintEqualToAnchor:banner.contentView.topAnchor constant:12.0],
-    [title.leadingAnchor constraintEqualToAnchor:heading.leadingAnchor],
-    [title.trailingAnchor constraintEqualToAnchor:heading.trailingAnchor],
-    [title.topAnchor constraintEqualToAnchor:heading.bottomAnchor constant:2.0],
-    [title.bottomAnchor constraintEqualToAnchor:banner.contentView.bottomAnchor constant:-12.0],
-  ]];
-  [self.view layoutIfNeeded];
+  NSData* icon_data = entry[2];
+  UIImage* icon = icon_data.length ? [UIImage imageWithData:icon_data] : nil;
   xe_play_achievement_sound();
-  top.constant = 8.0;
-  [UIView animateWithDuration:0.3
-      animations:^{
-        [self.view layoutIfNeeded];
-      }
-      completion:^(__unused BOOL finished) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(4.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-                         top.constant = -120.0;
-                         [UIView animateWithDuration:0.3
-                             animations:^{
-                               [self.view layoutIfNeeded];
-                             }
-                             completion:^(__unused BOOL done) {
-                               [banner removeFromSuperview];
+  [XeniaAchievementToastView showInView:self.view
+                                   name:entry[0]
+                             gamerscore:[entry[1] unsignedIntValue]
+                                   icon:icon
+                                  theme:XeniaPromptThemeSetting()
+                               atBottom:YES
+                             completion:^{
                                [self showNextAchievement];
                              }];
-                       });
-      }];
 }
 
 - (void)toggleInGameMenuTapped:(UITapGestureRecognizer*)recognizer {
@@ -12013,7 +13642,7 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
     return;
   }
   if (self.launcherOverlay.hidden == NO || !self.gameRunning || self.presentedViewController ||
-      [self consolePromptActive]) {
+      [self consolePromptActive] || [self consoleScreenActive]) {
     return;
   }
   // A tap on an on-screen controller button is input for the game, not a
@@ -12026,6 +13655,10 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
 
   BOOL should_show = self.inGameMenuOverlay.hidden;
   if (should_show && (!cvars::ios_tap_to_open_menu || self.touchPadView.editing)) {
+    return;
+  }
+  if (should_show && XeniaConsoleThemeOn()) {
+    [self openConsoleGuide];
     return;
   }
   if (should_show) {
@@ -12065,7 +13698,12 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
 // The menu control on the touch pad.
 - (void)openInGameMenu {
   if (!self.gameRunning || !self.launcherOverlay.hidden || self.presentedViewController ||
-      !self.inGameMenuOverlay.hidden || self.touchPadView.editing || [self consolePromptActive]) {
+      !self.inGameMenuOverlay.hidden || self.touchPadView.editing || [self consolePromptActive] ||
+      [self consoleScreenActive]) {
+    return;
+  }
+  if (XeniaConsoleThemeOn()) {
+    [self openConsoleGuide];
     return;
   }
   [self rebuildInGameFocusGraph];
@@ -12087,7 +13725,10 @@ static NSString* XeniaTouchLayoutKey(uint32_t title_id) {
 // so the menu stayed only while the control was held.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer*)gestureRecognizer
        shouldReceiveTouch:(UITouch*)touch {
-  return touch.view != self.touchPadView;
+  if (console_screen_view_ && [touch.view isDescendantOfView:console_screen_view_]) {
+    return NO;
+  }
+  return touch.view != self.touchPadView && touch.view != self.debugButtonsView;
 }
 
 // ---- Touch layout editor: drag a control to move it; the bar sizes, hides
@@ -12134,6 +13775,9 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
   touch_editor_scope_ = [[UISegmentedControl alloc] initWithItems:@[ @"All Games", @"This Game" ]];
   touch_editor_scope_.selectedSegmentTintColor = [XeniaTheme accent];
 
+  touch_editor_debug_button_ =
+      [XeniaTouchEditorButton(@"Debug", self, @selector(touchEditorDebugTapped:)) retain];
+
   UIStackView* row = [[[UIStackView alloc] initWithArrangedSubviews:@[
     touch_editor_label_,
     XeniaTouchEditorButton(@"−", self, @selector(touchEditorSmallerTapped:)),
@@ -12142,6 +13786,7 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
     opacity_label,
     touch_editor_opacity_slider_,
     touch_editor_scope_,
+    touch_editor_debug_button_,
     XeniaTouchEditorButton(@"Reset", self, @selector(touchEditorResetTapped:)),
     XeniaTouchEditorButton(@"⇅", self, @selector(touchEditorMoveBarTapped:)),
     XeniaTouchEditorButton(@"Done", self, @selector(touchEditorDoneTapped:)),
@@ -12186,6 +13831,9 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
   // The menu control always shows, so the menu stays reachable.
   touch_editor_hide_button_.enabled = label != nil && ![label isEqualToString:@"☰"];
   touch_editor_opacity_slider_.value = float(pad.layoutOpacity);
+  touch_editor_debug_button_.hidden = !xe::IsDeveloperMode();
+  [touch_editor_debug_button_ setTitle:XeniaDebugButtonsEnabled() ? @"Debug: On" : @"Debug: Off"
+                              forState:UIControlStateNormal];
 }
 
 - (void)inGameEditControlsTapped:(UIButton*)sender {
@@ -12194,11 +13842,14 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
     [self buildTouchEditorBar];
   }
   [self.view bringSubviewToFront:self.touchPadView];
+  [self.view bringSubviewToFront:self.debugButtonsView];
   [self.view bringSubviewToFront:touch_editor_bar_];
   [touch_editor_scope_ setEnabled:self.touchPadView.layoutTitleID != 0 forSegmentAtIndex:1];
   touch_editor_scope_.selectedSegmentIndex = self.touchPadView.layoutIsPerGame ? 1 : 0;
   self.touchPadView.editing = YES;
   self.touchPadView.hidden = NO;
+  self.debugButtonsView.editing = XeniaDebugButtonsEnabled();
+  self.debugButtonsView.hidden = !XeniaDebugButtonsEnabled();
   touch_editor_bar_.hidden = NO;
   [self updateTouchEditorBar];
 }
@@ -12237,7 +13888,279 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
 - (void)touchEditorDoneTapped:(UIButton*)sender {
   [self.touchPadView saveLayoutPerGame:touch_editor_scope_.selectedSegmentIndex == 1];
   self.touchPadView.editing = NO;
+  self.debugButtonsView.editing = NO;
   touch_editor_bar_.hidden = YES;
+}
+
+// ---- Debug buttons (Developer Mode, Edit Touch Controls > Debug).
+
+- (void)touchEditorDebugTapped:(UIButton*)sender {
+  const BOOL enabled = !XeniaDebugButtonsEnabled();
+  [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kXeniaDebugButtonsEnabledKey];
+  self.debugButtonsView.editing = enabled;
+  self.debugButtonsView.hidden = !enabled;
+  [self updateTouchEditorBar];
+}
+
+// Where a sheet about the debug button at the index points from (iPad).
+- (void)anchorSheet:(UIAlertController*)sheet toDebugButton:(NSInteger)index {
+  UIPopoverPresentationController* popover = sheet.popoverPresentationController;
+  if (popover) {
+    popover.sourceView = self.debugButtonsView;
+    CGRect frame = [self.debugButtonsView frameOfButtonAtIndex:index];
+    if (CGRectIsEmpty(frame)) {
+      frame = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    }
+    popover.sourceRect = frame;
+  }
+}
+
+- (void)setDebugButtonAtIndex:(NSInteger)index values:(NSDictionary*)values {
+  NSArray<NSDictionary*>* buttons = self.debugButtonsView.buttons;
+  if (index < 0 || index >= NSInteger(buttons.count)) {
+    return;
+  }
+  NSDictionary* old = buttons[NSUInteger(index)];
+  NSMutableDictionary* button = [NSMutableDictionary dictionaryWithDictionary:values];
+  button[@"x"] = old[@"x"] ?: @0.5;
+  button[@"y"] = old[@"y"] ?: @0.5;
+  [self.debugButtonsView replaceButtonAtIndex:index with:button];
+}
+
+// A list of frame counts for a capture; |picked| gets the one chosen.
+- (void)presentFramesSheetTitled:(NSString*)title
+                         choices:(NSArray<NSNumber*>*)choices
+                       forButton:(NSInteger)index
+                          picked:(void (^)(NSInteger frames))picked {
+  UIAlertController* sheet =
+      [UIAlertController alertControllerWithTitle:title
+                                          message:nil
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  void (^picked_copy)(NSInteger) = [[picked copy] autorelease];
+  for (NSNumber* frames in choices) {
+    const NSInteger count = frames.integerValue;
+    [sheet addAction:[UIAlertAction actionWithTitle:XeniaDebugFramesText(count)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction* action) {
+                                              picked_copy(count);
+                                            }]];
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self anchorSheet:sheet toDebugButton:index];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+static NSArray<NSNumber*>* XeniaDebugFrameChoices(NSString* action) {
+  return [action isEqualToString:@"gpu_trace"] ? @[ @1, @2, @4, @8, @16 ]
+                                               : @[ @1, @2, @4, @16, @60 ];
+}
+
+// Edit mode: what the tapped debug button does.
+- (void)editDebugButtonAtIndex:(NSInteger)index {
+  if (self.presentedViewController || index < 0 ||
+      index >= NSInteger(self.debugButtonsView.buttons.count)) {
+    return;
+  }
+  __block XeniaViewController* weak_self = self;
+  NSDictionary* current = self.debugButtonsView.buttons[NSUInteger(index)];
+  UIAlertController* sheet =
+      [UIAlertController alertControllerWithTitle:XeniaDebugButtonTitle(current)
+                                          message:@"Drag the button to move it."
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  [sheet addAction:[UIAlertAction
+                       actionWithTitle:@"Xbox 360 Button…"
+                                 style:UIAlertActionStyleDefault
+                               handler:^(__unused UIAlertAction* action) {
+                                 [weak_self chooseXInputForDebugButton:index];
+                               }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Open Settings"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(__unused UIAlertAction* action) {
+                                            [weak_self setDebugButtonAtIndex:index
+                                                                      values:@{
+                                                                        @"action" : @"settings"
+                                                                      }];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Option Macro…"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(__unused UIAlertAction* action) {
+                                            [weak_self chooseMacroForDebugButton:index];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Remove Button"
+                                            style:UIAlertActionStyleDestructive
+                                          handler:^(__unused UIAlertAction* action) {
+                                            [weak_self.debugButtonsView removeButtonAtIndex:index];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self anchorSheet:sheet toDebugButton:index];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)chooseXInputForDebugButton:(NSInteger)index {
+  __block XeniaViewController* weak_self = self;
+  UIAlertController* sheet =
+      [UIAlertController alertControllerWithTitle:@"Xbox 360 Button"
+                                          message:nil
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  for (const XeniaDebugXInputButton& button : kXeniaDebugXInputButtons) {
+    NSString* name = button.name;
+    [sheet addAction:[UIAlertAction actionWithTitle:name
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction* action) {
+                                              [weak_self setDebugButtonAtIndex:index
+                                                                        values:@{
+                                                                          @"action" : @"xinput",
+                                                                          @"button" : name
+                                                                        }];
+                                            }]];
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self anchorSheet:sheet toDebugButton:index];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)chooseMacroForDebugButton:(NSInteger)index {
+  __block XeniaViewController* weak_self = self;
+  UIAlertController* sheet = [UIAlertController
+      alertControllerWithTitle:@"Option Macro"
+                       message:@"A tap in game fires it with the preset below; holding it "
+                               @"offers the other choices."
+                preferredStyle:UIAlertControllerStyleActionSheet];
+  NSArray<NSArray<NSString*>*>* captures = @[
+    @[ @"frame_log", @"Frame Detail Log…" ],
+    @[ @"gpu_trace", @"GPU Trace…" ],
+  ];
+  for (NSArray<NSString*>* capture in captures) {
+    NSString* kind = capture[0];
+    [sheet addAction:[UIAlertAction
+                         actionWithTitle:capture[1]
+                                   style:UIAlertActionStyleDefault
+                                 handler:^(__unused UIAlertAction* action) {
+                                   [weak_self
+                                       presentFramesSheetTitled:@"Frames to capture per tap"
+                                                        choices:XeniaDebugFrameChoices(kind)
+                                                      forButton:index
+                                                         picked:^(NSInteger frames) {
+                                                           [weak_self
+                                                               setDebugButtonAtIndex:index
+                                                                              values:@{
+                                                                                @"action" : kind,
+                                                                                @"frames" :
+                                                                                    @(frames)
+                                                                              }];
+                                                         }];
+                                 }]];
+  }
+  [sheet addAction:[UIAlertAction
+                       actionWithTitle:@"Test Achievement…"
+                                 style:UIAlertActionStyleDefault
+                               handler:^(__unused UIAlertAction* action) {
+                                 xe_prompt_test_achievement(
+                                     weak_self, nil, -1, ^(NSString* name, uint32_t gamerscore) {
+                                       [weak_self setDebugButtonAtIndex:index
+                                                                 values:@{
+                                                                   @"action" : @"achievement",
+                                                                   @"name" : name,
+                                                                   @"gamerscore" : @(gamerscore)
+                                                                 }];
+                                     });
+                               }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self anchorSheet:sheet toDebugButton:index];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// Runs a debug button's action; |frames| and |gamerscore| replace its preset
+// when not negative (a choice from the hold menu).
+- (void)fireDebugButton:(NSDictionary*)button
+                atIndex:(NSInteger)index
+                 frames:(NSInteger)frames
+             gamerscore:(NSInteger)gamerscore {
+  NSString* action = button[@"action"];
+  if ([action isEqualToString:@"settings"]) {
+    [self hideInGameMenuOverlay];
+    [self openSettingsTapped:nil];
+    return;
+  }
+  if (frames < 0) {
+    frames = std::max<NSInteger>([button[@"frames"] integerValue], 1);
+  }
+  if ([action isEqualToString:@"frame_log"]) {
+    XELOGI("Debug button: Frame Detail Log, {} frames", int64_t(frames));
+    xe::gpu::metal::RequestFrameDetailLog(uint32_t(frames));
+  } else if ([action isEqualToString:@"gpu_trace"]) {
+    XELOGI("Debug button: GPU Trace, {} frames", int64_t(frames));
+    xe::gpu::metal::RequestGpuTrace(uint32_t(frames));
+  } else if ([action isEqualToString:@"achievement"]) {
+    NSString* name = [button[@"name"] length] ? button[@"name"] : @"Test Achievement";
+    const uint32_t score =
+        uint32_t(gamerscore >= 0 ? gamerscore : [button[@"gamerscore"] integerValue]);
+    xe_log_achievement_sound_state(name, score);
+    // Through the queue, like a real one: it waits for a pop-up on screen.
+    [self showAchievementNamed:name gamerscore:score icon:nil];
+  } else {
+    return;
+  }
+  [self.debugButtonsView flashButtonAtIndex:index];
+}
+
+// During the game: a debug button tapped (its preset) or held (its choices,
+// each firing at once).
+- (void)debugButtonAtIndex:(NSInteger)index held:(BOOL)held {
+  if (index < 0 || index >= NSInteger(self.debugButtonsView.buttons.count)) {
+    return;
+  }
+  NSDictionary* button = [[self.debugButtonsView.buttons[NSUInteger(index)] retain] autorelease];
+  NSString* action = button[@"action"];
+  if (!held || [action isEqualToString:@"settings"]) {
+    [self fireDebugButton:button atIndex:index frames:-1 gamerscore:-1];
+    return;
+  }
+  if (self.presentedViewController) {
+    return;
+  }
+  __block XeniaViewController* weak_self = self;
+  if ([action isEqualToString:@"achievement"]) {
+    UIAlertController* sheet =
+        [UIAlertController alertControllerWithTitle:XeniaDebugButtonTitle(button)
+                                            message:@"Gamerscore"
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSNumber* score in @[ @5, @10, @15, @20, @25, @50, @100 ]) {
+      const NSInteger value = score.integerValue;
+      [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%ldG",
+                                                                                 long(value)]
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(__unused UIAlertAction* a) {
+                                                [weak_self fireDebugButton:button
+                                                                   atIndex:index
+                                                                    frames:-1
+                                                                gamerscore:value];
+                                              }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [self anchorSheet:sheet toDebugButton:index];
+    [self presentViewController:sheet animated:YES completion:nil];
+    return;
+  }
+  [self presentFramesSheetTitled:XeniaDebugButtonTitle(button)
+                         choices:XeniaDebugFrameChoices(action)
+                       forButton:index
+                          picked:^(NSInteger frames) {
+                            [weak_self fireDebugButton:button
+                                               atIndex:index
+                                                frames:frames
+                                            gamerscore:-1];
+                          }];
 }
 
 - (void)inGameSettingsTapped:(UIButton*)sender {
@@ -12277,8 +14200,14 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
 
   self.gameStopInProgress = YES;
   self.gameRunning = NO;
-  self.launcherOverlay.hidden = NO;
-  self.launcherOverlay.alpha = 1.0;
+  if (XeniaConsoleThemeOn() && console_library_view_) {
+    // The game fades to black; the library comes up out of the black once
+    // the game has stopped (showLauncherOverlay).
+    [self beginConsoleExitCurtain];
+  } else {
+    self.launcherOverlay.hidden = NO;
+    self.launcherOverlay.alpha = 1.0;
+  }
   xe_request_current_orientation(self);
   self.statusLabel.text = @"Stopping game...";
 
@@ -12291,11 +14220,65 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
     dispatch_async(dispatch_get_main_queue(), ^{
       self.gameStopInProgress = NO;
       self.statusLabel.text = @"No active game to stop.";
+      if (console_exit_curtain_) {
+        self.launcherOverlay.hidden = NO;
+        self.launcherOverlay.alpha = 1.0;
+        [self liftConsoleExitCurtain];
+      }
     });
   });
 }
 
+// Leaving a game in the Console theme: the game fades to black, then the
+// library fades in out of the black and its games pop up, as the
+// dashboard's do.
+- (void)beginConsoleExitCurtain {
+  if (console_exit_curtain_) {
+    return;
+  }
+  console_exit_curtain_ = [[XeniaGameLaunchCurtain curtainInView:self.view] retain];
+  console_exit_black_ = NO;
+  console_exit_reveal_ = NO;
+  XeniaGameLaunchCurtain* curtain = console_exit_curtain_;
+  [curtain fadeToBlackOver:0.35
+                completion:^{
+                  if (curtain != console_exit_curtain_) {
+                    return;
+                  }
+                  console_exit_black_ = YES;
+                  if (console_exit_reveal_) {
+                    [self revealFromConsoleExitCurtain];
+                  }
+                }];
+}
+
+// The game has stopped: once the screen is black, the library comes up.
+- (void)liftConsoleExitCurtain {
+  if (!console_exit_curtain_) {
+    // The game ended on its own: it fades to black first all the same.
+    [self beginConsoleExitCurtain];
+  }
+  if (console_exit_black_) {
+    [self revealFromConsoleExitCurtain];
+  } else {
+    console_exit_reveal_ = YES;
+  }
+}
+
+- (void)revealFromConsoleExitCurtain {
+  XeniaGameLaunchCurtain* curtain = [console_exit_curtain_ autorelease];
+  console_exit_curtain_ = nil;
+  console_exit_black_ = NO;
+  console_exit_reveal_ = NO;
+  [curtain liftAfter:0.15];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.3 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   [console_library_view_ playEntrance];
+                 });
+}
+
 - (void)refreshSignedInProfileUI {
+  [self refreshConsoleLibraryProfile];
   if (!self.appContext) {
     self.profileButton.enabled = NO;
     self.profileButton.alpha = 0.5;
@@ -12394,6 +14377,10 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
 
 - (void)openProfileTapped:(UIButton*)sender {
   if (!self.appContext) {
+    return;
+  }
+  if (XeniaConsoleThemeOn()) {
+    [self openConsoleProfiles];
     return;
   }
 
@@ -12639,32 +14626,11 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
   if (!console_prompt_view_) {
     console_prompt_view_ = [[XeniaConsolePromptView alloc] initWithFrame:self.view.bounds];
     console_prompt_view_.soundHandler = ^(XeniaPromptSound sound) {
-      xe::ui::ios::UISound ui_sound = xe::ui::ios::UISound::kInput;
-      switch (sound) {
-        case XeniaPromptSoundOpen:
-          ui_sound = xe::ui::ios::UISound::kOpen;
-          break;
-        case XeniaPromptSoundNavigate:
-          ui_sound = xe::ui::ios::UISound::kNavigate;
-          break;
-        case XeniaPromptSoundInput:
-          ui_sound = xe::ui::ios::UISound::kInput;
-          break;
-        case XeniaPromptSoundClose:
-          ui_sound = xe::ui::ios::UISound::kClose;
-          break;
-        case XeniaPromptSoundKeyboard:
-          ui_sound = xe::ui::ios::UISound::kKeyboard;
-          break;
-      }
-      xe::ui::ios::PlayUISound(ui_sound);
+      XeniaPlayPromptSound(sound);
     };
     [self.view addSubview:console_prompt_view_];
   }
-  std::string theme = cvars::ios_prompt_theme;
-  std::transform(theme.begin(), theme.end(), theme.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  console_prompt_view_.theme = theme == "light" ? XeniaPromptThemeLight : XeniaPromptThemeDark;
+  console_prompt_view_.theme = XeniaPromptThemeSetting();
   console_prompt_view_.shiftControl =
       XeniaPromptControlFromString(cvars::ios_prompt_shift_button, XeniaPromptControlLT);
   console_prompt_view_.capsControl =
@@ -12712,6 +14678,8 @@ static UIButton* XeniaTouchEditorButton(NSString* title, id target, SEL action) 
     [self hideInGameMenuOverlay];
   }
   [self consolePromptView];
+  // Over the Console theme's screens, which can ask for text.
+  [self.view bringSubviewToFront:console_prompt_view_];
   start();
 }
 
@@ -13041,6 +15009,1681 @@ static NSString* XeniaByteCountString(uint64_t bytes) {
   }];
 }
 
+// ---- Console theme screens (Settings > Interface > App Theme): profiles,
+// the profile manager, games and achievements, game patches and the XeniOS
+// Guide, which takes the in-game menu's place. Built on
+// XeniaConsoleScreenView: each page is made by a method here, and made again
+// from it (its reload) when something on it changes.
+
+- (XeniaConsoleScreenView*)consoleScreenView {
+  if (!console_screen_view_) {
+    console_screen_view_ = [[XeniaConsoleScreenView alloc] initWithFrame:self.view.bounds];
+    console_screen_view_.soundHandler = ^(XeniaPromptSound sound) {
+      XeniaPlayPromptSound(sound);
+    };
+    console_screen_view_.closeHandler = ^{
+      [self refreshSignedInProfileUI];
+    };
+    [self.view addSubview:console_screen_view_];
+  }
+  if (!console_screen_view_.active) {
+    console_screen_view_.theme = XeniaPromptThemeSetting();
+    // Sounds may have changed in the Files app since the last screen.
+    if (cvars::ios_prompt_sounds) {
+      xe::ui::ios::ReloadUISounds();
+    }
+  }
+  return console_screen_view_;
+}
+
+- (BOOL)consoleScreenActive {
+  return console_screen_view_ != nil && console_screen_view_.active;
+}
+
+- (xe::ui::IOSProfileService*)profileService {
+  return self.appContext ? self.appContext->profile_service() : nullptr;
+}
+
+// The running game's title ID; 0 in the library or when it isn't known.
+- (uint32_t)runningTitleID {
+  return self.gameRunning ? self.touchPadView.layoutTitleID : 0;
+}
+
+// The library's art and name for a title.
+- (UIImage*)libraryIconForTitleID:(uint32_t)title_id {
+  for (const IOSDiscoveredGame& game : discovered_games_) {
+    if (title_id && game.title_id == title_id && !game.icon_data.empty()) {
+      return XeniaImageFromBytes(game.icon_data);
+    }
+  }
+  return nil;
+}
+
+- (NSString*)libraryNameForTitleID:(uint32_t)title_id {
+  for (const IOSDiscoveredGame& game : discovered_games_) {
+    if (title_id && game.title_id == title_id && !game.title.empty()) {
+      return ToNSString(game.title);
+    }
+  }
+  return nil;
+}
+
+// The first signed-in profile (Player 1 first), 0 for none.
+- (uint64_t)signedInXUID {
+  if (!self.appContext) {
+    return 0;
+  }
+  uint64_t xuid = 0;
+  uint8_t slot = 0xFF;
+  for (const auto& profile : self.appContext->ListProfiles()) {
+    if (profile.signed_in && profile.signed_in_slot < slot) {
+      slot = profile.signed_in_slot;
+      xuid = profile.xuid;
+    }
+  }
+  return xuid;
+}
+
+// The profile with its gamerscore and picture, falling back to the list's
+// summary when the service can't load it.
+- (xe::ui::IOSProfileSummary)fullProfile:(const xe::ui::IOSProfileSummary&)profile {
+  xe::ui::IOSProfileSummary full;
+  xe::ui::IOSProfileService* service = [self profileService];
+  if (service && service->GetProfile(profile.xuid, &full)) {
+    return full;
+  }
+  return profile;
+}
+
+- (XeniaConsoleRow*)consoleRowForProfile:(const xe::ui::IOSProfileSummary&)profile {
+  NSString* gamertag = ToNSString(profile.gamertag) ?: @"Profile";
+  XeniaConsoleRow* row =
+      [XeniaConsoleRow rowWithTitle:gamertag
+                           subtitle:[NSString stringWithFormat:@"%u G · %@", profile.gamerscore,
+                                                               profile.live_enabled
+                                                                   ? @"Xbox Live"
+                                                                   : @"Offline"]];
+  row.image = XeniaImageFromBytes(profile.picture);
+  row.initials = XeniaProfileInitials(gamertag);
+  row.tileRGB = XeniaProfileTileRGB(profile.xuid);
+  if (profile.signed_in) {
+    row.detail = @"Signed in";
+    row.detailAccent = YES;
+    row.ringSlot = profile.signed_in_slot;
+  }
+  return row;
+}
+
+- (XeniaConsoleCard*)gamercardForProfile:(const xe::ui::IOSProfileSummary&)profile {
+  NSString* gamertag = ToNSString(profile.gamertag) ?: @"Profile";
+  XeniaConsoleCard* card = [[[XeniaConsoleCard alloc] init] autorelease];
+  card.image = XeniaImageFromBytes(profile.picture);
+  card.initials = XeniaProfileInitials(gamertag);
+  card.tileRGB = XeniaProfileTileRGB(profile.xuid);
+  card.title = gamertag;
+  card.subtitle = [NSString stringWithFormat:@"%u G · %u game%@ played", profile.gamerscore,
+                                             profile.games_played,
+                                             profile.games_played == 1 ? @"" : @"s"];
+  card.badge = profile.live_enabled ? @"Xbox Live" : nil;
+  NSString* status = profile.signed_in
+                         ? [NSString stringWithFormat:@"Signed in as Player %u.",
+                                                      unsigned(profile.signed_in_slot) + 1]
+                         : @"Not signed in.";
+  card.body = profile.live_enabled
+                  ? [status stringByAppendingString:@" Games see this profile signed in to "
+                                                    @"Xbox Live. XeniOS's Live is offline: "
+                                                    @"nothing connects to a server."]
+                  : status;
+  card.ringSlot = profile.signed_in ? profile.signed_in_slot : -1;
+  return card;
+}
+
+// A page whose rows each run their own block on A.
+static XeniaConsolePage* XeniaActionPage(NSArray<XeniaConsoleRow*>* rows,
+                                         NSArray* actions) {
+  XeniaConsolePage* page = [[[XeniaConsolePage alloc] init] autorelease];
+  page.rows = rows;
+  page.selectLabel = @"Select";
+  page.backLabel = @"Back";
+  NSArray* held = [[actions copy] autorelease];
+  page.onSelect = ^(NSInteger index) {
+    if (index >= 0 && index < NSInteger(held.count) && held[index] != [NSNull null]) {
+      void (^action)(void) = held[index];
+      action();
+    }
+  };
+  return page;
+}
+
+// ---- Profiles.
+
+- (void)openConsoleProfiles {
+  if (!self.appContext || self.presentedViewController || [self consolePromptActive]) {
+    return;
+  }
+  XeniaConsoleScreenView* screen = [self consoleScreenView];
+  if (screen.active) {
+    return;
+  }
+  [screen pushPage:[self consoleProfilesPageInGuide:NO]];
+}
+
+// The profiles: A signs in (or manages a signed-in one), X signs out, Start
+// or a long press manages. In the Guide, without Import.
+- (XeniaConsolePage*)consoleProfilesPageInGuide:(BOOL)in_guide {
+  std::vector<xe::ui::IOSProfileSummary> profiles;
+  if (self.appContext) {
+    for (const auto& profile : self.appContext->ListProfiles()) {
+      profiles.push_back([self fullProfile:profile]);
+    }
+  }
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  NSInteger focus = -1;
+  for (const auto& profile : profiles) {
+    if (profile.signed_in && focus < 0) {
+      focus = NSInteger(rows.count);
+    }
+    [rows addObject:[self consoleRowForProfile:profile]];
+  }
+  const NSInteger profile_count = NSInteger(profiles.size());
+  XeniaConsoleRow* create = [XeniaConsoleRow rowWithTitle:@"Create Profile"
+                                                 subtitle:@"Type a gamertag"];
+  create.initials = @"+";
+  create.tileRGB = 0x3A3F47;
+  [rows addObject:create];
+  if (!in_guide) {
+    XeniaConsoleRow* import =
+        [XeniaConsoleRow rowWithTitle:@"Import Profile"
+                             subtitle:@"A .xeniosprofile, or an Xbox 360 profile: its file, "
+                                      @"its folder or a zip"];
+    import.initials = @"↓";
+    import.tileRGB = 0x3A3F47;
+    [rows addObject:import];
+  }
+
+  XeniaConsolePage* page = [[[XeniaConsolePage alloc] init] autorelease];
+  page.title = @"Profiles";
+  page.subtitle = profiles.empty() ? @"Create a profile to save games and earn achievements"
+                                   : @"Sign in, or press Start to manage a profile";
+  page.rows = rows;
+  page.focus = std::max<NSInteger>(focus, 0);
+  page.selectLabel = @"Select";
+  page.xLabel = @"Sign Out";
+  page.startLabel = @"Manage";
+  page.backLabel = in_guide ? @"Close" : @"Back";
+  page.onSelect = ^(NSInteger index) {
+    if (index < profile_count) {
+      const auto& profile = profiles[size_t(index)];
+      if (profile.signed_in) {
+        [self pushConsoleManagerForXUID:profile.xuid];
+      } else {
+        [self consoleSignIn:profile.xuid gamertag:ToNSString(profile.gamertag)];
+      }
+    } else if (index == profile_count) {
+      [self consoleCreateProfile];
+    } else {
+      [self consoleImportProfile];
+    }
+  };
+  page.onX = ^(NSInteger index) {
+    if (index >= profile_count) {
+      return;
+    }
+    const auto& profile = profiles[size_t(index)];
+    if (!profile.signed_in) {
+      [console_screen_view_ showMessage:@"That profile isn't signed in."];
+      return;
+    }
+    [self consoleSignOut:profile.xuid gamertag:ToNSString(profile.gamertag)];
+  };
+  page.onStart = ^(NSInteger index) {
+    if (index < profile_count) {
+      [self pushConsoleManagerForXUID:profiles[size_t(index)].xuid];
+    }
+  };
+  page.reload = ^XeniaConsolePage* {
+    return [self consoleProfilesPageInGuide:in_guide];
+  };
+  return page;
+}
+
+- (void)consoleSignIn:(uint64_t)xuid gamertag:(NSString*)gamertag {
+  xe::ui::IOSProfileService* service = [self profileService];
+  const bool ok = service ? service->SignIn(xuid)
+                          : (self.appContext && self.appContext->SignInProfile(xuid));
+  [self refreshSignedInProfileUI];
+  [console_screen_view_ reloadTopPage];
+  [console_screen_view_
+      showMessage:ok ? [NSString stringWithFormat:@"Signed in as %@.", gamertag]
+                     : @"That profile couldn't be signed in. Four can be signed in at once."];
+}
+
+- (void)consoleSignOut:(uint64_t)xuid gamertag:(NSString*)gamertag {
+  xe::ui::IOSProfileService* service = [self profileService];
+  const bool ok = service && service->SignOut(xuid);
+  [self refreshSignedInProfileUI];
+  [console_screen_view_ reloadTopPage];
+  [console_screen_view_ showMessage:ok ? [NSString stringWithFormat:@"%@ signed out.", gamertag]
+                                       : @"That profile couldn't be signed out."];
+}
+
+- (void)consoleCreateProfile {
+  [self presentConsoleKeyboardWithTitle:@"Create Profile"
+                            description:@"Type a gamertag, 1 to 15 characters."
+                            defaultText:@""
+                              maxLength:15
+                             completion:^(BOOL cancelled, NSString* text) {
+                               if (cancelled || !self.appContext) {
+                                 return;
+                               }
+                               NSString* gamertag =
+                                   [text stringByTrimmingCharactersInSet:
+                                             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                               if (gamertag.length == 0) {
+                                 [console_screen_view_
+                                     showMessage:@"A gamertag needs at least one character."];
+                                 return;
+                               }
+                               const uint64_t xuid = self.appContext->CreateProfile(
+                                   std::string([gamertag UTF8String]));
+                               if (!xuid) {
+                                 [console_screen_view_
+                                     showMessage:@"That gamertag can't be used. Try letters, "
+                                                 @"numbers and spaces."];
+                                 return;
+                               }
+                               [self consoleSignIn:xuid gamertag:gamertag];
+                             }];
+}
+
+- (void)consoleImportProfile {
+  xe::ui::IOSProfileService* service = [self profileService];
+  if (!service) {
+    return;
+  }
+  UIDocumentPickerViewController* picker =
+      [[[UIDocumentPickerViewController alloc]
+          initForOpeningContentTypes:@[ UTTypeData, UTTypeFolder ]
+                              asCopy:YES] autorelease];
+  [picker_relay_ release];
+  picker_relay_ = [[XeniaPickerRelay alloc] init];
+  picker_relay_.onDocument = ^(NSURL* url) {
+    if (!url) {
+      return;
+    }
+    [console_screen_view_ showBusy:@"Importing profile…"];
+    NSURL* copied = [[url retain] autorelease];
+    // A turn of the run loop, so the spinner shows first.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      std::string message;
+      xe::ui::IOSProfileService* import_service = [self profileService];
+      const bool ok =
+          import_service && import_service->Import(std::string(copied.path.UTF8String), &message);
+      [[NSFileManager defaultManager] removeItemAtURL:copied error:nil];
+      [console_screen_view_ hideBusy];
+      [console_screen_view_ reloadTopPage];
+      [self refreshSignedInProfileUI];
+      NSString* text = message.empty() ? nil : ToNSString(message);
+      [console_screen_view_ showMessage:text ?: (ok ? @"Profile imported."
+                                                    : @"That file isn't a profile.")];
+    });
+  };
+  picker.delegate = picker_relay_;
+  picker.allowsMultipleSelection = NO;
+  [self presentViewController:picker animated:YES completion:nil];
+}
+
+// ---- The profile manager.
+
+- (void)pushConsoleManagerForXUID:(uint64_t)xuid {
+  XeniaConsolePage* page = [self consoleManagerPageForXUID:xuid];
+  if (page) {
+    [console_screen_view_ pushPage:page];
+  }
+}
+
+- (XeniaConsolePage*)consoleManagerPageForXUID:(uint64_t)xuid {
+  xe::ui::IOSProfileService* service = [self profileService];
+  xe::ui::IOSProfileSummary profile;
+  if (!service || !service->GetProfile(xuid, &profile)) {
+    return nil;
+  }
+  NSString* gamertag = ToNSString(profile.gamertag) ?: @"Profile";
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  NSMutableArray* actions = [NSMutableArray array];
+  auto add = [&](XeniaConsoleRow* row, void (^action)(void)) {
+    [rows addObject:row];
+    [actions addObject:[[action copy] autorelease]];
+  };
+
+  add([XeniaConsoleRow
+          rowWithTitle:@"Games and Achievements"
+              subtitle:[NSString stringWithFormat:@"%u game%@ played", profile.games_played,
+                                                  profile.games_played == 1 ? @"" : @"s"]],
+      ^{
+        [console_screen_view_ pushPage:[self consoleGamesPageForXUID:xuid]];
+      });
+  XeniaConsoleRow* live = [XeniaConsoleRow
+      rowWithTitle:@"Xbox Live"
+          subtitle:@"Games see a Live profile. Offline: nothing connects to a server."];
+  live.detail = profile.live_enabled ? @"On" : @"Off";
+  live.detailAccent = profile.live_enabled;
+  const bool live_enabled = profile.live_enabled;
+  add(live, ^{
+    xe::ui::IOSProfileService* s = [self profileService];
+    const bool ok = s && s->SetLiveEnabled(xuid, !live_enabled);
+    [console_screen_view_ reloadTopPage];
+    [console_screen_view_
+        showMessage:!ok ? @"The setting couldn't be saved."
+                        : (live_enabled ? @"Xbox Live off for this profile."
+                                        : @"Xbox Live on. Games see this profile online.")];
+  });
+  const bool signed_in = profile.signed_in;
+  add([XeniaConsoleRow rowWithTitle:signed_in ? @"Sign Out" : @"Sign In"
+                           subtitle:signed_in
+                                        ? [NSString stringWithFormat:@"Signed in as Player %u",
+                                                                     unsigned(profile.signed_in_slot) + 1]
+                                        : @"Into the first free player slot"],
+      ^{
+        if (signed_in) {
+          [self consoleSignOut:xuid gamertag:gamertag];
+        } else {
+          [self consoleSignIn:xuid gamertag:gamertag];
+        }
+      });
+  add([XeniaConsoleRow rowWithTitle:@"Change Gamertag" subtitle:gamertag], ^{
+    [self presentConsoleKeyboardWithTitle:@"Change Gamertag"
+                              description:@"Type a gamertag, 1 to 15 characters."
+                              defaultText:gamertag
+                                maxLength:15
+                               completion:^(BOOL cancelled, NSString* text) {
+                                 if (cancelled) {
+                                   return;
+                                 }
+                                 NSString* trimmed = [text
+                                     stringByTrimmingCharactersInSet:
+                                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                                 xe::ui::IOSProfileService* s = [self profileService];
+                                 const bool ok = trimmed.length && s &&
+                                                 s->Rename(xuid, std::string(trimmed.UTF8String));
+                                 [self refreshSignedInProfileUI];
+                                 [console_screen_view_ reloadTopPage];
+                                 [console_screen_view_
+                                     showMessage:ok ? [NSString stringWithFormat:@"Now %@.", trimmed]
+                                                    : @"That gamertag can't be used."];
+                               }];
+  });
+  add([XeniaConsoleRow rowWithTitle:@"Change Gamer Picture"
+                           subtitle:@"From Photos or a game's art"],
+      ^{
+        [console_screen_view_ pushPage:[self consolePicturePageForXUID:xuid]];
+      });
+  add([XeniaConsoleRow rowWithTitle:@"Achievement Manager"
+                           subtitle:@"Debugging tool: unlock, lock or remove; changes gamerscore"],
+      ^{
+        [self openConsoleAchievementManagerForXUID:xuid];
+      });
+  add([XeniaConsoleRow rowWithTitle:@"Export Profile"
+                           subtitle:@"A .xeniosprofile, to keep or use on another device"],
+      ^{
+        [self consoleExportProfile:xuid gamertag:gamertag];
+      });
+  XeniaConsoleRow* remove = [XeniaConsoleRow rowWithTitle:@"Delete Profile"
+                                                 subtitle:@"Its saves and achievements too"];
+  add(remove, ^{
+    [self presentConsoleMessageBoxWithTitle:@"Delete Profile?"
+                                       text:[NSString stringWithFormat:
+                                                          @"%@ and everything saved on it will "
+                                                          @"be deleted. Export it first to keep "
+                                                          @"a copy.",
+                                                          gamertag]
+                                    buttons:@[ @"Delete", @"Cancel" ]
+                              defaultButton:1
+                                       icon:2
+                                 completion:^(uint32_t selected) {
+                                   if (selected != 0) {
+                                     return;
+                                   }
+                                   xe::ui::IOSProfileService* s = [self profileService];
+                                   const bool ok = s && s->Delete(xuid);
+                                   [self refreshSignedInProfileUI];
+                                   if (ok) {
+                                     [console_screen_view_ popPage];
+                                   }
+                                   [console_screen_view_
+                                       showMessage:ok ? [NSString stringWithFormat:@"%@ deleted.",
+                                                                                   gamertag]
+                                                      : @"The profile couldn't be deleted."];
+                                 }];
+  });
+
+  XeniaConsolePage* page = XeniaActionPage(rows, actions);
+  page.title = gamertag;
+  page.subtitle = @"Manage profile";
+  page.card = [self gamercardForProfile:profile];
+  page.reload = ^XeniaConsolePage* {
+    return [self consoleManagerPageForXUID:xuid];
+  };
+  return page;
+}
+
+- (void)consoleExportProfile:(uint64_t)xuid gamertag:(NSString*)gamertag {
+  xe::ui::IOSProfileService* service = [self profileService];
+  if (!service) {
+    return;
+  }
+  NSString* name = [[gamertag componentsSeparatedByCharactersInSet:
+                                  [[NSCharacterSet alphanumericCharacterSet] invertedSet]]
+      componentsJoinedByString:@"_"];
+  NSString* path = [NSTemporaryDirectory()
+      stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.xeniosprofile",
+                                                                name.length ? name : @"Profile"]];
+  [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+  [console_screen_view_ showBusy:@"Exporting profile…"];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    std::string message;
+    xe::ui::IOSProfileService* s = [self profileService];
+    const bool ok = s && s->Export(xuid, std::string(path.UTF8String), &message);
+    [console_screen_view_ hideBusy];
+    if (!ok) {
+      [console_screen_view_ showMessage:message.empty() ? @"The profile couldn't be exported."
+                                                        : ToNSString(message)];
+      return;
+    }
+    UIActivityViewController* share = [[[UIActivityViewController alloc]
+        initWithActivityItems:@[ [NSURL fileURLWithPath:path] ]
+        applicationActivities:nil] autorelease];
+    UIPopoverPresentationController* popover = share.popoverPresentationController;
+    if (popover) {
+      popover.sourceView = self.view;
+      popover.sourceRect =
+          CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+      popover.permittedArrowDirections = 0;
+    }
+    [self presentViewController:share animated:YES completion:nil];
+  });
+}
+
+// The gamer picture: Photos, or the art of a game the profile played or the
+// library has.
+- (XeniaConsolePage*)consolePicturePageForXUID:(uint64_t)xuid {
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  NSMutableArray* actions = [NSMutableArray array];
+  auto set_picture = ^(UIImage* image) {
+    xe::ui::IOSProfileService* s = [self profileService];
+    const bool ok = image && s &&
+                    s->SetGamerPicture(xuid, XeniaSquarePNG(image, 64), XeniaSquarePNG(image, 32));
+    [self refreshSignedInProfileUI];
+    if (ok) {
+      [console_screen_view_ popPage];
+    }
+    [console_screen_view_ showMessage:ok ? @"Gamer picture changed."
+                                         : @"The picture couldn't be saved."];
+  };
+  void (^apply)(UIImage*) = [[set_picture copy] autorelease];
+
+  XeniaConsoleRow* photos = [XeniaConsoleRow rowWithTitle:@"Choose from Photos"
+                                                 subtitle:@"Cropped to a square"];
+  photos.initials = @"◎";
+  photos.tileRGB = 0x3A3F47;
+  [rows addObject:photos];
+  [actions addObject:[[^{
+    PHPickerConfiguration* configuration = [[[PHPickerConfiguration alloc] init] autorelease];
+    configuration.selectionLimit = 1;
+    configuration.filter = [PHPickerFilter imagesFilter];
+    PHPickerViewController* picker =
+        [[[PHPickerViewController alloc] initWithConfiguration:configuration] autorelease];
+    [picker_relay_ release];
+    picker_relay_ = [[XeniaPickerRelay alloc] init];
+    picker_relay_.onImage = ^(UIImage* image) {
+      if (image) {
+        apply(image);
+      }
+    };
+    picker.delegate = picker_relay_;
+    [self presentViewController:picker animated:YES completion:nil];
+  } copy] autorelease]];
+
+  std::vector<uint32_t> seen;
+  auto add_art = [&](uint32_t title_id, NSString* name, UIImage* image) {
+    if (!image || std::find(seen.begin(), seen.end(), title_id) != seen.end()) {
+      return;
+    }
+    seen.push_back(title_id);
+    XeniaConsoleRow* row = [XeniaConsoleRow rowWithTitle:name ?: @"Game" subtitle:nil];
+    row.image = image;
+    [rows addObject:row];
+    UIImage* held = image;
+    [actions addObject:[[^{
+      apply(held);
+    } copy] autorelease]];
+  };
+  if (xe::ui::IOSProfileService* service = [self profileService]) {
+    for (const auto& game : service->ListGames(xuid)) {
+      UIImage* image = XeniaImageFromBytes(game.icon) ?: [self libraryIconForTitleID:game.title_id];
+      add_art(game.title_id, ToNSString(game.name), image);
+    }
+  }
+  for (const IOSDiscoveredGame& game : discovered_games_) {
+    if (game.title_id && !game.icon_data.empty()) {
+      add_art(game.title_id, ToNSString(game.title), XeniaImageFromBytes(game.icon_data));
+    }
+  }
+
+  XeniaConsolePage* page = XeniaActionPage(rows, actions);
+  page.title = @"Gamer Picture";
+  page.subtitle = @"Choose a picture";
+  return page;
+}
+
+// ---- Games and achievements.
+
+- (XeniaConsoleCard*)consoleCardForGame:(const xe::ui::IOSPlayedGame&)game {
+  XeniaConsoleCard* card = [[[XeniaConsoleCard alloc] init] autorelease];
+  NSString* name = ToNSString(game.name);
+  if (!name.length) {
+    name = [self libraryNameForTitleID:game.title_id]
+               ?: [NSString stringWithFormat:@"%08X", game.title_id];
+  }
+  card.image = XeniaImageFromBytes(game.icon) ?: [self libraryIconForTitleID:game.title_id];
+  card.initials = card.image ? nil : XeniaProfileInitials(name);
+  card.tileRGB = XeniaProfileTileRGB(game.title_id);
+  card.title = name;
+  card.subtitle = [NSString stringWithFormat:@"%u of %u G", game.gamerscore_earned,
+                                             game.gamerscore_total];
+  NSString* played = XeniaFiletimeDateString(game.last_played);
+  card.body = [NSString
+      stringWithFormat:@"%u of %u achievements unlocked.%@", game.achievements_unlocked,
+                       game.achievements_total,
+                       played ? [NSString stringWithFormat:@" Last played %@.", played] : @""];
+  return card;
+}
+
+- (XeniaConsolePage*)consoleGamesPageForXUID:(uint64_t)xuid {
+  xe::ui::IOSProfileService* service = [self profileService];
+  std::vector<xe::ui::IOSPlayedGame> games;
+  if (service) {
+    games = service->ListGames(xuid);
+  }
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  NSMutableArray<XeniaConsoleCard*>* cards = [NSMutableArray array];
+  for (const auto& game : games) {
+    XeniaConsoleCard* card = [self consoleCardForGame:game];
+    [cards addObject:card];
+    XeniaConsoleRow* row = [XeniaConsoleRow
+        rowWithTitle:card.title
+            subtitle:[NSString stringWithFormat:@"%u of %u achievements · %u G",
+                                                game.achievements_unlocked,
+                                                game.achievements_total, game.gamerscore_earned]];
+    row.image = card.image;
+    row.initials = card.initials;
+    row.tileRGB = card.tileRGB;
+    row.progress = game.achievements_total
+                       ? CGFloat(game.achievements_unlocked) / CGFloat(game.achievements_total)
+                       : 0;
+    [rows addObject:row];
+  }
+  XeniaConsolePage* page = [[[XeniaConsolePage alloc] init] autorelease];
+  page.title = @"Games";
+  page.subtitle = @"Most recently played first";
+  page.rows = rows;
+  page.emptyText = @"No games played on this profile yet.";
+  page.card = cards.firstObject ?: [[[XeniaConsoleCard alloc] init] autorelease];
+  page.selectLabel = @"Achievements";
+  page.backLabel = @"Back";
+  NSArray* held_cards = [[cards copy] autorelease];
+  page.onFocus = ^(NSInteger index) {
+    if (index >= 0 && index < NSInteger(held_cards.count)) {
+      [console_screen_view_ setCard:held_cards[index]];
+    }
+  };
+  page.onSelect = ^(NSInteger index) {
+    if (index < 0 || index >= NSInteger(games.size())) {
+      return;
+    }
+    XeniaConsoleCard* card = held_cards[index];
+    [console_screen_view_ pushPage:[self consoleAchievementsPageForXUID:xuid
+                                                                titleID:games[size_t(index)].title_id
+                                                                   name:card.title
+                                                                    tab:0]];
+  };
+  page.reload = ^XeniaConsolePage* {
+    return [self consoleGamesPageForXUID:xuid];
+  };
+  return page;
+}
+
+- (XeniaConsoleCard*)consoleCardForAchievement:(const xe::ui::IOSAchievement&)achievement {
+  XeniaConsoleCard* card = [[[XeniaConsoleCard alloc] init] autorelease];
+  const bool hidden = achievement.secret && !achievement.unlocked;
+  card.image = hidden ? nil : XeniaImageFromBytes(achievement.icon);
+  card.initials = card.image ? nil : @"?";
+  card.tileRGB = 0x3A3F47;
+  card.title = hidden ? @"Secret Achievement" : ToNSString(achievement.name);
+  card.badge = [NSString stringWithFormat:@"%u G", achievement.gamerscore];
+  NSString* date = XeniaFiletimeDateString(achievement.unlock_time);
+  card.subtitle = achievement.unlocked
+                      ? (date ? [NSString stringWithFormat:@"Unlocked %@", date] : @"Unlocked")
+                      : @"Locked";
+  card.body = hidden ? @"Keep playing to find out." : ToNSString(achievement.description);
+  return card;
+}
+
+// A game's achievements for a profile; LB and RB switch All, Unlocked and
+// Locked.
+- (XeniaConsolePage*)consoleAchievementsPageForXUID:(uint64_t)xuid
+                                            titleID:(uint32_t)title_id
+                                               name:(NSString*)name
+                                                tab:(NSInteger)tab {
+  xe::ui::IOSProfileService* service = [self profileService];
+  std::vector<xe::ui::IOSAchievement> all;
+  if (service) {
+    all = service->ListAchievements(xuid, title_id);
+  }
+  uint32_t unlocked = 0, earned = 0, total = 0;
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  NSMutableArray<XeniaConsoleCard*>* cards = [NSMutableArray array];
+  for (const auto& achievement : all) {
+    total += achievement.gamerscore;
+    if (achievement.unlocked) {
+      ++unlocked;
+      earned += achievement.gamerscore;
+    }
+    if ((tab == 1 && !achievement.unlocked) || (tab == 2 && achievement.unlocked)) {
+      continue;
+    }
+    XeniaConsoleCard* card = [self consoleCardForAchievement:achievement];
+    [cards addObject:card];
+    XeniaConsoleRow* row = [XeniaConsoleRow rowWithTitle:card.title subtitle:card.body];
+    row.image = card.image;
+    row.initials = card.initials;
+    row.tileRGB = card.tileRGB;
+    row.detail = card.badge;
+    row.detailAccent = achievement.unlocked;
+    row.dimmed = !achievement.unlocked;
+    [rows addObject:row];
+  }
+  XeniaConsolePage* page = [[[XeniaConsolePage alloc] init] autorelease];
+  page.title = name.length ? name : @"Achievements";
+  page.subtitle = [NSString stringWithFormat:@"%u of %zu unlocked · %u of %u G", unlocked,
+                                             all.size(), earned, total];
+  page.tabs = @[ @"All", @"Unlocked", @"Locked" ];
+  page.tab = tab;
+  page.rows = rows;
+  page.emptyText = all.empty() ? @"This game has no achievements recorded on this profile yet."
+                               : (tab == 1 ? @"None unlocked yet." : @"All unlocked.");
+  page.card = cards.firstObject ?: [[[XeniaConsoleCard alloc] init] autorelease];
+  page.backLabel = @"Back";
+  NSArray* held_cards = [[cards copy] autorelease];
+  page.onFocus = ^(NSInteger index) {
+    if (index >= 0 && index < NSInteger(held_cards.count)) {
+      [console_screen_view_ setCard:held_cards[index]];
+    }
+  };
+  NSString* held_name = [[name copy] autorelease];
+  page.onTab = ^(NSInteger next) {
+    [console_screen_view_ replaceTopPage:[self consoleAchievementsPageForXUID:xuid
+                                                                       titleID:title_id
+                                                                          name:held_name
+                                                                           tab:next]];
+  };
+  page.reload = ^XeniaConsolePage* {
+    return [self consoleAchievementsPageForXUID:xuid titleID:title_id name:held_name tab:tab];
+  };
+  return page;
+}
+
+// ---- Game patches.
+
+- (void)openConsolePatchesForTitleID:(uint32_t)title_id name:(NSString*)name {
+  if (!title_id || self.presentedViewController || [self consolePromptActive]) {
+    return;
+  }
+  // Over the screen shown, or opening it.
+  [[self consoleScreenView] pushPage:[self consolePatchesPageForTitleID:title_id name:name]];
+}
+
+// A game's patches: A switches one on or off. The first row downloads the
+// latest patch database.
+- (XeniaConsolePage*)consolePatchesPageForTitleID:(uint32_t)title_id name:(NSString*)name {
+  xe::ui::IOSPatchService* service = self.appContext ? self.appContext->patch_service() : nullptr;
+  std::vector<xe::ui::IOSPatchFile> files;
+  if (service) {
+    files = service->ListPatches(title_id);
+  }
+  NSString* game_name = name.length ? name : ([self libraryNameForTitleID:title_id]
+                                                  ?: [NSString stringWithFormat:@"%08X", title_id]);
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  NSMutableArray<XeniaConsoleCard*>* cards = [NSMutableArray array];
+  // Each row's file and patch; (-1, -1) for the download row and headers.
+  std::vector<std::pair<int, int>> targets;
+  auto add = [&](XeniaConsoleRow* row, XeniaConsoleCard* card, int file, int patch) {
+    [rows addObject:row];
+    [cards addObject:card ?: [[[XeniaConsoleCard alloc] init] autorelease]];
+    targets.emplace_back(file, patch);
+  };
+
+  NSString* database = service ? ToNSString(service->DatabaseDescription()) : nil;
+  XeniaConsoleRow* update = [XeniaConsoleRow rowWithTitle:@"Update Patch Database"
+                                                 subtitle:database ?: @"Download the latest"];
+  update.initials = @"↻";
+  update.tileRGB = 0x3A3F47;
+  XeniaConsoleCard* update_card = [[[XeniaConsoleCard alloc] init] autorelease];
+  update_card.title = @"Patch Database";
+  update_card.subtitle = database;
+  update_card.body = @"Downloads the latest community game patches from GitHub "
+                     @"(xenia-canary/game-patches). Your switches are kept.";
+  add(update, update_card, -1, -1);
+
+  const bool running = self.gameRunning && [self runningTitleID] == title_id;
+  for (size_t f = 0; f < files.size(); ++f) {
+    const auto& file = files[f];
+    if (files.size() > 1) {
+      add([XeniaConsoleRow headerWithTitle:ToNSString(file.name)], nil, -1, -1);
+    }
+    for (size_t i = 0; i < file.patches.size(); ++i) {
+      const auto& patch = file.patches[i];
+      NSString* patch_name = ToNSString(patch.name) ?: @"Patch";
+      NSString* description = patch.description.empty() ? nil : ToNSString(patch.description);
+      NSString* author = patch.author.empty() ? nil : ToNSString(patch.author);
+      XeniaConsoleRow* row = [XeniaConsoleRow
+          rowWithTitle:patch_name
+              subtitle:description ?: (author ? [NSString stringWithFormat:@"By %@", author]
+                                              : nil)];
+      row.detail = patch.enabled ? @"On" : @"Off";
+      row.detailAccent = patch.enabled;
+      XeniaConsoleCard* card = [[[XeniaConsoleCard alloc] init] autorelease];
+      card.title = patch_name;
+      card.subtitle = author ? [NSString stringWithFormat:@"By %@", author] : nil;
+      card.badge = patch.enabled ? @"On" : nil;
+      card.body = [NSString
+          stringWithFormat:@"%@%@", description ? [description stringByAppendingString:@"\n\n"] : @"",
+                           running ? @"Changes apply the next time the game starts."
+                                   : @"Applies when the game starts."];
+      add(row, card, int(f), int(i));
+    }
+  }
+
+  XeniaConsolePage* page = [[[XeniaConsolePage alloc] init] autorelease];
+  page.title = @"Game Patches";
+  page.subtitle = game_name;
+  page.rows = rows;
+  page.card = cards.firstObject;
+  page.selectLabel = @"Select";
+  page.backLabel = @"Back";
+  NSArray* held_cards = [[cards copy] autorelease];
+  page.onFocus = ^(NSInteger index) {
+    if (index >= 0 && index < NSInteger(held_cards.count)) {
+      [console_screen_view_ setCard:held_cards[index]];
+    }
+  };
+  NSString* held_name = [[game_name copy] autorelease];
+  page.onSelect = ^(NSInteger index) {
+    if (index < 0 || index >= NSInteger(targets.size())) {
+      return;
+    }
+    if (index == 0) {
+      [self consoleUpdatePatchDatabase];
+      return;
+    }
+    const auto target = targets[size_t(index)];
+    if (target.first < 0) {
+      return;
+    }
+    xe::ui::IOSPatchService* s = self.appContext ? self.appContext->patch_service() : nullptr;
+    const auto& file = files[size_t(target.first)];
+    const bool enable = !file.patches[size_t(target.second)].enabled;
+    const bool ok = s && s->SetPatchEnabled(title_id, file.filename, size_t(target.second), enable);
+    [console_screen_view_ reloadTopPage];
+    if (!ok) {
+      [console_screen_view_ showMessage:@"The switch couldn't be saved."];
+    } else if (running) {
+      [console_screen_view_ showMessage:@"Saved. It applies the next time the game starts."];
+    }
+  };
+  page.reload = ^XeniaConsolePage* {
+    return [self consolePatchesPageForTitleID:title_id name:held_name];
+  };
+  return page;
+}
+
+// Downloads the game-patches repository's archive and installs its patches
+// as the patch database.
+- (void)consoleUpdatePatchDatabase {
+  if (!self.appContext || !self.appContext->patch_service()) {
+    return;
+  }
+  [console_screen_view_ showBusy:@"Downloading game patches…"];
+  NSURL* url = [NSURL
+      URLWithString:@"https://github.com/xenia-canary/game-patches/archive/refs/heads/main.zip"];
+  NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:url];
+  request.timeoutInterval = 45;
+  NSURLSessionDataTask* task = [[NSURLSession sharedSession]
+      dataTaskWithRequest:request
+        completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
+          const NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+                                       ? ((NSHTTPURLResponse*)response).statusCode
+                                       : 0;
+          NSString* failure = nil;
+          if (error) {
+            failure = [NSString stringWithFormat:@"The download failed: %@",
+                                                 error.localizedDescription];
+          } else if (status != 200 || !data.length) {
+            failure = [NSString stringWithFormat:@"The download failed (HTTP %ld).", long(status)];
+          }
+          [failure retain];
+          [data retain];
+          // Installed on the main thread, where the patch database is used.
+          dispatch_async(dispatch_get_main_queue(), ^{
+            NSString* text = failure;
+            if (!failure) {
+              const uint8_t* bytes = static_cast<const uint8_t*>(data.bytes);
+              const std::vector<uint8_t> zip(bytes, bytes + data.length);
+              std::string message;
+              xe::ui::IOSPatchService* service =
+                  self.appContext ? self.appContext->patch_service() : nullptr;
+              const size_t count = service ? service->InstallPatchDatabase(zip, &message) : 0;
+              text = count ? [NSString stringWithFormat:@"Patches updated: %@",
+                                                        ToNSString(message)]
+                           : (message.empty() ? @"The download had no patches."
+                                              : ToNSString(message));
+            }
+            XELOGI("iOS: Patch database update: {}", text.UTF8String);
+            [console_screen_view_ hideBusy];
+            [console_screen_view_ reloadTopPage];
+            [console_screen_view_ showMessage:text];
+            [failure release];
+            [data release];
+          });
+        }];
+  [task resume];
+}
+
+// ---- The XeniOS Guide: the in-game menu in the Console theme, with tabs.
+
+- (void)openConsoleGuide {
+  if (!self.gameRunning || !self.launcherOverlay.hidden || self.presentedViewController ||
+      self.touchPadView.editing || [self consolePromptActive]) {
+    return;
+  }
+  XeniaConsoleScreenView* screen = [self consoleScreenView];
+  if (screen.active) {
+    [screen dismissWithCompletion:nil];
+    return;
+  }
+  [screen pushPage:[self consoleGuidePageForTab:0]];
+}
+
+// Closes the Guide, then runs `then`.
+- (void)closeConsoleScreenThen:(void (^)(void))then {
+  void (^after)(void) = [[then copy] autorelease];
+  if (!console_screen_view_) {
+    if (after) {
+      after();
+    }
+    return;
+  }
+  [console_screen_view_ dismissWithCompletion:after];
+}
+
+- (XeniaConsolePage*)consoleGuidePageForTab:(NSInteger)tab {
+  XeniaConsolePage* page = nil;
+  switch (tab) {
+    case 1:
+      page = [self consoleProfilesPageInGuide:YES];
+      break;
+    case 2:
+      page = [self consoleGuideLibraryPage];
+      break;
+    case 3:
+      page = [self consoleGuideSettingsPage];
+      break;
+    default:
+      tab = 0;
+      page = [self consoleGuideGamePage];
+      break;
+  }
+  page.title = @"XeniOS Guide";
+  page.tabs = @[ @"Game", @"Profiles", @"Library", @"Settings" ];
+  page.tab = tab;
+  page.backLabel = @"Close";
+  page.onTab = ^(NSInteger next) {
+    [console_screen_view_ replaceTopPage:[self consoleGuidePageForTab:next]];
+  };
+  page.reload = ^XeniaConsolePage* {
+    return [self consoleGuidePageForTab:tab];
+  };
+  return page;
+}
+
+- (XeniaConsolePage*)consoleGuideGamePage {
+  const uint32_t title_id = [self runningTitleID];
+  NSString* game_name = [self libraryNameForTitleID:title_id] ?: @"Game";
+  const uint64_t xuid = [self signedInXUID];
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  NSMutableArray* actions = [NSMutableArray array];
+  auto add = [&](NSString* title, NSString* subtitle, void (^action)(void)) {
+    [rows addObject:[XeniaConsoleRow rowWithTitle:title subtitle:subtitle]];
+    [actions addObject:[[action copy] autorelease]];
+  };
+
+  add(@"Resume Game", nil, ^{
+    [self closeConsoleScreenThen:nil];
+  });
+  NSString* achievements_subtitle = @"Sign in to see them";
+  if (xuid && title_id) {
+    if (xe::ui::IOSProfileService* service = [self profileService]) {
+      for (const auto& game : service->ListGames(xuid)) {
+        if (game.title_id == title_id) {
+          achievements_subtitle =
+              [NSString stringWithFormat:@"%u of %u unlocked", game.achievements_unlocked,
+                                         game.achievements_total];
+          break;
+        }
+      }
+    }
+  }
+  add(@"Achievements", achievements_subtitle, ^{
+    if (!xuid) {
+      [console_screen_view_ showMessage:@"Sign in to a profile to see achievements."];
+      return;
+    }
+    if (!title_id) {
+      [console_screen_view_ showMessage:@"This game's achievements aren't known."];
+      return;
+    }
+    [console_screen_view_ pushPage:[self consoleAchievementsPageForXUID:xuid
+                                                                titleID:title_id
+                                                                   name:game_name
+                                                                    tab:0]];
+  });
+  add(@"Game Patches", @"Switch this game's patches on or off", ^{
+    if (!title_id) {
+      [console_screen_view_ showMessage:@"This game's patches aren't known."];
+      return;
+    }
+    [console_screen_view_ pushPage:[self consolePatchesPageForTitleID:title_id name:game_name]];
+  });
+  add(@"Edit Touch Controls", @"Move, size and hide the on-screen controls", ^{
+    [self closeConsoleScreenThen:^{
+      [self inGameEditControlsTapped:nil];
+    }];
+  });
+  add(@"Game Settings", @"Settings for this game only", ^{
+    [self closeConsoleScreenThen:^{
+      for (size_t i = 0; i < discovered_games_.size(); ++i) {
+        if (title_id && discovered_games_[i].title_id == title_id) {
+          [self presentGameSettingsForIndex:i];
+          return;
+        }
+      }
+      [self openSettingsTapped:nil];
+    }];
+  });
+  add(@"Live Log", @"The emulator's log as it's written", ^{
+    [self closeConsoleScreenThen:^{
+      [self inGameLiveLogTapped:nil];
+    }];
+  });
+  add(@"Exit to Library", @"Unsaved progress is lost", ^{
+    [self closeConsoleScreenThen:^{
+      [self exitGameTapped:nil];
+    }];
+  });
+
+  XeniaConsolePage* page = XeniaActionPage(rows, actions);
+  page.subtitle = game_name;
+  XeniaConsoleCard* card = [[[XeniaConsoleCard alloc] init] autorelease];
+  card.image = [self libraryIconForTitleID:title_id];
+  card.initials = card.image ? nil : XeniaProfileInitials(game_name);
+  card.tileRGB = XeniaProfileTileRGB(title_id);
+  card.title = game_name;
+  card.subtitle = title_id ? [NSString stringWithFormat:@"Title ID %08X", title_id] : nil;
+  card.body = @"The game is paused while the Guide is open.";
+  page.card = card;
+  return page;
+}
+
+// Recently played on the signed-in profile, and the patch database.
+- (XeniaConsolePage*)consoleGuideLibraryPage {
+  const uint64_t xuid = [self signedInXUID];
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  NSMutableArray* actions = [NSMutableArray array];
+  xe::ui::IOSPatchService* patches = self.appContext ? self.appContext->patch_service() : nullptr;
+  NSString* database = patches ? ToNSString(patches->DatabaseDescription()) : nil;
+  XeniaConsoleRow* update = [XeniaConsoleRow rowWithTitle:@"Update Patch Database"
+                                                 subtitle:database ?: @"Download the latest"];
+  update.initials = @"↻";
+  update.tileRGB = 0x3A3F47;
+  [rows addObject:update];
+  [actions addObject:[[^{
+    [self consoleUpdatePatchDatabase];
+  } copy] autorelease]];
+
+  [rows addObject:[XeniaConsoleRow headerWithTitle:@"Recently Played"]];
+  [actions addObject:[NSNull null]];
+  if (xe::ui::IOSProfileService* service = xuid ? [self profileService] : nullptr) {
+    const auto games = service->ListGames(xuid);
+    for (size_t i = 0; i < games.size() && i < 12; ++i) {
+      XeniaConsoleCard* card = [self consoleCardForGame:games[i]];
+      XeniaConsoleRow* row = [XeniaConsoleRow rowWithTitle:card.title subtitle:card.subtitle];
+      row.image = card.image;
+      row.initials = card.initials;
+      row.tileRGB = card.tileRGB;
+      row.progress = games[i].achievements_total
+                         ? CGFloat(games[i].achievements_unlocked) /
+                               CGFloat(games[i].achievements_total)
+                         : 0;
+      [rows addObject:row];
+      const uint32_t title_id = games[i].title_id;
+      NSString* name = card.title;
+      [actions addObject:[[^{
+        [console_screen_view_ pushPage:[self consoleAchievementsPageForXUID:xuid
+                                                                    titleID:title_id
+                                                                       name:name
+                                                                        tab:0]];
+      } copy] autorelease]];
+    }
+  }
+  if (rows.count == 2) {
+    [rows addObject:[XeniaConsoleRow
+                        rowWithTitle:xuid ? @"No games played yet" : @"No profile signed in"
+                            subtitle:xuid ? nil : @"Sign in on the Profiles tab"]];
+    [actions addObject:[NSNull null]];
+  }
+  XeniaConsolePage* page = XeniaActionPage(rows, actions);
+  page.subtitle = @"Your games";
+  return page;
+}
+
+- (XeniaConsolePage*)consoleGuideSettingsPage {
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  NSMutableArray* actions = [NSMutableArray array];
+  auto add = [&](NSString* title, NSString* subtitle, NSString* detail, void (^action)(void)) {
+    XeniaConsoleRow* row = [XeniaConsoleRow rowWithTitle:title subtitle:subtitle];
+    row.detail = detail;
+    row.detailAccent = [detail isEqualToString:@"On"];
+    [rows addObject:row];
+    [actions addObject:[[action copy] autorelease]];
+  };
+  auto toggle = ^(const char* key, bool value) {
+    SetConfigVarBool(key, value);
+    config::SaveConfig();
+    [console_screen_view_ reloadTopPage];
+  };
+  void (^set_bool)(const char*, bool) = [[toggle copy] autorelease];
+
+  add(@"Settings", @"Every XeniOS setting", nil, ^{
+    [self closeConsoleScreenThen:^{
+      [self openSettingsTapped:nil];
+    }];
+  });
+  const bool light = XeniaPromptThemeSetting() == XeniaPromptThemeLight;
+  add(@"Theme", @"The Guide's and the prompts' look", light ? @"Light" : @"Dark", ^{
+    SetConfigVarString("ios_prompt_theme", light ? "dark" : "light");
+    config::SaveConfig();
+    console_screen_view_.theme = XeniaPromptThemeSetting();
+    [console_screen_view_ reloadTopPage];
+  });
+  const bool prompts = cvars::ios_console_prompts;
+  add(@"Xbox-Style Prompts", @"A game's sign-in, keyboard and message prompts",
+      prompts ? @"On" : @"Off", ^{
+        set_bool("ios_console_prompts", !prompts);
+      });
+  const bool sounds = cvars::ios_prompt_sounds;
+  add(@"UI Sounds", @"In the Guide and the prompts", sounds ? @"On" : @"Off", ^{
+    set_bool("ios_prompt_sounds", !sounds);
+  });
+  const bool popups = cvars::show_achievement_notification;
+  add(@"Achievement Pop-Up", @"When an achievement unlocks", popups ? @"On" : @"Off", ^{
+    set_bool("show_achievement_notification", !popups);
+  });
+  const bool tap = cvars::ios_tap_to_open_menu;
+  add(@"Tap To Open Guide", @"Tapping the game away from its controls", tap ? @"On" : @"Off", ^{
+    set_bool("ios_tap_to_open_menu", !tap);
+  });
+  add(@"Use Native Theme", @"Back to the iOS menus and screens", nil, ^{
+    SetConfigVarString("ios_app_theme", "native");
+    config::SaveConfig();
+    [self closeConsoleScreenThen:nil];
+  });
+
+  XeniaConsolePage* page = XeniaActionPage(rows, actions);
+  page.subtitle = @"Quick settings";
+  return page;
+}
+
+// ---- Console theme library: drawn over the native launcher while the
+// Console theme is on (Cards carousel or Shelf); Native shows the launcher
+// as it always was.
+
+static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
+  return ToLowerAsciiCopy(cvars::ios_library_layout) == "shelf" ? XeniaConsoleLibraryLayoutShelf
+                                                                : XeniaConsoleLibraryLayoutCards;
+}
+
+// Adds or removes the library to match the theme, and keeps its look,
+// background and status line current. Run on every controller poll.
+- (void)syncConsoleLibrary {
+  if (!XeniaConsoleThemeOn() || !self.launcherOverlay) {
+    if (console_library_view_) {
+      [console_library_view_ removeFromSuperview];
+      [console_library_view_ release];
+      console_library_view_ = nil;
+    }
+    return;
+  }
+  if (!console_library_view_) {
+    console_library_view_ =
+        [[XeniaConsoleLibraryView alloc] initWithFrame:self.launcherOverlay.bounds];
+    console_library_view_.theme = XeniaPromptThemeSetting();
+    console_library_view_.layout = XeniaLibraryLayoutSetting();
+    console_library_view_.soundHandler = ^(XeniaPromptSound sound) {
+      XeniaPlayPromptSound(sound);
+    };
+    console_library_view_.backgroundProvider =
+        ^UIImage*(XeniaConsoleLibraryLayout layout, BOOL vertical, BOOL* fit) {
+      // The user's art for the most specific slot, else the art bundled
+      // with the app (bg_cards and bg_shelf, by AutisticDirtVeggie), the
+      // layout's own when only one background is used.
+      const BOOL shelf = layout == XeniaConsoleLibraryLayoutShelf;
+      std::vector<XeniaBackgroundSlot> slots = XeniaBackgroundSlotsFor(shelf, vertical);
+      for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1 && !slots.empty()) {
+          slots.push_back(shelf ? XeniaBackgroundSlot::kShelf : XeniaBackgroundSlot::kCards);
+        }
+        for (XeniaBackgroundSlot slot : slots) {
+          NSString* path = XeniaBackgroundPath(slot, pass == 1);
+          UIImage* image = path ? XeniaLoadBackground(path) : nil;
+          if (image) {
+            if (fit) {
+              *fit = XeniaBackgroundFits(slot);
+            }
+            return image;
+          }
+        }
+      }
+      return nil;
+    };
+    console_library_view_.onPlay = ^(NSInteger index) {
+      [self consoleLaunchGameAtIndex:index];
+    };
+    console_library_view_.onOptions = ^(NSInteger index) {
+      [self openConsoleGameOptionsForIndex:index];
+    };
+    console_library_view_.onFocus = ^(NSInteger index) {
+      [self setFocusedGameIndex:index scroll:NO];
+    };
+    console_library_view_.onProfiles = ^{
+      [self openConsoleProfiles];
+    };
+    console_library_view_.onGuide = ^{
+      [self openConsoleProfiles];
+    };
+    console_library_view_.onImport = ^{
+      [self openGameTapped:nil];
+    };
+    console_library_view_.onSettings = ^{
+      [self openSettingsTapped:nil];
+    };
+    console_library_view_.onLayout = ^(XeniaConsoleLibraryLayout layout) {
+      SetConfigVarString("ios_library_layout",
+                         layout == XeniaConsoleLibraryLayoutShelf ? "shelf" : "cards");
+      config::SaveConfig();
+    };
+    console_library_background_generation_ = 0;
+    [self.launcherOverlay addSubview:console_library_view_];
+    [self refreshConsoleLibrary];
+    [self refreshConsoleLibraryProfile];
+    [console_library_view_ playEntrance];
+  }
+  console_library_view_.theme = XeniaPromptThemeSetting();
+  console_library_view_.layout = XeniaLibraryLayoutSetting();
+  // The background setting, its dim, or a picked file changed.
+  const NSUInteger background_generation =
+      g_xenia_background_generation * 1000003u +
+      std::hash<std::string>()(ToLowerAsciiCopy(cvars::ios_library_background)) * 131u +
+      NSUInteger(std::clamp(cvars::ios_library_background_dim, 0, 80));
+  if (background_generation != console_library_background_generation_) {
+    console_library_background_generation_ = background_generation;
+    console_library_view_.backgroundDim =
+        CGFloat(std::clamp(cvars::ios_library_background_dim, 0, 80)) / 100;
+    [console_library_view_ reloadBackground];
+  }
+  console_library_view_.statusText =
+      self.jitAcquired ? self.statusLabel.text : self.jitStatusLabel.text;
+}
+
+- (BOOL)consoleLibraryActive {
+  return console_library_view_ != nil && !self.launcherOverlay.hidden && !self.gameRunning;
+}
+
+// The library's games, from the launcher's list: the box art the native
+// library downloads (else the game's own icon), the compatibility badge,
+// and gamerscore from the signed-in profile. Art not downloaded yet is
+// fetched and put in place when it arrives.
+- (void)refreshConsoleLibrary {
+  if (!console_library_view_) {
+    return;
+  }
+  std::vector<xe::ui::IOSPlayedGame> played;
+  const uint64_t xuid = [self signedInXUID];
+  if (xe::ui::IOSProfileService* service = xuid ? [self profileService] : nullptr) {
+    played = service->ListGames(xuid);
+  }
+  NSMutableArray<XeniaConsoleLibraryGame*>* games = [NSMutableArray array];
+  std::vector<std::pair<uint32_t, xe::ui::IOSGameSystem>> missing_covers;
+  std::vector<uint32_t> missing_art;
+  for (const IOSDiscoveredGame& game : discovered_games_) {
+    XeniaConsoleLibraryGame* item = [[[XeniaConsoleLibraryGame alloc] init] autorelease];
+    NSString* name = ToNSString(game.title) ?: @"Game";
+    item.title = name;
+    const bool remote_art = game.title_id && xe_game_system_supports_remote_art(game.system);
+    UIImage* cover = remote_art ? xe_cached_game_art(game.title_id) : nil;
+    if (!cover && remote_art) {
+      missing_covers.emplace_back(game.title_id, game.system);
+    }
+    item.image = cover ?: XeniaImageFromBytes(game.icon_data);
+    UIImage* art = remote_art ? xe_cached_game_background_art(game.title_id) : nil;
+    if (!art && remote_art) {
+      missing_art.push_back(game.title_id);
+    }
+    item.art = art;
+    item.initials = XeniaProfileInitials(name);
+    item.tileRGB = XeniaProfileTileRGB(game.title_id ? game.title_id : std::hash<std::string>()(game.title));
+    if (game.has_compat_info) {
+      NSString* status = ToNSString(game.compat_status);
+      item.compatText = xe_compat_status_label(status);
+      item.compatColor = xe_compat_status_color(status);
+    }
+    item.subtitle = @"Not played yet";
+    for (const auto& entry : played) {
+      if (game.title_id && entry.title_id == game.title_id) {
+        item.subtitle = [NSString stringWithFormat:@"%u / %u G", entry.gamerscore_earned,
+                                                   entry.gamerscore_total];
+        item.progress = entry.gamerscore_total
+                            ? CGFloat(entry.gamerscore_earned) / CGFloat(entry.gamerscore_total)
+                            : 0;
+        NSString* date = XeniaFiletimeDateString(entry.last_played);
+        if (date) {
+          item.subtitle = [item.subtitle stringByAppendingFormat:@" · %@", date];
+        }
+        break;
+      }
+    }
+    [games addObject:item];
+  }
+  [console_library_view_ setGames:games focus:std::max<NSInteger>(focused_game_index_, 0)];
+
+  for (const auto& [title_id, system] : missing_covers) {
+    const uint32_t fetch_title_id = title_id;
+    xe_fetch_game_art(fetch_title_id, ^(UIImage* fetched) {
+      [self putConsoleLibraryCover:fetched art:nil forTitleID:fetch_title_id];
+    });
+  }
+  // The wide art once a session per game: the site has none for many.
+  static NSMutableSet<NSNumber*>* asked_for_art = [[NSMutableSet alloc] init];
+  for (uint32_t title_id : missing_art) {
+    NSNumber* key = @(title_id);
+    if ([asked_for_art containsObject:key]) {
+      continue;
+    }
+    [asked_for_art addObject:key];
+    const uint32_t fetch_title_id = title_id;
+    xe_fetch_game_background_art(fetch_title_id, ^(UIImage* fetched) {
+      [self putConsoleLibraryCover:nil art:fetched forTitleID:fetch_title_id];
+    });
+  }
+}
+
+- (void)putConsoleLibraryCover:(UIImage*)cover art:(UIImage*)art forTitleID:(uint32_t)title_id {
+  if (!console_library_view_ || (!cover && !art)) {
+    return;
+  }
+  for (size_t i = 0; i < discovered_games_.size(); ++i) {
+    if (discovered_games_[i].title_id == title_id) {
+      [console_library_view_ setCover:cover art:art forGameAtIndex:NSInteger(i)];
+    }
+  }
+}
+
+// A: the game starts with the launch animation (Settings > UI > Game
+// Launch). Nothing plays when the launch can't go ahead (no JIT, a game
+// already running), so its alert shows as before.
+- (void)consoleLaunchGameAtIndex:(NSInteger)index {
+  if (index < 0 || size_t(index) >= discovered_games_.size() || console_launching_) {
+    return;
+  }
+  const IOSDiscoveredGame& game = discovered_games_[size_t(index)];
+  const std::filesystem::path path = game.path;
+  NSString* name = ToNSString(game.title);
+  const std::string style = ToLowerAsciiCopy(cvars::ios_launch_animation);
+  if (style == "off" || !self.jitAcquired || self.gameRunning || self.gameStopInProgress ||
+      !console_library_view_ || self.launcherOverlay.hidden) {
+    [self launchGameAtPath:path displayName:name];
+    return;
+  }
+  const bool remote_art = game.title_id && xe_game_system_supports_remote_art(game.system);
+  UIImage* art = remote_art ? xe_cached_game_background_art(game.title_id) : nil;
+  if (!art && remote_art) {
+    art = xe_cached_game_art(game.title_id);
+  }
+  const uint32_t base_rgb = XeniaPromptThemeSetting() == XeniaPromptThemeLight ? 0xE9ECF0 : 0x10151D;
+  console_launching_ = YES;
+  [console_library_view_ pressFocusedGameWithCompletion:^{
+    XeniaGameLaunchCurtain* curtain = [XeniaGameLaunchCurtain curtainInView:self.view];
+    void (^start)(void) = ^{
+      console_launching_ = NO;
+      [self launchGameAtPath:path displayName:name];
+      if (style == "art") {
+        const int delay_ms = std::clamp(cvars::ios_game_art_delay_ms, 100, 5000);
+        [curtain liftAfter:NSTimeInterval(delay_ms) / 1000.0];
+      } else {
+        // The game's own first frames come up out of the black.
+        [curtain liftAfter:0.35];
+      }
+    };
+    if (style == "art") {
+      [curtain revealArt:art
+                   title:name
+                    from:[console_library_view_ focusedArtFrameInView:curtain]
+                 baseRGB:base_rgb
+              completion:start];
+    } else {
+      [curtain fadeToBlackWithCompletion:start];
+    }
+  }];
+}
+
+- (void)refreshConsoleLibraryProfile {
+  if (!console_library_view_) {
+    return;
+  }
+  const uint64_t xuid = [self signedInXUID];
+  xe::ui::IOSProfileService* service = [self profileService];
+  xe::ui::IOSProfileSummary profile;
+  if (!xuid || !service || !service->GetProfile(xuid, &profile)) {
+    [console_library_view_ setProfileName:nil gamerscore:nil image:nil initials:@"?" tileRGB:0];
+    return;
+  }
+  NSString* gamertag = ToNSString(profile.gamertag) ?: @"Profile";
+  [console_library_view_
+      setProfileName:gamertag
+          gamerscore:[NSString stringWithFormat:@"%u G", profile.gamerscore]
+               image:XeniaImageFromBytes(profile.picture)
+            initials:XeniaProfileInitials(gamertag)
+             tileRGB:XeniaProfileTileRGB(profile.xuid)];
+  // Gamerscore on the games changes with the profile.
+  [self refreshConsoleLibrary];
+}
+
+// Start, or a long press, on a game in the Console library: what the native
+// library's long-press menu offers.
+- (void)openConsoleGameOptionsForIndex:(NSInteger)index {
+  if (index < 0 || size_t(index) >= discovered_games_.size() || self.presentedViewController ||
+      [self consolePromptActive]) {
+    return;
+  }
+  const IOSDiscoveredGame& game = discovered_games_[size_t(index)];
+  const size_t game_index = size_t(index);
+  const uint32_t title_id = game.title_id;
+  NSString* name = ToNSString(game.title) ?: @"Game";
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  NSMutableArray* actions = [NSMutableArray array];
+  auto add = [&](NSString* title, NSString* subtitle, void (^action)(void)) {
+    [rows addObject:[XeniaConsoleRow rowWithTitle:title subtitle:subtitle]];
+    [actions addObject:[[action copy] autorelease]];
+  };
+  add(@"Play", nil, ^{
+    [self closeConsoleScreenThen:^{
+      [self consoleLaunchGameAtIndex:NSInteger(game_index)];
+    }];
+  });
+  if (title_id) {
+    add(@"Game Settings", @"Settings for this game only", ^{
+      [self closeConsoleScreenThen:^{
+        [self presentGameSettingsForIndex:game_index];
+      }];
+    });
+    add(@"Game Patches", @"Switch this game's patches on or off", ^{
+      [console_screen_view_ pushPage:[self consolePatchesPageForTitleID:title_id name:name]];
+    });
+    const uint64_t xuid = [self signedInXUID];
+    if (xuid) {
+      add(@"Achievements", @"On the signed-in profile", ^{
+        [console_screen_view_ pushPage:[self consoleAchievementsPageForXUID:xuid
+                                                                    titleID:title_id
+                                                                       name:name
+                                                                        tab:0]];
+      });
+    }
+  }
+  if (title_id && xe_game_system_supports_compatibility(game.system)) {
+    add(@"Compatibility", @"Reports for this game", ^{
+      [self closeConsoleScreenThen:^{
+        [self presentCompatibilitySheetForIndex:game_index];
+      }];
+    });
+  }
+  if (title_id && xe_game_system_supports_manage_content(game.system)) {
+    add(@"Manage Content", @"Title updates and downloadable content", ^{
+      [self closeConsoleScreenThen:^{
+        [self presentManageContentSheetForIndex:game_index];
+      }];
+    });
+  }
+  if (title_id) {
+    add(@"Copy Launch URL", @"Opens this game straight from a link", ^{
+      [self copyLaunchURLForGameAtIndex:game_index];
+      [console_screen_view_ showMessage:@"Launch URL copied."];
+    });
+  }
+  if (title_id && !xe_ios_game_active() &&
+      !xe::ui::ios::TitleShaderCacheDirectories(title_id).empty()) {
+    add(@"Delete Shader Cache", @"Compiled again next time, with more stutter at first", ^{
+      [self closeConsoleScreenThen:^{
+        [self confirmDeleteShaderCacheForTitleId:title_id title:name];
+      }];
+    });
+  }
+  XeniaConsolePage* page = XeniaActionPage(rows, actions);
+  page.title = name;
+  page.subtitle = @"Game options";
+  XeniaConsoleCard* card = [[[XeniaConsoleCard alloc] init] autorelease];
+  card.image = XeniaImageFromBytes(game.icon_data);
+  card.initials = card.image ? nil : XeniaProfileInitials(name);
+  card.tileRGB = XeniaProfileTileRGB(title_id);
+  card.title = name;
+  card.subtitle = title_id ? [NSString stringWithFormat:@"Title ID %08X", title_id] : nil;
+  card.body = game.compat_status.empty()
+                  ? nil
+                  : [@"Compatibility: " stringByAppendingString:ToNSString(game.compat_status)];
+  page.card = card;
+  [[self consoleScreenView] pushPage:page];
+}
+
+// ---- Achievement Manager (profile manager > Achievement Manager): a
+// debugging tool that unlocks and locks achievements and removes games,
+// changing the gamerscore. Opened behind a warning.
+
+- (void)openConsoleAchievementManagerForXUID:(uint64_t)xuid {
+  [self presentConsoleMessageBoxWithTitle:@"Achievement Manager"
+                                     text:@"This is a debugging tool. It can unlock and lock "
+                                          @"achievements and remove games from this profile, "
+                                          @"which changes or deletes its gamerscore. Changes "
+                                          @"are saved at once and can only be undone by hand."
+                                  buttons:@[ @"Continue", @"Cancel" ]
+                            defaultButton:1
+                                     icon:2
+                               completion:^(uint32_t selected) {
+                                 if (selected == 0) {
+                                   [console_screen_view_
+                                       pushPage:[self consoleManagerGamesPageForXUID:xuid]];
+                                 }
+                               }];
+}
+
+- (XeniaConsolePage*)consoleManagerGamesPageForXUID:(uint64_t)xuid {
+  xe::ui::IOSProfileService* service = [self profileService];
+  std::vector<xe::ui::IOSPlayedGame> games;
+  if (service) {
+    games = service->ListGames(xuid);
+  }
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  NSMutableArray<NSString*>* names = [NSMutableArray array];
+  for (const auto& game : games) {
+    XeniaConsoleCard* card = [self consoleCardForGame:game];
+    XeniaConsoleRow* row = [XeniaConsoleRow
+        rowWithTitle:card.title
+            subtitle:[NSString stringWithFormat:@"%u of %u achievements",
+                                                game.achievements_unlocked,
+                                                game.achievements_total]];
+    row.image = card.image;
+    row.initials = card.initials;
+    row.tileRGB = card.tileRGB;
+    row.detail = [NSString stringWithFormat:@"%u G", game.gamerscore_earned];
+    [rows addObject:row];
+    [names addObject:card.title ?: @"Game"];
+  }
+  XeniaConsolePage* page = [[[XeniaConsolePage alloc] init] autorelease];
+  page.title = @"Achievement Manager";
+  page.subtitle = @"Debugging tool: changes here change the gamerscore";
+  page.rows = rows;
+  page.emptyText = @"No games on this profile.";
+  page.selectLabel = @"Edit";
+  page.startLabel = @"Remove Game";
+  page.backLabel = @"Back";
+  NSArray* held_names = [[names copy] autorelease];
+  page.onSelect = ^(NSInteger index) {
+    if (index < 0 || index >= NSInteger(games.size())) {
+      return;
+    }
+    [console_screen_view_
+        pushPage:[self consoleManagerAchievementsPageForXUID:xuid
+                                                     titleID:games[size_t(index)].title_id
+                                                        name:held_names[index]]];
+  };
+  page.onStart = ^(NSInteger index) {
+    if (index < 0 || index >= NSInteger(games.size())) {
+      return;
+    }
+    const uint32_t title_id = games[size_t(index)].title_id;
+    NSString* name = held_names[index];
+    [self presentConsoleMessageBoxWithTitle:@"Remove Game?"
+                                       text:[NSString stringWithFormat:
+                                                          @"%@, its achievements and its %u G "
+                                                          @"will be removed from this profile. "
+                                                          @"Saves aren't touched.",
+                                                          name, games[size_t(index)].gamerscore_earned]
+                                    buttons:@[ @"Remove", @"Cancel" ]
+                              defaultButton:1
+                                       icon:2
+                                 completion:^(uint32_t selected) {
+                                   if (selected != 0) {
+                                     return;
+                                   }
+                                   xe::ui::IOSProfileService* s = [self profileService];
+                                   const bool ok = s && s->RemoveGame(xuid, title_id);
+                                   [console_screen_view_ reloadTopPage];
+                                   [self refreshConsoleLibraryProfile];
+                                   [console_screen_view_
+                                       showMessage:ok ? [NSString stringWithFormat:@"%@ removed.",
+                                                                                   name]
+                                                      : @"The game couldn't be removed."];
+                                 }];
+  };
+  page.reload = ^XeniaConsolePage* {
+    return [self consoleManagerGamesPageForXUID:xuid];
+  };
+  return page;
+}
+
+// A game's achievements: A unlocks or locks one; X unlocks all, Y locks all.
+// Secret ones show their names here.
+- (XeniaConsolePage*)consoleManagerAchievementsPageForXUID:(uint64_t)xuid
+                                                   titleID:(uint32_t)title_id
+                                                      name:(NSString*)name {
+  xe::ui::IOSProfileService* service = [self profileService];
+  std::vector<xe::ui::IOSAchievement> list;
+  if (service) {
+    list = service->ListAchievements(xuid, title_id);
+  }
+  uint32_t unlocked = 0, earned = 0, total = 0;
+  NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
+  for (const auto& achievement : list) {
+    total += achievement.gamerscore;
+    if (achievement.unlocked) {
+      ++unlocked;
+      earned += achievement.gamerscore;
+    }
+    XeniaConsoleRow* row =
+        [XeniaConsoleRow rowWithTitle:ToNSString(achievement.name) ?: @"Achievement"
+                             subtitle:[NSString stringWithFormat:@"%u G · %@",
+                                                                 achievement.gamerscore,
+                                                                 ToNSString(achievement.description)
+                                                                     ?: @""]];
+    row.image = XeniaImageFromBytes(achievement.icon);
+    row.initials = row.image ? nil : @"?";
+    row.tileRGB = 0x3A3F47;
+    row.detail = achievement.unlocked ? @"Unlocked" : @"Locked";
+    row.detailAccent = achievement.unlocked;
+    row.dimmed = !achievement.unlocked;
+    [rows addObject:row];
+  }
+  XeniaConsolePage* page = [[[XeniaConsolePage alloc] init] autorelease];
+  page.title = name.length ? name : @"Achievements";
+  page.subtitle = [NSString stringWithFormat:@"Debugging · %u of %zu unlocked · %u of %u G",
+                                             unlocked, list.size(), earned, total];
+  page.rows = rows;
+  page.emptyText = @"No achievements recorded for this game.";
+  page.selectLabel = @"Unlock / Lock";
+  page.xLabel = @"Unlock All";
+  page.yLabel = @"Lock All";
+  page.backLabel = @"Back";
+  void (^set_all)(bool) = ^(bool unlock) {
+    xe::ui::IOSProfileService* s = [self profileService];
+    size_t changed = 0;
+    for (const auto& achievement : list) {
+      if (achievement.unlocked != unlock && s &&
+          s->SetAchievementUnlocked(xuid, title_id, achievement.id, unlock)) {
+        ++changed;
+      }
+    }
+    [console_screen_view_ reloadTopPage];
+    [self refreshConsoleLibraryProfile];
+    [console_screen_view_ showMessage:[NSString stringWithFormat:@"%zu achievement%@ %@.", changed,
+                                                                 changed == 1 ? @"" : @"s",
+                                                                 unlock ? @"unlocked"
+                                                                        : @"locked"]];
+  };
+  void (^held_set_all)(bool) = [[set_all copy] autorelease];
+  page.onSelect = ^(NSInteger index) {
+    if (index < 0 || index >= NSInteger(list.size())) {
+      return;
+    }
+    const auto& achievement = list[size_t(index)];
+    xe::ui::IOSProfileService* s = [self profileService];
+    const bool ok =
+        s && s->SetAchievementUnlocked(xuid, title_id, achievement.id, !achievement.unlocked);
+    [console_screen_view_ reloadTopPage];
+    [self refreshConsoleLibraryProfile];
+    if (!ok) {
+      [console_screen_view_ showMessage:@"The change couldn't be saved."];
+    }
+  };
+  page.onX = ^(__unused NSInteger index) {
+    held_set_all(true);
+  };
+  page.onY = ^(__unused NSInteger index) {
+    held_set_all(false);
+  };
+  NSString* held_name = [[name copy] autorelease];
+  page.reload = ^XeniaConsolePage* {
+    return [self consoleManagerAchievementsPageForXUID:xuid titleID:title_id name:held_name];
+  };
+  return page;
+}
+
 - (void)updateJITStatusIndicator {
   if (self.jitAcquired) {
     self.jitStatusDot.backgroundColor = [XeniaTheme accent];
@@ -13256,6 +16899,7 @@ static NSString* XeniaByteCountString(uint64_t bytes) {
   SortDiscoveredGames(&discovered_games_);
 
   [self.importedGamesCollectionView reloadData];
+    [self refreshConsoleLibrary];
   self.importedGamesEmptyLabel.hidden = !discovered_games_.empty();
 
   if (discovered_games_.empty()) {
@@ -13980,6 +17624,18 @@ static NSString* XeniaByteCountString(uint64_t bytes) {
                      if (game.title_id == 0) {
                        game_settings_action.attributes = UIMenuElementAttributesDisabled;
                      }
+                     const uint32_t patches_title_id = game.title_id;
+                     UIAction* patches_action =
+                         [UIAction actionWithTitle:@"Game Patches"
+                                             image:[UIImage systemImageNamed:@"bandage"]
+                                        identifier:nil
+                                           handler:^(__unused UIAction* action) {
+                                             [self openConsolePatchesForTitleID:patches_title_id
+                                                                           name:game_title];
+                                           }];
+                     if (patches_title_id == 0) {
+                       patches_action.attributes = UIMenuElementAttributesDisabled;
+                     }
                      UIAction* compatibility_action =
                          [UIAction actionWithTitle:@"Compatibility"
                                              image:[UIImage systemImageNamed:@"checkmark.shield"]
@@ -14028,7 +17684,8 @@ static NSString* XeniaByteCountString(uint64_t bytes) {
                      return [UIMenu
                          menuWithTitle:@""
                               children:@[
-                                play_action, game_settings_action, compatibility_action,
+                                play_action, game_settings_action, patches_action,
+                                compatibility_action,
                                 content_action, copy_launch_url_action, delete_shader_cache_action
                               ]];
                    }];
@@ -14324,6 +17981,12 @@ static NSString* XeniaByteCountString(uint64_t bytes) {
   }
   self.launcherOverlay.hidden = NO;
   self.statusLabel.text = @"";
+  // Console theme: the library comes up out of the black the game faded to.
+  const BOOL console_exit = XeniaConsoleThemeOn() && console_library_view_ != nil;
+  if (console_exit) {
+    self.launcherOverlay.alpha = 1.0;
+    [self liftConsoleExitCurtain];
+  }
   [self refreshImportedGames];
   [self refreshSignedInProfileUI];
   [self updateJITStatusIndicator];

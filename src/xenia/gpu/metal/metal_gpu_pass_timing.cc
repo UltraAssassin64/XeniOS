@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "xenia/base/cvar.h"
+#include "xenia/base/developer_mode.h"
 #include "xenia/base/logging.h"
 
 DEFINE_bool(metal_gpu_pass_timing, true,
@@ -214,11 +215,13 @@ void MetalGpuPassTimer::Initialize(MTL::Device* device) {
       "Metal GPU pass timing: {} sample buffers of {} timestamps, 1 GPU tick "
       "= {:.3f} ns; {}",
       sample_buffers_.size(), sample_buffer_size_, ns_per_tick_,
-      cvars::metal_gpu_pass_timing ? "on" : "off (metal_gpu_pass_timing)");
+      cvars::metal_gpu_pass_timing && xe::IsDeveloperMode()
+          ? "on"
+          : "off (metal_gpu_pass_timing, or Developer Mode off)");
 }
 
 bool MetalGpuPassTimer::Enabled() {
-  return supported_ && cvars::metal_gpu_pass_timing;
+  return supported_ && cvars::metal_gpu_pass_timing && xe::IsDeveloperMode();
 }
 
 MetalGpuPassRecord* MetalGpuPassTimer::AllocateSamples(
@@ -734,7 +737,7 @@ void MetalCompileStallTracker::Clear() {
 }
 
 void MetalCompileStallTracker::Queued(const MetalCompileKey& key) {
-  if (!cvars::metal_gpu_pass_timing) {
+  if (!cvars::metal_gpu_pass_timing || !xe::IsDeveloperMode()) {
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
@@ -747,7 +750,7 @@ void MetalCompileStallTracker::Queued(const MetalCompileKey& key) {
 }
 
 void MetalCompileStallTracker::Skipped(const MetalCompileKey& key) {
-  if (!cvars::metal_gpu_pass_timing) {
+  if (!cvars::metal_gpu_pass_timing || !xe::IsDeveloperMode()) {
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);

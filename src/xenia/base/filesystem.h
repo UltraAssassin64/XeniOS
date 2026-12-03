@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <regex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -52,6 +53,20 @@ std::error_code CreateFolder(const std::filesystem::path& path);
 // Creates an empty file at the given path, overwriting if it exists.
 bool CreateEmptyFile(const std::filesystem::path& path);
 
+// Reads the entire file at the given path as a byte buffer.
+// Returns an empty vector on open/read failure or for empty files.
+std::vector<uint8_t> ReadAllBytes(const std::filesystem::path& path);
+
+// Writes |data| as the whole file at the given path. Returns false when it
+// can't be written completely.
+bool WriteAllBytes(const std::filesystem::path& path,
+                   std::span<const uint8_t> data);
+
+// Reads the entire file at the given path as a text string (binary mode; the
+// caller gets any \r bytes verbatim). Returns an empty string on open failure
+// or for empty files.
+std::string ReadAllText(const std::filesystem::path& path);
+
 // Opens the file at the given path with the specified mode.
 // This behaves like fopen and the returned handle can be used with stdio.
 FILE* OpenFile(const std::filesystem::path& path, const std::string_view mode);
@@ -77,6 +92,7 @@ struct FileAccess {
   static constexpr uint32_t kFileReadData = 0x00000001;
   static constexpr uint32_t kFileWriteData = 0x00000002;
   static constexpr uint32_t kFileAppendData = 0x00000004;
+  static constexpr uint32_t kFileWriteAttributes = 0x00000100;
 };
 
 class FileHandle {

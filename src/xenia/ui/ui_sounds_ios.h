@@ -10,8 +10,9 @@
 #ifndef XENIA_UI_UI_SOUNDS_IOS_H_
 #define XENIA_UI_UI_SOUNDS_IOS_H_
 
-// Sounds for the Xbox-style prompts (Settings > UI Sounds), kept in
-// Documents/ui_sounds, which the Files app shows under XeniOS:
+// Sounds for the Xbox-style prompts (Settings > UI & Theme > Sounds), kept in
+// Documents/ui/sounds, which the Files app shows under XeniOS (sounds in the
+// older Documents/ui_sounds move there on first use):
 //
 //   open.wav      a prompt opens
 //   navigate.wav  the focus moves
@@ -32,7 +33,10 @@
 // same layout; importing one replaces the folder's contents.
 
 #include <filesystem>
+#include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace xe {
 namespace ui {
@@ -50,7 +54,7 @@ enum class UISound : int {
 // "open", "navigate", "input", "close", "keyboard".
 const char* UISoundName(UISound sound);
 
-// Documents/ui_sounds (not created).
+// Documents/ui/sounds (not created).
 std::filesystem::path UISoundsDirectory();
 
 // Plays a sound (the next variant of it) unless sounds are off, audio is
@@ -74,6 +78,12 @@ void RemoveAllUISounds();
 
 // For Settings: "keyboard_1.wav and 2 more", or "None (silent)".
 std::string DescribeUISound(UISound sound);
+
+// The files of a zip (stored or deflated entries, no Zip64) whose names
+// |want| accepts, as {name, data}. False when it isn't a zip that can be read.
+bool ReadZipFiles(const std::vector<uint8_t>& zip,
+                  const std::function<bool(const std::string&)>& want,
+                  std::vector<std::pair<std::string, std::vector<uint8_t>>>* out);
 
 }  // namespace ios
 }  // namespace ui

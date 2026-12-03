@@ -8,11 +8,16 @@
  */
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <filesystem>
+#include <cctype>
+#include <cstring>
+#include <ctime>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -24,13 +29,19 @@
 
 #include "build/version.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/developer_mode.h"
 #include "xenia/base/filesystem.h"
+#include "xenia/base/memory.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string.h"
+#include "xenia/base/string_util.h"
 #include "xenia/base/threading.h"
 #include "xenia/config.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/emulator.h"
+#include "xenia/patcher/patch_db.h"
+#include "xenia/patcher/patch_file_editor.h"
+#include "xenia/ui/ui_sounds_ios.h"
 #include "xenia/ui/shader_cache_paths_ios.h"
 #include "xenia/ui/window.h"
 #include "xenia/ui/window_ios.h"
@@ -49,7 +60,12 @@
 #include "xenia/hid/sdl/sdl_hid.h"
 #include "xenia/hid/touch_input_driver_ios.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/util/xfiletime.h"
+#include "xenia/kernel/xam/profile_manager.h"
+#include "xenia/kernel/xam/profile_package.h"
+#include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/xam.h"
+#include "xenia/kernel/xam/xdbf/xdbf_io.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_state.h"
 
@@ -81,6 +97,9 @@ DEFINE_string(gpu, "metal", "Graphics system. Use: [metal]", "GPU");
 DEFINE_transient_path(target, "", "Specifies the target file to run.",
                       "General");
 DECLARE_bool(metal_hud);
+// windowed_app_main_ios.mm: works out Developer Mode from its setting and the
+// build, and stores it for xe::IsDeveloperMode().
+void XeniaRefreshDeveloperMode();
 DECLARE_string(metal_hud_alignment);
 DECLARE_string(metal_hud_elements);
 DECLARE_string(launch_module);
@@ -131,7 +150,600 @@ class EmulatorAppIOS final : public xe::ui::WindowedApp {
   bool title_update_install_in_progress_ = false;
   std::atomic<bool> emulator_initialized_{false};
   std::atomic<bool> emulator_cpu_initialized_{false};
+
+  // The app's profile screens' access to ProfileManager.
+  class ProfileService final : public ui::IOSProfileService {
+   public:
+    explicit ProfileService(EmulatorAppIOS* app) : app_(app) {}
+    bool GetProfile(uint64_t xuid, ui::IOSProfileSummary* out) override;
+    bool SignIn(uint64_t xuid) override;
+    bool SignOut(uint64_t xuid) override;
+    bool SetLiveEnabled(uint64_t xuid, bool enabled) override;
+    bool Rename(uint64_t xuid, const std::string& gamertag) override;
+    bool SetGamerPicture(uint64_t xuid, const std::vector<uint8_t>& picture,
+                         const std::vector<uint8_t>& picture_small) override;
+    bool Delete(uint64_t xuid) override;
+    std::vector<ui::IOSPlayedGame> ListGames(uint64_t xuid) override;
+    std::vector<ui::IOSAchievement> ListAchievements(uint64_t xuid,
+                                                     uint32_t title_id) override;
+    bool SetAchievementUnlocked(uint64_t xuid, uint32_t title_id, uint32_t achievement_id,
+                                bool unlocked) override;
+    bool RemoveGame(uint64_t xuid, uint32_t title_id) override;
+    bool Export(uint64_t xuid, const std::string& path, std::string* message) override;
+    bool Import(const std::string& path, std::string* message) override;
+    // An Xbox 360 profile package, unpacked to where the profile is opened.
+    bool ImportStfsProfile(const std::filesystem::path& path, std::string* message);
+    // Every profile package and unpacked profile in a folder; the count.
+    size_t ImportProfileFolder(const std::filesystem::path& folder, std::string* message);
+
+   private:
+    kernel::xam::ProfileManager* manager() const;
+    // Runs |use| on the profile: the signed-in one, or one loaded from disk
+    // for the call. False when it can't be loaded.
+    bool WithProfile(uint64_t xuid,
+                     const std::function<void(kernel::xam::UserProfile&)>& use);
+
+    EmulatorAppIOS* app_;
+  };
+  ProfileService profile_service_{this};
+
+  // The game patch database and each game's switches.
+  class PatchService final : public ui::IOSPatchService {
+   public:
+    std::vector<ui::IOSPatchFile> ListPatches(uint32_t title_id) override;
+    bool SetPatchEnabled(uint32_t title_id, const std::string& filename, size_t index,
+                         bool enabled) override;
+    size_t InstallPatchDatabase(const std::vector<uint8_t>& zip, std::string* message) override;
+    std::string DatabaseDescription() override;
+
+    // Where this device's patch files are (the emulator's), and where the
+    // downloaded database goes.
+    std::filesystem::path local_dir;
+    std::filesystem::path database_dir;
+    // The game-patches copy built into the app.
+    std::filesystem::path builtin_dir;
+    void UseDirectories() const {
+      patcher::SetBundledPatchDirectories({builtin_dir, database_dir});
+    }
+  };
+  PatchService patch_service_;
 };
+
+std::vector<ui::IOSPatchFile> EmulatorAppIOS::PatchService::ListPatches(uint32_t title_id) {
+  std::vector<ui::IOSPatchFile> files;
+  for (const auto& source : patcher::EnumeratePatchesForTitle(local_dir, title_id)) {
+    ui::IOSPatchFile file;
+    file.filename = source.filename;
+    file.name = patcher::PatchDisplayName(source);
+    for (const auto& info : source.entry.patch_info) {
+      ui::IOSPatchFile::Patch patch;
+      patch.name = info.patch_name;
+      patch.description = info.patch_desc;
+      patch.author = info.patch_author;
+      patch.enabled = info.is_enabled;
+      file.patches.push_back(std::move(patch));
+    }
+    files.push_back(std::move(file));
+  }
+  return files;
+}
+
+bool EmulatorAppIOS::PatchService::SetPatchEnabled(uint32_t title_id, const std::string& filename,
+                                                   size_t index, bool enabled) {
+  for (const auto& source : patcher::EnumeratePatchesForTitle(local_dir, title_id)) {
+    if (source.filename != filename) {
+      continue;
+    }
+    // The merged file goes to this device's copy, which keeps its switches
+    // when the database changes.
+    std::error_code ec;
+    std::filesystem::create_directories(local_dir, ec);
+    patcher::PatchFileEditor editor(source.toml_content, local_dir / xe::to_path(filename));
+    return index < editor.patches().size() && editor.SetEnabled(index, enabled);
+  }
+  return false;
+}
+
+size_t EmulatorAppIOS::PatchService::InstallPatchDatabase(const std::vector<uint8_t>& zip,
+                                                          std::string* message) {
+  // game-patches-main/patches/<title> - <name>.patch.toml
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
+  const bool read = ui::ios::ReadZipFiles(
+      zip,
+      [](const std::string& name) {
+        const size_t slash = name.rfind('/');
+        const std::string folder = slash == std::string::npos ? "" : name.substr(0, slash);
+        return name.ends_with(".patch.toml") &&
+               (folder == "patches" || folder.ends_with("/patches"));
+      },
+      &files);
+  if (!read || files.empty()) {
+    *message = "The download wasn't a patch database.";
+    return 0;
+  }
+  const std::filesystem::path staging = database_dir.string() + ".new";
+  std::error_code ec;
+  std::filesystem::remove_all(staging, ec);
+  std::filesystem::create_directories(staging, ec);
+  for (const auto& [name, data] : files) {
+    const std::string leaf = name.substr(name.rfind('/') + 1);
+    if (leaf.empty() || leaf.find("..") != std::string::npos ||
+        !xe::filesystem::WriteAllBytes(staging / xe::to_path(leaf), data)) {
+      std::filesystem::remove_all(staging, ec);
+      *message = "The patch database couldn't be saved.";
+      return 0;
+    }
+  }
+  std::filesystem::remove_all(database_dir, ec);
+  std::filesystem::rename(staging, database_dir, ec);
+  if (ec) {
+    std::filesystem::remove_all(staging, ec);
+    *message = "The patch database couldn't be saved.";
+    return 0;
+  }
+  UseDirectories();
+  *message = fmt::format("{} patch files. They apply the next time a game starts.", files.size());
+  return files.size();
+}
+
+std::string EmulatorAppIOS::PatchService::DatabaseDescription() {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(database_dir, ec)) {
+    return "Built into the app";
+  }
+  @autoreleasepool {
+    NSDictionary* attributes = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:[NSString stringWithUTF8String:xe::path_to_utf8(database_dir).c_str()]
+                         error:nil];
+    NSDate* date = attributes.fileModificationDate;
+    if (!date) {
+      return "Downloaded";
+    }
+    NSString* when = [NSDateFormatter localizedStringFromDate:date
+                                                    dateStyle:NSDateFormatterMediumStyle
+                                                    timeStyle:NSDateFormatterShortStyle];
+    return std::string("Downloaded ") + when.UTF8String;
+  }
+}
+
+kernel::xam::ProfileManager* EmulatorAppIOS::ProfileService::manager() const {
+  if (!app_->EnsureProfileServicesReady()) {
+    return nullptr;
+  }
+  return app_->emulator_->kernel_state()->xam_state()->profile_manager();
+}
+
+bool EmulatorAppIOS::ProfileService::WithProfile(
+    uint64_t xuid, const std::function<void(kernel::xam::UserProfile&)>& use) {
+  auto* profiles = manager();
+  if (!profiles) {
+    return false;
+  }
+  if (auto* profile = profiles->GetProfile(xuid)) {
+    use(*profile);
+    return true;
+  }
+  const auto* account = profiles->GetAccount(xuid);
+  if (!account || !profiles->MountProfile(xuid)) {
+    return false;
+  }
+  {
+    kernel::xam::UserProfile profile(xuid, account);
+    use(profile);
+  }
+  profiles->DismountProfile(xuid);
+  return true;
+}
+
+bool EmulatorAppIOS::ProfileService::GetProfile(uint64_t xuid,
+                                                ui::IOSProfileSummary* out) {
+  auto* profiles = manager();
+  const auto* account = profiles ? profiles->GetAccount(xuid) : nullptr;
+  if (!account) {
+    return false;
+  }
+  *out = {};
+  out->xuid = xuid;
+  out->gamertag = account->GetGamertagString();
+  out->live_enabled = account->IsLiveEnabled();
+  out->signed_in_slot = profiles->GetUserIndexAssignedToProfile(xuid);
+  out->signed_in = out->signed_in_slot < XUserMaxUserCount;
+  return WithProfile(xuid, [out](kernel::xam::UserProfile& profile) {
+    for (const auto* title : profile.dashboard_gpd().GetTitlesInfo()) {
+      if (title->title_id == kernel::kDashboardID) {
+        continue;
+      }
+      out->gamerscore += title->gamerscore_earned;
+      ++out->games_played;
+    }
+    const auto picture = profile.GetProfileIcon(kernel::xam::XTileType::kGamerTile);
+    out->picture.assign(picture.begin(), picture.end());
+  });
+}
+
+bool EmulatorAppIOS::ProfileService::SignIn(uint64_t xuid) {
+  auto* profiles = manager();
+  if (!profiles || !profiles->GetAccount(xuid)) {
+    return false;
+  }
+  if (profiles->GetUserIndexAssignedToProfile(xuid) < XUserMaxUserCount) {
+    return true;
+  }
+  profiles->Login(xuid, XUserIndexAny, true);
+  return profiles->GetProfile(xuid) != nullptr;
+}
+
+bool EmulatorAppIOS::ProfileService::SignOut(uint64_t xuid) {
+  auto* profiles = manager();
+  if (!profiles) {
+    return false;
+  }
+  const uint8_t slot = profiles->GetUserIndexAssignedToProfile(xuid);
+  if (slot < XUserMaxUserCount) {
+    profiles->Logout(slot, true);
+  }
+  return true;
+}
+
+bool EmulatorAppIOS::ProfileService::SetLiveEnabled(uint64_t xuid, bool enabled) {
+  auto* profiles = manager();
+  const auto* account = profiles ? profiles->GetAccount(xuid) : nullptr;
+  if (!account) {
+    return false;
+  }
+  kernel::xam::X_XAMACCOUNTINFO updated = *account;
+  updated.ToggleLiveFlag(enabled);
+  return profiles->UpdateAccount(xuid, &updated);
+}
+
+bool EmulatorAppIOS::ProfileService::Rename(uint64_t xuid, const std::string& gamertag) {
+  auto* profiles = manager();
+  const auto* account = profiles ? profiles->GetAccount(xuid) : nullptr;
+  if (!account || !kernel::xam::ProfileManager::IsGamertagValid(gamertag)) {
+    return false;
+  }
+  kernel::xam::X_XAMACCOUNTINFO updated = *account;
+  std::memset(updated.gamertag, 0, sizeof(updated.gamertag));
+  string_util::copy_and_swap_truncating(updated.gamertag, xe::to_utf16(gamertag),
+                                        xe::countof(updated.gamertag));
+  return profiles->UpdateAccount(xuid, &updated);
+}
+
+bool EmulatorAppIOS::ProfileService::SetGamerPicture(
+    uint64_t xuid, const std::vector<uint8_t>& picture,
+    const std::vector<uint8_t>& picture_small) {
+  if (picture.empty() || picture_small.empty()) {
+    return false;
+  }
+  return WithProfile(xuid, [&](kernel::xam::UserProfile& profile) {
+    profile.SetGamerPicture(picture, picture_small);
+  });
+}
+
+bool EmulatorAppIOS::ProfileService::SetAchievementUnlocked(uint64_t xuid, uint32_t title_id,
+                                                            uint32_t achievement_id,
+                                                            bool unlocked) {
+  bool changed = false;
+  WithProfile(xuid, [&](kernel::xam::UserProfile& profile) {
+    changed = profile.SetAchievementUnlocked(title_id, achievement_id, unlocked);
+  });
+  return changed;
+}
+
+bool EmulatorAppIOS::ProfileService::RemoveGame(uint64_t xuid, uint32_t title_id) {
+  bool removed = false;
+  WithProfile(xuid, [&](kernel::xam::UserProfile& profile) {
+    removed = profile.RemoveTitle(title_id);
+  });
+  return removed;
+}
+
+bool EmulatorAppIOS::ProfileService::Delete(uint64_t xuid) {
+  auto* profiles = manager();
+  return profiles && profiles->GetAccount(xuid) && profiles->DeleteProfile(xuid);
+}
+
+std::vector<ui::IOSPlayedGame> EmulatorAppIOS::ProfileService::ListGames(uint64_t xuid) {
+  std::vector<ui::IOSPlayedGame> games;
+  WithProfile(xuid, [&games](kernel::xam::UserProfile& profile) {
+    for (const auto* title : profile.dashboard_gpd().GetTitlesInfo()) {
+      if (title->title_id == kernel::kDashboardID) {
+        continue;
+      }
+      ui::IOSPlayedGame game;
+      game.title_id = title->title_id;
+      game.name = xe::to_utf8_lossy(profile.dashboard_gpd().GetTitleName(game.title_id));
+      game.achievements_total = title->achievements_count;
+      game.achievements_unlocked = title->achievements_unlocked;
+      game.gamerscore_total = title->gamerscore_total;
+      game.gamerscore_earned = title->gamerscore_earned;
+      game.last_played = (uint64_t(uint32_t(title->last_played.high_part)) << 32) |
+                         uint32_t(title->last_played.low_part);
+      game.icon = profile.GetTitleIcon(game.title_id);
+      games.push_back(std::move(game));
+    }
+  });
+  std::stable_sort(games.begin(), games.end(),
+                   [](const ui::IOSPlayedGame& a, const ui::IOSPlayedGame& b) {
+                     return a.last_played > b.last_played;
+                   });
+  return games;
+}
+
+std::vector<ui::IOSAchievement> EmulatorAppIOS::ProfileService::ListAchievements(
+    uint64_t xuid, uint32_t title_id) {
+  std::vector<ui::IOSAchievement> achievements;
+  WithProfile(xuid, [&](kernel::xam::UserProfile& profile) {
+    auto* gpd = profile.GetTitleGpd(title_id);
+    if (!gpd) {
+      return;
+    }
+    for (const uint32_t id : gpd->GetAchievementsIds()) {
+      const auto* entry = gpd->GetAchievementEntry(id);
+      if (!entry) {
+        continue;
+      }
+      ui::IOSAchievement achievement;
+      achievement.id = id;
+      achievement.name = xe::to_utf8_lossy(gpd->GetAchievementTitle(id));
+      achievement.unlocked = entry->is_achievement_unlocked();
+      achievement.description = xe::to_utf8_lossy(
+          achievement.unlocked ? gpd->GetAchievementDescription(id)
+                               : gpd->GetAchievementUnachievedDescription(id));
+      achievement.gamerscore = entry->gamerscore;
+      achievement.secret =
+          !achievement.unlocked &&
+          !(entry->flags & static_cast<uint32_t>(kernel::xam::AchievementFlags::kShowUnachieved));
+      achievement.unlock_time = entry->unlock_time;
+      const auto icon = gpd->GetImage(entry->image_id);
+      achievement.icon.assign(icon.begin(), icon.end());
+      achievements.push_back(std::move(achievement));
+    }
+  });
+  return achievements;
+}
+
+bool EmulatorAppIOS::ProfileService::Export(uint64_t xuid, const std::string& path,
+                                            std::string* message) {
+  if (!manager()) {
+    *message = "Profiles are still loading. Try again in a moment.";
+    return false;
+  }
+  kernel::xam::ProfileExportOptions options;
+  options.app = fmt::format("XeniOS {}@{}", XE_BUILD_BRANCH, XE_BUILD_COMMIT_SHORT);
+  options.platform =
+      [[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad ? "ipad" : "iphone";
+  const auto error = kernel::xam::ExportProfilePackage(
+      app_->emulator_->content_root(), xuid, options, xe::to_path(path));
+  if (error != kernel::xam::ProfilePackageError::kNone) {
+    *message = fmt::format("The profile couldn't be exported ({}).",
+                           kernel::xam::ProfilePackageErrorName(error));
+    return false;
+  }
+  return true;
+}
+
+// The profile's XUID from an Xbox 360 profile package (STFS), 0 when the
+// file isn't one.
+static uint64_t ReadStfsProfileXuid(const std::filesystem::path& path) {
+  std::ifstream file(path, std::ios::binary);
+  uint8_t header[0x380] = {};
+  if (!file.read(reinterpret_cast<char*>(header), sizeof(header))) {
+    return 0;
+  }
+  const bool stfs = !std::memcmp(header, "CON ", 4) || !std::memcmp(header, "LIVE", 4) ||
+                    !std::memcmp(header, "PIRS", 4);
+  const uint32_t content_type = xe::load_and_swap<uint32_t>(header + 0x344);
+  if (!stfs || content_type != static_cast<uint32_t>(XContentType::kProfile)) {
+    return 0;
+  }
+  return xe::load_and_swap<uint64_t>(header + 0x371);
+}
+
+// Unpacks a profile package with the content installer.
+static bool InstallProfilePackage(Emulator* emulator, Emulator::ContentInstallEntry& entry) {
+  return XSUCCEEDED(emulator->ProcessContentPackageHeader(entry.path_, entry)) &&
+         entry.installation_state_ != Emulator::InstallState::failed &&
+         entry.content_type_ == XContentType::kProfile &&
+         XSUCCEEDED(emulator->InstallContentPackage(entry.path_, entry)) &&
+         entry.installation_state_ == Emulator::InstallState::installed;
+}
+
+bool EmulatorAppIOS::ProfileService::Import(const std::string& path, std::string* message) {
+  auto* profiles = manager();
+  if (!profiles) {
+    *message = "Profiles are still loading. Try again in a moment.";
+    return false;
+  }
+  Emulator* emulator = app_->emulator_.get();
+  const std::filesystem::path package_path = xe::to_path(path);
+
+  kernel::xam::ProfilePackageManifest manifest;
+  if (kernel::xam::InspectProfilePackage(package_path, &manifest) ==
+      kernel::xam::ProfilePackageError::kNone) {
+    kernel::xam::ProfileImportOptions options;
+    options.target_xuid = kernel::xam::FindProfileForPackage(emulator->content_root(), manifest);
+    // A profile can't change under a game it's signed in to.
+    options.profile_in_use = [this, profiles](uint64_t xuid) {
+      return profiles->GetUserIndexAssignedToProfile(xuid) < XUserMaxUserCount &&
+             app_->emulator_thread_running_.load(std::memory_order_acquire) &&
+             app_->emulator_->is_title_open();
+    };
+    kernel::xam::ProfileImportResult result;
+    const auto error = kernel::xam::ImportProfilePackage(emulator->content_root(), package_path,
+                                                         options, {}, &result);
+    if (error != kernel::xam::ProfilePackageError::kNone) {
+      *message = error == kernel::xam::ProfilePackageError::kProfileInUse
+                     ? "That profile is signed in to the game that's running. Quit "
+                       "the game first."
+                     : fmt::format("The profile couldn't be imported ({}).",
+                                   kernel::xam::ProfilePackageErrorName(error));
+      return false;
+    }
+    profiles->ReloadProfiles();
+    *message = fmt::format("Imported {}.", manifest.gamertag);
+    return true;
+  }
+
+  std::error_code ec;
+  // A folder or a zip copied from an Xbox 360 (or from another emulator):
+  // every profile package in it, and profile folders already unpacked.
+  const bool is_zip = [&]() {
+    std::ifstream file(package_path, std::ios::binary);
+    char magic[4] = {};
+    return file.read(magic, 4) && magic[0] == 'P' && magic[1] == 'K' && magic[2] == 3 &&
+           magic[3] == 4;
+  }();
+  if (std::filesystem::is_directory(package_path, ec) || is_zip) {
+    std::filesystem::path folder = package_path;
+    std::filesystem::path unzipped;
+    if (is_zip) {
+      const std::vector<uint8_t> zip = xe::filesystem::ReadAllBytes(package_path);
+      std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
+      if (zip.empty() ||
+          !ui::ios::ReadZipFiles(
+              zip, [](const std::string& name) { return !name.ends_with("/"); }, &files) ||
+          files.empty()) {
+        *message = "That zip couldn't be read.";
+        return false;
+      }
+      unzipped = std::filesystem::temp_directory_path(ec) /
+                 fmt::format("profile-import-{:016X}", uint64_t(std::time(nullptr)));
+      std::filesystem::remove_all(unzipped, ec);
+      for (const auto& [name, data] : files) {
+        if (name.find("..") != std::string::npos || name.starts_with("/") ||
+            name.starts_with("__MACOSX")) {
+          continue;
+        }
+        const std::filesystem::path out = unzipped / xe::to_path(name);
+        std::filesystem::create_directories(out.parent_path(), ec);
+        xe::filesystem::WriteAllBytes(out, data);
+      }
+      folder = unzipped;
+    }
+    const size_t count = ImportProfileFolder(folder, message);
+    if (!unzipped.empty()) {
+      std::filesystem::remove_all(unzipped, ec);
+    }
+    return count != 0;
+  }
+
+  // A profile copied from an Xbox 360: an STFS package holding the profile.
+  return ImportStfsProfile(package_path, message);
+}
+
+bool EmulatorAppIOS::ProfileService::ImportStfsProfile(const std::filesystem::path& path,
+                                                       std::string* message) {
+  Emulator* emulator = app_->emulator_.get();
+  const uint64_t xuid = ReadStfsProfileXuid(path);
+  if (!xuid) {
+    *message = "That file isn't a profile.";
+    return false;
+  }
+  // Unpacked into content/<XUID>/FFFE07D1/00010000/<XUID>, the folder the
+  // profile is opened from, so the package's file name must be its XUID.
+  std::error_code ec;
+  std::filesystem::path package_path = path;
+  std::filesystem::path renamed;
+  const std::string xuid_name = fmt::format("{:016X}", xuid);
+  if (xe::path_to_utf8(path.filename()) != xuid_name) {
+    renamed = std::filesystem::temp_directory_path(ec) /
+              fmt::format("profile-package-{:016X}", uint64_t(std::time(nullptr))) / xuid_name;
+    std::filesystem::create_directories(renamed.parent_path(), ec);
+    std::filesystem::copy_file(path, renamed, std::filesystem::copy_options::overwrite_existing,
+                               ec);
+    if (ec) {
+      *message = "The profile couldn't be imported.";
+      return false;
+    }
+    package_path = renamed;
+  }
+  Emulator::ContentInstallEntry entry{package_path};
+  const bool ok = InstallProfilePackage(emulator, entry);
+  if (!renamed.empty()) {
+    std::filesystem::remove_all(renamed.parent_path(), ec);
+  }
+  if (!ok) {
+    *message = entry.installation_error_message_.empty() ? "The profile couldn't be imported."
+                                                         : entry.installation_error_message_;
+    return false;
+  }
+  *message = "Imported the Xbox 360 profile.";
+  return true;
+}
+
+size_t EmulatorAppIOS::ProfileService::ImportProfileFolder(const std::filesystem::path& folder,
+                                                           std::string* message) {
+  Emulator* emulator = app_->emulator_.get();
+  std::error_code ec;
+  size_t imported = 0;
+  size_t failed = 0;
+  std::vector<std::filesystem::path> packages;
+  std::vector<std::pair<uint64_t, std::filesystem::path>> unpacked;
+  for (auto it = std::filesystem::recursive_directory_iterator(
+           folder, std::filesystem::directory_options::skip_permission_denied, ec);
+       !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+    if (it.depth() > 6) {
+      it.disable_recursion_pending();
+      continue;
+    }
+    const std::filesystem::path& path = it->path();
+    const std::string name = xe::path_to_utf8(path.filename());
+    if (it->is_regular_file(ec)) {
+      if (ReadStfsProfileXuid(path)) {
+        packages.push_back(path);
+      } else if (name == "Account" && std::filesystem::exists(path.parent_path().parent_path()) &&
+                 path.parent_path().filename().string().size() == 16) {
+        // An unpacked profile: <XUID>/Account beside its GPDs.
+        const std::string xuid_name = path.parent_path().filename().string();
+        if (std::all_of(xuid_name.begin(), xuid_name.end(),
+                        [](unsigned char c) { return std::isxdigit(c); })) {
+          unpacked.emplace_back(xe::string_util::from_string<uint64_t>(xuid_name, true),
+                                path.parent_path());
+        }
+      }
+    }
+  }
+  for (const auto& package : packages) {
+    std::string package_message;
+    if (ImportStfsProfile(package, &package_message)) {
+      ++imported;
+    } else {
+      ++failed;
+    }
+  }
+  for (const auto& [xuid, source] : unpacked) {
+    const std::filesystem::path target =
+        emulator->content_root() / fmt::format("{:016X}", xuid) / "FFFE07D1" / "00010000" /
+        fmt::format("{:016X}", xuid);
+    if (std::filesystem::equivalent(source, target, ec)) {
+      continue;
+    }
+    std::filesystem::create_directories(target, ec);
+    std::filesystem::copy(source, target,
+                          std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing,
+                          ec);
+    if (ec) {
+      ++failed;
+    } else {
+      ++imported;
+    }
+  }
+  if (imported) {
+    if (auto* profiles = manager()) {
+      profiles->ReloadProfiles();
+    }
+  }
+  if (!imported) {
+    *message = failed ? "The profiles in that folder couldn't be imported."
+                      : "No profile was found in that folder.";
+  } else {
+    *message = fmt::format("Imported {} profile{}{}.", imported, imported == 1 ? "" : "s",
+                           failed ? fmt::format(" ({} couldn't be)", failed) : "");
+  }
+  return imported;
+}
 
 bool EmulatorAppIOS::EnsureProfileServicesReady() {
   if (emulator_ && emulator_->kernel_state() && emulator_->kernel_state()->xam_state()) {
@@ -180,11 +792,13 @@ bool EmulatorAppIOS::OnInitialize() {
   XELOGI("iOS: Storage root: {}", storage_root);
 
   config::SetupConfig(storage_root);
+  XeniaRefreshDeveloperMode();
 
   // Metal performance HUD options (Settings > Display), for Metal to read when
   // it starts, which is later than this. main() turned the HUD on before the
   // config was read. Unsupported MTL_HUD_* values are ignored by Metal.
-  if (cvars::metal_hud) {
+  // Developer Mode off hides the HUD whatever its own setting says.
+  if (cvars::metal_hud && xe::IsDeveloperMode()) {
     if (!cvars::metal_hud_elements.empty()) {
       setenv("MTL_HUD_ELEMENTS", cvars::metal_hud_elements.c_str(), 1);
     }
@@ -246,6 +860,15 @@ bool EmulatorAppIOS::OnInitialize() {
   // Create the emulator instance.
   emulator_ =
       std::make_unique<Emulator>("", storage_root, content_root, cache_root);
+  patch_service_.local_dir = storage_root / "patches";
+  patch_service_.database_dir = storage_root / "game-patches";
+  @autoreleasepool {
+    NSString* resources = [NSBundle mainBundle].resourcePath;
+    if (resources) {
+      patch_service_.builtin_dir = std::filesystem::path(resources.UTF8String) / "patches";
+    }
+  }
+  patch_service_.UseDirectories();
   emulator_->set_shader_cache_root(shader_cache_root);
 
   // iOS title-to-title relaunch flow:
@@ -561,6 +1184,9 @@ bool EmulatorAppIOS::OnInitialize() {
         kernel_state->BroadcastNotification(kXNotificationSystemUI, active ? 1 : 0);
       });
 
+  ios_context.set_profile_service(&profile_service_);
+  ios_context.set_patch_service(&patch_service_);
+
   ios_context.set_profiles_list_callback([this]() {
     std::vector<ui::IOSProfileSummary> profiles;
     if (!emulator_ || !emulator_->kernel_state() || !emulator_->kernel_state()->xam_state()) {
@@ -579,6 +1205,7 @@ bool EmulatorAppIOS::OnInitialize() {
       uint8_t slot = profile_manager->GetUserIndexAssignedToProfile(xuid);
       summary.signed_in = slot < XUserMaxUserCount;
       summary.signed_in_slot = slot;
+      summary.live_enabled = account.IsLiveEnabled();
       profiles.push_back(std::move(summary));
     }
     std::sort(profiles.begin(), profiles.end(),
@@ -711,6 +1338,8 @@ void EmulatorAppIOS::StartQueuedLaunchIfIdle() {
 void EmulatorAppIOS::OnDestroy() {
   XELOGI("iOS: EmulatorAppIOS::OnDestroy invoked");
   shutting_down_.store(true, std::memory_order_release);
+  static_cast<ui::IOSWindowedAppContext&>(app_context()).set_profile_service(nullptr);
+  static_cast<ui::IOSWindowedAppContext&>(app_context()).set_patch_service(nullptr);
   {
     std::lock_guard<std::mutex> lock(launch_mutex_);
     queued_launch_path_.reset();

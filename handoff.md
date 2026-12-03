@@ -4127,6 +4127,120 @@ Changes:
   `metal_resolve_keep_command_buffer` (fewer command buffers).
 - GTA IV 9725: 33 ms at 120% GPU, then 56-70 ms after the GPU clock drops.
 
+## Build 1 overhaul: profiles, achievements, patches, Live, Console theme (owner's go, 2026-12-02)
+
+- Third pass (owner's review, 2026-12-02): the Guide opens like the 360's
+  (dim, an empty panel grows from the middle, title and legend fade in, the
+  page slides in), tabs turn like its blades, pages change while the panel is
+  empty, and it closes by clearing then shrinking. The library takes cues
+  from the Metro dashboard's My Games: game cases with box art (the native
+  library's covers), compatibility badges styled as on native at the end of
+  the title line, an entrance slide, gliding moves, a dip on A. Shelf: the
+  focused game's wide art (x360db background, else the cover) above the grid
+  when upright (three covers across) or beside it when wide, fading in from
+  the foot or the left, with title, details, Play and Game Options over its
+  foot; text wraps by word. Launch: `ios_launch_animation` xbox360 (fade to
+  black, default), art (the library sweeps away to the art, kept for
+  `ios_game_art_delay_ms`) or off. Backgrounds: `ios_library_background`
+  off/single/layout/orientation with bg_* files in Documents/ui/backgrounds
+  (crop or fit per file, dim slider); bundled defaults can go in the app
+  bundle's ui_backgrounds folder. Sounds moved to Documents/ui/sounds.
+  Settings: the UI and theme options moved to their own page, Settings > UI &
+  Theme (owner's pick), grouped Theme, Library, Library Background, Game
+  Launch, Prompts & Keyboard, Sounds, Pop-Ups & Menus.
+- Fourth pass (owner's review, 2026-12-03): the Shelf's art runs edge to
+  edge behind the header and fades into the library (to the foot upright,
+  towards the grid wide); the grid's covers fade out under it as they scroll,
+  and the focused cover grows like the focused case. Game Art launch: the art
+  grows out of its place while the library washes away, settling across the
+  width (upright, its top and bottom fading in, the bottom first) or filling
+  the screen dimmed (wide), drifting larger under the title, a spinner and
+  "Loading…". Leaving a game (Console theme): the game fades to black, the
+  library comes up out of it and the games pop up; the same pop-up plays at
+  start-up once the games are in.
+
+- Plan and mockups: plan doc "Profile overhaul and XeniOS Guide: design",
+  canvas page "Profiles & Guide". Owner's decisions: Live per profile, the
+  .xeniosprofile format, patch download from GitHub, import stays out of the
+  Guide, Native theme must stay reachable, `ios_console_prompts` stays its own
+  switch.
+- Offline Live: an account's Live flag makes `signin_state` SignedInToLive,
+  with online XUIDs, XnAddr/link/QoS/NAT answers and Live sessions allowed.
+  Nothing connects to a server. Follows upstream XeniOS's Live sign-in work
+  (dfded943e and neighbours), cut down.
+- Profile packages (`profile_package.{h,cc}`, from upstream, zstd) back the
+  .xeniosprofile export/import; Xbox 360 STFS profiles import through the
+  existing content install. `IOSProfileService` (windowed_app_context_ios.h)
+  is what the screens call; `ProfileService` in xenia_main_ios.mm implements
+  it and loads a profile that isn't signed in for the call.
+- Patches: `PatchDB` from upstream reads bundled directories (the app's
+  `patches` folder from CI, then `storage_root/game-patches` once downloaded)
+  merged by name with `storage_root/patches`, where switches are kept.
+  `IOSPatchService`; Update Patch Database downloads the game-patches
+  repository zip and swaps it in on the main thread.
+- UI: `ios_app_theme` (native/console). Console draws Profiles, the profile
+  manager, games/achievements, gamer picture, patches and the XeniOS Guide
+  (Game/Profiles/Library/Settings tabs, replacing the in-game menu) with
+  `XeniaConsoleScreenView` (console_screens_ios.{h,mm}, palette shared with
+  the prompts via console_style_ios.h). A page's `reload` rebuilds it when the
+  pages above close. The new achievement pop-up shows in both themes. The
+  library long-press menu opens Game Patches in either theme; the native
+  profile sheet has Live and Sign Out swipe actions.
+- Upstream compatibility batch: only 92e0483a9 (SDL button repeat) applied.
+  The exception dispatch commits (88aa73642, 605666476, 5bd87fd41) sit on
+  about ten earlier upstream kernel commits (our xboxkrnl_debug.cc is 198
+  lines, upstream's 2,000+); DPC queueing (fefed2fd5, 5ca0c0955), disc
+  packages (ea06ec84a, f0d1be636; fits build 2), GameSir rumble (d80df3857,
+  ARC file, SDL driver diverged) and Storage screen (e9d63e21b, iOS 26 UI)
+  need real ports. Frame rate counter (48f658dcb) and snap_vertices
+  (33d4718ac) skipped: Metal HUD covers the first, the second is an off-by-
+  default validation tool. Not yet built on a Mac: Objective-C was only
+  checked by reading.
+
+## Developer Mode and touch debug buttons (owner's request, 2026-12-03)
+
+- Settings > Developer > Developer Mode (`ios_developer_mode`: auto, on,
+  off). Auto follows the Info.plist key `XeniaDeveloperBuild`, which the CI
+  workflow adds (on); release builds lack it (off); Debug builds count as on.
+  Off hides the rows in `IsDeveloperOnlySetting` (frame captures, HUD, device
+  status, the XeniOS performance/accuracy experiments, pass timing,
+  hotspots, and the newer recompiler/Metal cvars in All Options) and forces
+  GPU pass timing, guest thread hotspots, the Metal HUD and device status
+  off at their use sites through `xe::IsDeveloperMode()`. Kept visible:
+  Xenia's own rows plus the per-game fixes Exact 24-bit Float Depth, Xbox 360
+  MSAA Sample Positions and Wait for the GPU at Game Fences. Real Occlusion
+  Queries stays developer-only until upstream's strict mode and per-game
+  checklist are ported.
+- Captures repeat: `RequestFrameDetailLog` / `RequestGpuTrace`
+  (metal_capture_requests.h) are taken by `IssueSwap` with exchange(0), so
+  every request starts a capture; a GPU trace asked for while one records is
+  logged and dropped. Trace folders get _2, _3 suffixes within a second.
+- Edit Touch Controls > "Debug: On/Off" (Developer Mode only): tap an empty
+  spot to add a button, tap a button to set it (Xbox 360 button, Open
+  Settings, Option Macro: Frame Detail Log / GPU Trace with N frames, Test
+  Achievement with name and gamerscore; or Remove), drag to move. In game a
+  tap fires the preset, a 0.5 s hold opens the choices and the pick fires at
+  once. Shown with a controller connected; Xbox 360 buttons on it reach the
+  game only while the on-screen controller is the active pad.
+- Test Achievement… in Settings > Diagnostics and UI & Theme > Pop-Ups:
+  pop-up plus sound, no profile change, and a "Test achievement" log line
+  with the sound file's state, mute, and the audio session category.
+
+## Built-in library backgrounds (owner's request, 2026-12-03)
+
+- assets/ui_backgrounds/bg_cards.jpg (NXE-style wallpaper) and bg_shelf.jpg
+  (Metro dashboard wallpaper remake), both by AutisticDirtVeggie, scaled to
+  2560x1440 JPEG. The iOS postbuild and the CI artifact step copy them into
+  the app's ui_backgrounds/. The user's own art wins over built-in art at
+  every slot; in "single" mode with no art of the user's, the layout's
+  built-in art shows. `ios_library_background` defaults to `layout` (configs
+  saved earlier keep their value).
+- Credit at the bottom of Settings > UI & Theme: "Thanks to
+  AutisticDirtVeggie for the Xbox-style backgrounds!", the name linking to
+  https://www.deviantart.com/autisticdirtveggie.
+- Owed: reframe/crop and animated art for every background slot (with the
+  game art and profile picture work).
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

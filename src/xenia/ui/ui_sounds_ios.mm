@@ -425,6 +425,25 @@ int CountSoundsFound() {
 
 }  // namespace
 
+bool ReadZipFiles(const std::vector<uint8_t>& zip,
+                  const std::function<bool(const std::string&)>& want,
+                  std::vector<std::pair<std::string, std::vector<uint8_t>>>* out) {
+  std::vector<ZipEntry> entries;
+  if (!ReadZipEntries(zip, &entries)) {
+    return false;
+  }
+  for (const ZipEntry& entry : entries) {
+    if (entry.name.empty() || entry.name.back() == '/' || !want(entry.name)) {
+      continue;
+    }
+    std::vector<uint8_t> data;
+    if (ExtractZipEntry(zip, entry, &data)) {
+      out->emplace_back(entry.name, std::move(data));
+    }
+  }
+  return true;
+}
+
 const char* UISoundName(UISound sound) {
   const int index = int(sound);
   return index >= 0 && index < kSoundCount ? kSoundNames[index] : "";
@@ -436,7 +455,20 @@ fs::path UISoundsDirectory() {
     fs::path documents = paths.count > 0
                              ? fs::path([paths[0] UTF8String])
                              : fs::path([NSHomeDirectory() UTF8String]) / "Documents";
-    return documents / "ui_sounds";
+    const fs::path folder = documents / "ui" / "sounds";
+    // Sounds from before the ui folder (Documents/ui_sounds) move into it,
+    // once.
+    static bool migrated = false;
+    if (!migrated) {
+      migrated = true;
+      const fs::path legacy = documents / "ui_sounds";
+      std::error_code ec;
+      if (fs::is_directory(legacy, ec) && !fs::exists(folder, ec)) {
+        fs::create_directories(folder.parent_path(), ec);
+        fs::rename(legacy, folder, ec);
+      }
+    }
+    return folder;
   }
 }
 

@@ -11,7 +11,9 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam_module.h"
+#include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/xam_private.h"
+#include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_error.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xevent.h"
@@ -94,6 +96,9 @@ struct Xsockaddr_t {
   char sa_data[14];
 };
 static_assert_size(XNQOS, 0x20);
+
+constexpr uint8_t XNET_XNQOSINFO_COMPLETE = 0x01;
+constexpr uint8_t XNET_XNQOSINFO_TARGET_CONTACTED = 0x02;
 
 struct X_WSADATA {
   xe::be<uint16_t> version;
@@ -490,6 +495,19 @@ struct XnAddrStatus {
   static constexpr uint32_t XNET_GET_XNADDR_TROUBLESHOOT = 0x00008000;
 };
 
+// A profile signed in to Live counts as logged on (as XeniOS 0761cac73). There
+// is no Live service and nothing here connects to one.
+bool AnyUserSignedInToLive() {
+  for (uint32_t i = 0; i < XUserMaxUserCount; ++i) {
+    const auto profile = kernel_state()->xam_state()->GetUserProfile(i);
+    if (profile && profile->signin_state() ==
+                       static_cast<uint32_t>(SignInState::SignedInToLive)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 dword_result_t NetDll_XNetGetTitleXnAddr_entry(dword_t caller,
                                                pointer_t<XNADDR> addr_ptr) {
   // Just return a loopback address atm.
@@ -512,6 +530,13 @@ dword_result_t NetDll_XNetGetTitleXnAddr_entry(dword_t caller,
 
   std::memset(addr_ptr->abOnline, 0, 20);
 
+  // Titles open their Live modes only with the online bit.
+  if (AnyUserSignedInToLive()) {
+    return XnAddrStatus::XNET_GET_XNADDR_STATIC |
+           XnAddrStatus::XNET_GET_XNADDR_GATEWAY |
+           XnAddrStatus::XNET_GET_XNADDR_DNS |
+           XnAddrStatus::XNET_GET_XNADDR_ONLINE;
+  }
   return XnAddrStatus::XNET_GET_XNADDR_STATIC;
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetGetTitleXnAddr, kNetworking, kStub);
@@ -581,6 +606,13 @@ struct XEthernetStatus {
 };
 
 dword_result_t NetDll_XNetGetEthernetLinkStatus_entry(dword_t caller) {
+  // Titles check the cable before Live: report one while a profile is signed
+  // in to Live.
+  if (AnyUserSignedInToLive()) {
+    return XEthernetStatus::XNET_ETHERNET_LINK_ACTIVE |
+           XEthernetStatus::XNET_ETHERNET_LINK_100MBPS |
+           XEthernetStatus::XNET_ETHERNET_LINK_FULL_DUPLEX;
+  }
   return 0;
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetGetEthernetLinkStatus, kNetworking, kStub);
@@ -622,7 +654,18 @@ dword_result_t NetDll_XNetQosServiceLookup_entry(dword_t caller, dword_t flags,
   if (pqos) {
     auto qos_guest = kernel_memory()->SystemHeapAlloc(sizeof(XNQOS));
     auto qos = kernel_memory()->TranslateVirtual<XNQOS*>(qos_guest);
-    qos->count = qos->count_pending = 0;
+    std::memset(qos, 0, sizeof(XNQOS));
+    // The probe of the Live datacenter. Titles refuse Live play when it
+    // reaches nothing, so a Live user gets a completed fast probe (as XeniOS
+    // 0761cac73).
+    if (AnyUserSignedInToLive()) {
+      qos->count = 1;
+      auto& info = qos->info[0];
+      info.flags = XNET_XNQOSINFO_COMPLETE | XNET_XNQOSINFO_TARGET_CONTACTED;
+      info.probes_xmit = info.probes_recv = 8;
+      info.rtt_min_in_msecs = info.rtt_med_in_msecs = 20;
+      info.up_bits_per_sec = info.down_bits_per_sec = 5 * 1024 * 1024;
+    }
     *pqos = qos_guest;
   }
   if (event_handle) {

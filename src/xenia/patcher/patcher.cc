@@ -14,9 +14,9 @@
 namespace xe {
 namespace patcher {
 
-Patcher::Patcher(const std::filesystem::path patches_root) {
+Patcher::Patcher(std::filesystem::path patches_dir) {
   is_any_patch_applied_ = false;
-  patch_db_ = new PatchDB(patches_root);
+  patch_db_ = new PatchDB(std::move(patches_dir));
 }
 
 void Patcher::ApplyPatchesForTitle(Memory* memory, const uint32_t title_id,
