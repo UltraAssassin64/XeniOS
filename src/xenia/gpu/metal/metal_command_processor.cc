@@ -7601,6 +7601,10 @@ void MetalCommandProcessor::LogResolveProbes() {
       // Unorm depth (shadow maps): where the clear value (1.0) is missing, to
       // the texel at the edges, which the grid above skips.
       auto read_depth24 = [&](uint32_t x, uint32_t y, uint32_t& depth24) {
+        // Edge positions near a small resolve can wrap below 0.
+        if (x >= probe->width || y >= probe->height) {
+          return false;
+        }
         const uint32_t texel_address =
             probe->address + uint32_t(texture_util::GetTiledOffset2D(
                                  int32_t(x), int32_t(y), probe->width, 2));
@@ -7627,14 +7631,16 @@ void MetalCommandProcessor::LogResolveProbes() {
                                         xenos::kEdramTileHeightSamples *
                                         sizeof(uint32_t);
       auto read_edram = [&](uint32_t x, uint32_t y, uint32_t& texel) {
-        if (!probe->edram_snapshot) {
+        if (!probe->edram_snapshot || y >= probe->height ||
+            x >= probe->edram_pitch_tiles * xenos::kEdramTileWidthSamples) {
           return false;
         }
-        const uint32_t tile =
-            (y / xenos::kEdramTileHeightSamples) * probe->edram_pitch_tiles +
+        // 64-bit, so a large tile index can't wrap past the length check.
+        const uint64_t tile =
+            uint64_t(y / xenos::kEdramTileHeightSamples) *
+                probe->edram_pitch_tiles +
             x / xenos::kEdramTileWidthSamples;
-        if (x >= probe->edram_pitch_tiles * xenos::kEdramTileWidthSamples ||
-            (tile + 1) * edram_tile_bytes > probe->edram_snapshot->length()) {
+        if ((tile + 1) * edram_tile_bytes > probe->edram_snapshot->length()) {
           return false;
         }
         // Depth tiles have their 40-sample halves swapped (edram.xesli).
@@ -7691,8 +7697,12 @@ void MetalCommandProcessor::LogResolveProbes() {
       auto log_coverage = [&](const char* source, const auto& read) {
         for (uint32_t edge = 0; edge < 4 && written_rows; ++edge) {
           std::string edge_line;
-          for (uint32_t depth_in = 0; depth_in < 8; ++depth_in) {
-            const bool vertical = edge < 2;
+          const bool vertical = edge < 2;
+          // Fewer than 8 rows or columns in a small resolve: stop at the
+          // opposite edge instead of wrapping around.
+          const uint32_t depth_count =
+              std::min<uint32_t>(8, vertical ? probe->width : written_rows);
+          for (uint32_t depth_in = 0; depth_in < depth_count; ++depth_in) {
             const uint32_t length = vertical ? written_rows : probe->width;
             uint32_t not_clear = 0;
             uint32_t min_depth24 = 0xFFFFFF;
