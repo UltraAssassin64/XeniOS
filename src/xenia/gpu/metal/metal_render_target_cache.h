@@ -138,6 +138,7 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
 
   bool IsGammaFormatHostStorageSeparate() const override;
   bool SupportsMsaaSamplesAsPixels() const override;
+  bool SupportsConstantFills() const override { return true; }
 
   // Check if the render target key uses a 64bpp format.
   bool IsKey64bpp(RenderTargetKey key) const;

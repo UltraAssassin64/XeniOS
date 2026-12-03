@@ -4183,6 +4183,21 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "lighting, shadows or edges look wrong. Applies at once. Off by "
                  "default while it is being tested.",
                  false);
+  AddBoolSetting(performance.items, "clear_quad_skip_transfers", "Skip Copies Under Clears",
+                 "When a game clears a buffer by drawing one rectangle over all of it, "
+                 "doesn't copy the old contents into it first, since the rectangle "
+                 "replaces every pixel (GTA IV does this before drawing its scene). "
+                 "Turn off if parts of the screen show old or garbage pixels after a "
+                 "clear. Applies at once.",
+                 true);
+  AddBoolSetting(performance.items, "clear_quad_constant_fills",
+                 "Fill Cleared Depth Instead of Copying",
+                 "With Skip Copies Under Clears, remembers buffers a clear left at one "
+                 "depth and stencil value, and when the game reuses that memory as "
+                 "another buffer, fills it with the value instead of copying it (GTA "
+                 "IV does this for its scene's buffers). Turn off if depth, shadows or "
+                 "the scene's first frame after a clear look wrong. Applies at once.",
+                 true);
   AddBoolSetting(performance.items, "context_promote_vec128", "Keep Vector Registers in CPU",
                  "Lets the recompiler keep the Xbox 360's vector registers in host "
                  "registers between instructions instead of storing and reloading them "

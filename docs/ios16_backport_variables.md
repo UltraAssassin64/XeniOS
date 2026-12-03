@@ -3640,3 +3640,21 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   cvars `metal_async_compile_wait_once`, `metal_async_depth_only_pipelines`,
   `metal_msl_pipeline_archive`; `msl_compile_waited_shaders_`,
   `msl_compile_waited_pipelines_`, `first_wait`.
+- GTA IV clear rectangles (owner's frame detail of build 9739), own names:
+  cvars and iOS settings keys `clear_quad_skip_transfers` and
+  `clear_quad_constant_fills`; RenderTargetCache `SetClearQuadCandidate`,
+  `TakeClearQuadCounts`, `ConstantFill`, `last_update_constant_fills`,
+  `last_update_constant_fills_`, `SupportsConstantFills` (overridden by
+  MetalRenderTargetCache), `GetClearQuadOverwrite`,
+  `MarkOwnershipRangesConstant`, `clear_quad_candidate_`,
+  `clear_quad_pixel_shader_writes_depth_`, `clear_quad_skipped_transfers_`,
+  `clear_quad_constant_fills_`; OwnershipRange `constant_valid` and
+  `constant_value`; ChangeOwnership parameter `constant_fills_append_out`;
+  locals `clear_quad_candidate`, `clear_quad_overwrites`,
+  `clear_quad_tile_rows`, `clear_quad_depth_constant_valid`,
+  `clear_quad_depth_constant`, `constant_fills`, `overwritten_tiles`,
+  `constant_kept`, `fill_end_tiles`, `stencil_overwritten`, `window_x`,
+  `window_y`, `window_z`, `box_offset_x`, `box_offset_y`, `kEdgeTolerance`,
+  `surface_width`, `tile_rows`, `split_at`, `fill_target`, `fill_key`,
+  `fill_is_64bpp`, `kNoTransfers`, `fill_value`, `fill_rectangles`,
+  `fill_rectangle_count`, `clear_quad_skipped`, `clear_quad_filled`.

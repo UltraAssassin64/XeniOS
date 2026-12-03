@@ -206,6 +206,14 @@ class RenderTargetCache {
   void SetDepthClearRetargetCandidate(bool candidate) {
     depth_clear_retarget_candidate_ = candidate;
   }
+  // clear_quad_skip_transfers. For the next Update only: whether the draw is
+  // a rasterized rectangle list with no memory export or tessellation whose
+  // pixel shader, if any, doesn't kill pixels, which only the command
+  // processor knows, and whether that pixel shader writes depth.
+  void SetClearQuadCandidate(bool candidate, bool pixel_shader_writes_depth) {
+    clear_quad_candidate_ = candidate;
+    clear_quad_pixel_shader_writes_depth_ = pixel_shader_writes_depth;
+  }
   // Whether the last Update wrote the draw's depth or stencil into the 1x or
   // 2x render target owning the tiles instead of binding the 4x view the guest
   // set up: the update changed nothing else, and the draw must not be drawn.
@@ -246,6 +254,16 @@ class RenderTargetCache {
     skipped_out = skipped_transfers_;
     unchanged_transfers_ = 0;
     skipped_transfers_ = 0;
+  }
+  // Since the last call, resetting both: ownership changes whose copies were
+  // skipped because the draw overwrote every sample of the tiles
+  // (clear_quad_skip_transfers), and ranges filled with the constant a clear
+  // left in them instead of copied (clear_quad_constant_fills).
+  void TakeClearQuadCounts(uint64_t& skipped_out, uint64_t& filled_out) {
+    skipped_out = clear_quad_skipped_transfers_;
+    filled_out = clear_quad_constant_fills_;
+    clear_quad_skipped_transfers_ = 0;
+    clear_quad_constant_fills_ = 0;
   }
 
  protected:
@@ -433,6 +451,19 @@ class RenderTargetCache {
                                  const Rectangle* cutout = nullptr);
   };
 
+  // clear_quad_constant_fills: EDRAM tiles a render target takes whose every
+  // sample holds one guest 32-bit value (depth << 8 | stencil, as a depth
+  // clear leaves it), to be written into the render target as a resolve clear
+  // with that value (in both halves for a 64bpp one) instead of copied from
+  // the previous owner.
+  struct ConstantFill {
+    uint32_t start_tiles;
+    uint32_t end_tiles;
+    uint32_t value;
+    ConstantFill(uint32_t start_tiles, uint32_t end_tiles, uint32_t value)
+        : start_tiles(start_tiles), end_tiles(end_tiles), value(value) {}
+  };
+
   union HostDepthStoreRectangleConstant {
     uint32_t constant;
     struct {
@@ -605,6 +636,14 @@ class RenderTargetCache {
     assert_true(GetPath() == Path::kHostRenderTargets);
     return last_update_transfers_;
   }
+  // Done by the backend along with last_update_transfers, if it supports them.
+  const std::vector<ConstantFill>* last_update_constant_fills() const {
+    assert_true(GetPath() == Path::kHostRenderTargets);
+    return last_update_constant_fills_;
+  }
+  // Whether the backend performs last_update_constant_fills: without it, no
+  // fills are made, and the ranges are copied as usual.
+  virtual bool SupportsConstantFills() const { return false; }
 
   HostDepthStoreRenderTargetConstant GetHostDepthStoreRenderTargetConstant(
       uint32_t pitch_tiles, bool msaa_2x_supported) const {
@@ -683,6 +722,28 @@ class RenderTargetCache {
                              DepthClearRetarget& retarget_out);
   bool depth_clear_retarget_candidate_ = false;
   bool last_update_depth_clear_retargeted_ = false;
+
+  // See SetClearQuadCandidate. Rows of EDRAM tiles (of pitch_tiles_at_32bpp
+  // each at 32bpp), from the base of the draw's render targets, in which the
+  // draw writes every sample of the render targets in overwrites_out (bit 0
+  // depth and stencil, 1 to 4 color), all of them if a non-zero row count is
+  // returned. depth_constant_out (valid if depth_constant_valid_out) is the
+  // value written to depth and stencil in the guest layout.
+  uint32_t GetClearQuadOverwrite(
+      reg::RB_DEPTHCONTROL normalized_depth_control,
+      uint32_t normalized_color_mask, uint32_t rts_used_bits,
+      xenos::MsaaSamples msaa_samples, uint32_t pitch_tiles_at_32bpp,
+      xenos::DepthRenderTargetFormat depth_format, const Shader& vertex_shader,
+      uint32_t& overwrites_out, bool& depth_constant_valid_out,
+      uint32_t& depth_constant_out);
+  // Marks the tiles as holding the guest value in every sample, splitting
+  // the ranges at both ends if needed (no wrapping past the EDRAM end).
+  void MarkOwnershipRangesConstant(uint32_t start_tiles, uint32_t end_tiles,
+                                   uint32_t value);
+  bool clear_quad_candidate_ = false;
+  bool clear_quad_pixel_shader_writes_depth_ = false;
+  uint64_t clear_quad_skipped_transfers_ = 0;
+  uint64_t clear_quad_constant_fills_ = 0;
   // The 4x view of the last retargeted clear until the next draw with depth,
   // and the views whose clears aren't retargeted because the guest goes on
   // drawing to them.
@@ -721,6 +782,11 @@ class RenderTargetCache {
     // by a transfer (or a skipped one) and nothing has been written to the
     // range since. Getting the range back needs no transfer. Empty if none.
     RenderTargetKey intact_render_target;
+    // clear_quad_constant_fills: whether every sample of the range holds
+    // constant_value (a guest 32-bit EDRAM value), written by a clear that
+    // overwrote all of it, and nothing has been written to it since.
+    bool constant_valid = false;
+    uint32_t constant_value = 0;
     OwnershipRange(uint32_t end_tiles, RenderTargetKey render_target,
                    RenderTargetKey host_depth_render_target_unorm24,
                    RenderTargetKey host_depth_render_target_float24)
@@ -765,7 +831,9 @@ class RenderTargetCache {
                  other_range.host_depth_render_target_unorm24 &&
              host_depth_render_target_float24 ==
                  other_range.host_depth_render_target_float24 &&
-             intact_render_target == other_range.intact_render_target;
+             intact_render_target == other_range.intact_render_target &&
+             constant_valid == other_range.constant_valid &&
+             (!constant_valid || constant_value == other_range.constant_value);
     }
   };
 
@@ -797,7 +865,8 @@ class RenderTargetCache {
       RenderTargetKey dest, uint32_t start_tiles_base_relative,
       uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
       const Transfer::Rectangle* resolve_clear_cutout = nullptr,
-      bool dest_written = true);
+      bool dest_written = true,
+      std::vector<ConstantFill>* constant_fills_append_out = nullptr);
 
   // If failed to create, may contain nullptr to prevent attempting to create a
   // render target twice.
@@ -844,6 +913,9 @@ class RenderTargetCache {
   // consecutive in the array.
   std::vector<Transfer>
       last_update_transfers_[1 + xenos::kMaxColorRenderTargets];
+  // Like last_update_transfers_, for clear_quad_constant_fills.
+  std::vector<ConstantFill>
+      last_update_constant_fills_[1 + xenos::kMaxColorRenderTargets];
 };
 
 }  // namespace gpu

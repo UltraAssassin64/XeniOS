@@ -57,6 +57,25 @@ DEFINE_bool(
     "buffer.",
     "GPU");
 DEFINE_bool(
+    clear_quad_skip_transfers, true,
+    "With host render targets, when a draw of one rectangle overwrites every "
+    "sample of whole rows of EDRAM tiles from the start of its render targets "
+    "(depth function always, depth and all stencil bits written, all color "
+    "components written with no blending, no alpha test, no pixel kill, whole "
+    "pixels), don't copy the previous contents of those tiles into the render "
+    "targets first: the draw replaces all of them. Clears drawn as "
+    "rectangles, like the ones before GTA IV's scene, then need no copies.",
+    "GPU");
+DEFINE_bool(
+    clear_quad_constant_fills, true,
+    "With clear_quad_skip_transfers, remember EDRAM tiles that such a draw "
+    "left holding one depth and stencil value (depth 0 or 1), and when "
+    "another render target takes them (of another format or MSAA sample "
+    "count, as GTA IV does with its scene's render targets), write that value "
+    "into it as a clear instead of copying the tiles from the previous render "
+    "target.",
+    "GPU");
+DEFINE_bool(
     msaa_samples_as_pixels, false,
     "With host render targets, draw MSAA clears and other rectangle lists "
     "(whose result doesn't depend on where the samples are) into the 1x "
@@ -624,6 +643,8 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   last_update_samples_as_pixels_ = xenos::MsaaSamples::k1X;
   const bool depth_clear_retarget_candidate = depth_clear_retarget_candidate_;
   depth_clear_retarget_candidate_ = false;
+  const bool clear_quad_candidate = clear_quad_candidate_;
+  clear_quad_candidate_ = false;
   last_update_depth_clear_retargeted_ = false;
 
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
@@ -798,6 +819,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   if (!interlock_barrier_only) {
     for (size_t i = 0; i < xe::countof(last_update_transfers_); ++i) {
       last_update_transfers_[i].clear();
+      last_update_constant_fills_[i].clear();
     }
   }
 
@@ -895,6 +917,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
       while (it != ownership_ranges_.end() && it->first < stale_end) {
         if (it->second.end_tiles > draw_key.base_tiles) {
           it->second.intact_render_target = RenderTargetKey();
+          it->second.constant_valid = false;
         }
         // Keep adjacent ranges distinct.
         if (it != ownership_ranges_.begin()) {
@@ -1055,14 +1078,58 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
              normalized_depth_control.stencilzfail_bf));
   }
 
+  // clear_quad_skip_transfers: the tiles the draw overwrites whole are taken
+  // without copying their previous contents.
+  uint32_t clear_quad_overwrites = 0;
+  uint32_t clear_quad_tile_rows = 0;
+  bool clear_quad_depth_constant_valid = false;
+  uint32_t clear_quad_depth_constant = 0;
+  if (cvars::clear_quad_skip_transfers && clear_quad_candidate &&
+      !interlock_barrier_only && GetPath() == Path::kHostRenderTargets) {
+    clear_quad_tile_rows = GetClearQuadOverwrite(
+        normalized_depth_control, normalized_color_mask,
+        depth_and_color_rts_used_bits, msaa_samples, pitch_tiles_at_32bpp,
+        (depth_and_color_rts_used_bits & 1)
+            ? xenos::DepthRenderTargetFormat(resource_formats[0])
+            : xenos::DepthRenderTargetFormat::kD24S8,
+        vertex_shader, clear_quad_overwrites, clear_quad_depth_constant_valid,
+        clear_quad_depth_constant);
+  }
+  const bool constant_fills = !interlock_barrier_only &&
+                              cvars::clear_quad_constant_fills &&
+                              SupportsConstantFills();
+
   for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
     const std::pair<uint32_t, uint32_t>& rt_base_index = edram_bases_sorted[i];
     uint32_t rt_bit_index = rt_base_index.second;
-    ChangeOwnership(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i],
-                    interlock_barrier_only
-                        ? nullptr
-                        : &last_update_transfers_[rt_bit_index],
-                    nullptr, rt_bit_index != 0 || depth_written);
+    const RenderTargetKey& rt_key = rt_keys[rt_bit_index];
+    uint32_t overwritten_tiles = 0;
+    if (clear_quad_tile_rows &&
+        (clear_quad_overwrites & (uint32_t(1) << rt_bit_index))) {
+      overwritten_tiles = std::min(
+          clear_quad_tile_rows *
+              (pitch_tiles_at_32bpp << ((rts_are_64bpp >> rt_bit_index) & 1)),
+          rt_lengths_tiles[i]);
+    }
+    if (overwritten_tiles) {
+      if (WouldOwnershipChangeRequireTransfers(rt_key, 0, overwritten_tiles)) {
+        ++clear_quad_skipped_transfers_;
+      }
+      ChangeOwnership(rt_key, 0, overwritten_tiles, nullptr, nullptr, true);
+    }
+    ChangeOwnership(
+        rt_key, overwritten_tiles, rt_lengths_tiles[i] - overwritten_tiles,
+        interlock_barrier_only ? nullptr
+                               : &last_update_transfers_[rt_bit_index],
+        nullptr, rt_bit_index != 0 || depth_written,
+        constant_fills ? &last_update_constant_fills_[rt_bit_index] : nullptr);
+    if (overwritten_tiles && !rt_bit_index && clear_quad_depth_constant_valid &&
+        constant_fills &&
+        rt_key.base_tiles + overwritten_tiles <= xenos::kEdramTileCount) {
+      MarkOwnershipRangesConstant(rt_key.base_tiles,
+                                  rt_key.base_tiles + overwritten_tiles,
+                                  clear_quad_depth_constant);
+    }
   }
 
   if (interlock_barrier_only) {
@@ -1408,6 +1475,299 @@ bool RenderTargetCache::GetDepthClearRetarget(
                  ? 0xFFFFFF
                  : xenos::Float32To20e4(1.0f, true));
   return true;
+}
+
+uint32_t RenderTargetCache::GetClearQuadOverwrite(
+    reg::RB_DEPTHCONTROL normalized_depth_control,
+    uint32_t normalized_color_mask, uint32_t rts_used_bits,
+    xenos::MsaaSamples msaa_samples, uint32_t pitch_tiles_at_32bpp,
+    xenos::DepthRenderTargetFormat depth_format, const Shader& vertex_shader,
+    uint32_t& overwrites_out, bool& depth_constant_valid_out,
+    uint32_t& depth_constant_out) {
+  overwrites_out = 0;
+  depth_constant_valid_out = false;
+  depth_constant_out = 0;
+  const RegisterFile& regs = register_file();
+  const reg::RB_DEPTHCONTROL dc = normalized_depth_control;
+
+  // Every sample of a covered pixel passes every test: depth and stencil
+  // functions always, all samples in the mask, no alpha test or alpha to
+  // coverage (the pixel shader not killing is checked by the command
+  // processor).
+  if (dc.z_enable && dc.zfunc != xenos::CompareFunction::kAlways) {
+    return 0;
+  }
+  if (dc.stencil_enable &&
+      (dc.stencilfunc != xenos::CompareFunction::kAlways ||
+       (dc.backface_enable &&
+        dc.stencilfunc_bf != xenos::CompareFunction::kAlways))) {
+    return 0;
+  }
+  auto color_control = regs.Get<reg::RB_COLORCONTROL>();
+  if ((regs[XE_GPU_REG_PA_SC_AA_MASK] & 0xF) != 0xF ||
+      color_control.alpha_to_mask_enable ||
+      (color_control.alpha_test_enable &&
+       color_control.alpha_func != xenos::CompareFunction::kAlways)) {
+    return 0;
+  }
+  auto draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  if (draw_initiator.prim_type != xenos::PrimitiveType::kRectangleList ||
+      draw_initiator.num_indices != 3) {
+    return 0;
+  }
+  // Not clipped (the vertex positions are known only then), filled, not
+  // culled, with the depth from the vertices.
+  auto clip_cntl = regs.Get<reg::PA_CL_CLIP_CNTL>();
+  if (!clip_cntl.clip_disable || clip_cntl.ucp_ena) {
+    return 0;
+  }
+  auto sc_mode = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  if (sc_mode.poly_offset_front_enable || sc_mode.poly_offset_back_enable ||
+      sc_mode.poly_offset_para_enable || sc_mode.cull_front ||
+      sc_mode.cull_back ||
+      sc_mode.poly_mode == xenos::PolygonModeEnable::kDualMode) {
+    return 0;
+  }
+
+  // Which render targets have everything written.
+  uint32_t overwrites = 0;
+  uint32_t stencil_value = 0;
+  if ((rts_used_bits & 1) && dc.z_enable && dc.z_write_enable &&
+      dc.stencil_enable) {
+    // Depth and all 8 stencil bits, replaced (the depth test passes, so the
+    // depth pass operation is the one done).
+    auto stencil_ref_mask = regs.Get<reg::RB_STENCILREFMASK>();
+    bool stencil_overwritten =
+        (stencil_ref_mask.stencilwritemask & 0xFF) == 0xFF &&
+        (dc.stencilzpass == xenos::StencilOp::kReplace ||
+         dc.stencilzpass == xenos::StencilOp::kZero);
+    if (stencil_overwritten && dc.backface_enable) {
+      auto stencil_ref_mask_bf =
+          regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
+      stencil_overwritten =
+          dc.stencilzpass_bf == dc.stencilzpass &&
+          (stencil_ref_mask_bf.stencilwritemask & 0xFF) == 0xFF &&
+          (dc.stencilzpass != xenos::StencilOp::kReplace ||
+           (stencil_ref_mask_bf.stencilref & 0xFF) ==
+               (stencil_ref_mask.stencilref & 0xFF));
+    }
+    if (stencil_overwritten) {
+      overwrites |= 1;
+      stencil_value = dc.stencilzpass == xenos::StencilOp::kReplace
+                          ? stencil_ref_mask.stencilref & 0xFF
+                          : 0;
+    }
+  }
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    // The normalized mask has the components the format doesn't have set.
+    if (!(rts_used_bits & (uint32_t(1) << (1 + i))) ||
+        ((normalized_color_mask >> (4 * i)) & 0xF) != 0xF) {
+      continue;
+    }
+    // No blending: source * 1 + destination * 0.
+    auto blend_control = regs.Get<reg::RB_BLENDCONTROL>(
+        reg::RB_BLENDCONTROL::rt_register_indices[i]);
+    if (blend_control.color_srcblend != xenos::BlendFactor::kOne ||
+        blend_control.color_destblend != xenos::BlendFactor::kZero ||
+        blend_control.color_comb_fcn != xenos::BlendOp::kAdd ||
+        blend_control.alpha_srcblend != xenos::BlendFactor::kOne ||
+        blend_control.alpha_destblend != xenos::BlendFactor::kZero ||
+        blend_control.alpha_comb_fcn != xenos::BlendOp::kAdd) {
+      continue;
+    }
+    overwrites |= uint32_t(1) << (1 + i);
+  }
+  if (!overwrites) {
+    return 0;
+  }
+
+  // The rectangle in window coordinates. Only the draw's own vertices: the
+  // estimate may not have run the vertex shader (with a scissor smaller than
+  // 8192x8192), so run it here then.
+  if (!draw_extent_estimator_.last_vertex_positions().valid) {
+    draw_extent_estimator_.EstimateVertexMaxY(vertex_shader);
+  }
+  const DrawExtentEstimator::LastVertexPositions& positions =
+      draw_extent_estimator_.last_vertex_positions();
+  if (!positions.valid || positions.count != 3) {
+    return 0;
+  }
+  auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
+  const float scale_x = vte.vport_x_scale_ena
+                            ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE)
+                            : 1.0f;
+  const float offset_x = vte.vport_x_offset_ena
+                             ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET)
+                             : 0.0f;
+  const float scale_y = vte.vport_y_scale_ena
+                            ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE)
+                            : 1.0f;
+  const float offset_y = vte.vport_y_offset_ena
+                             ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET)
+                             : 0.0f;
+  const float scale_z = vte.vport_z_scale_ena
+                            ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZSCALE)
+                            : 1.0f;
+  const float offset_z = vte.vport_z_offset_ena
+                             ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZOFFSET)
+                             : 0.0f;
+  float window_x[3], window_y[3], window_z[3];
+  for (uint32_t i = 0; i < 3; ++i) {
+    float x = positions.x[i], y = positions.y[i], z = positions.z[i];
+    if (!vte.vtx_xy_fmt || !vte.vtx_z_fmt) {
+      // Not divided by W yet. W is exported as 1/W unless vtx_w0_fmt.
+      const float w_export = positions.w[i];
+      if (!std::isfinite(w_export) || w_export == 0.0f) {
+        return 0;
+      }
+      const float w = vte.vtx_w0_fmt ? w_export : 1.0f / w_export;
+      if (!vte.vtx_xy_fmt) {
+        x /= w;
+        y /= w;
+      }
+      if (!vte.vtx_z_fmt) {
+        z /= w;
+      }
+    }
+    window_x[i] = x * scale_x + offset_x;
+    window_y[i] = y * scale_y + offset_y;
+    window_z[i] = z * scale_z + offset_z;
+    if (!std::isfinite(window_x[i]) || !std::isfinite(window_y[i])) {
+      return 0;
+    }
+  }
+  // Three distinct corners of an axis-aligned box.
+  const float x_lo = std::min({window_x[0], window_x[1], window_x[2]});
+  const float x_hi = std::max({window_x[0], window_x[1], window_x[2]});
+  const float y_lo = std::min({window_y[0], window_y[1], window_y[2]});
+  const float y_hi = std::max({window_y[0], window_y[1], window_y[2]});
+  if (!(x_lo < x_hi) || !(y_lo < y_hi)) {
+    return 0;
+  }
+  bool corners[4] = {};
+  for (uint32_t i = 0; i < 3; ++i) {
+    if ((window_x[i] != x_lo && window_x[i] != x_hi) ||
+        (window_y[i] != y_lo && window_y[i] != y_hi)) {
+      return 0;
+    }
+    const uint32_t corner =
+        uint32_t(window_x[i] == x_hi) | (uint32_t(window_y[i] == y_hi) << 1);
+    if (corners[corner]) {
+      return 0;
+    }
+    corners[corner] = true;
+  }
+  // As the host draws it (see GetDepthClearRetarget).
+  float box_offset_x = 0.0f, box_offset_y = 0.0f;
+  if (sc_mode.vtx_window_offset_enable) {
+    auto window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+    box_offset_x += float(window_offset.window_x_offset);
+    box_offset_y += float(window_offset.window_y_offset);
+  }
+  if (cvars::half_pixel_offset && regs.Get<reg::PA_SU_VTX_CNTL>().pix_center ==
+                                      xenos::PixelCenter::kD3DZero) {
+    box_offset_x += 0.5f;
+    box_offset_y += 0.5f;
+  }
+  draw_util::Scissor scissor;
+  draw_util::GetScissor(regs, scissor, true);
+  const float left = std::max(x_lo + box_offset_x, float(scissor.offset[0]));
+  const float top = std::max(y_lo + box_offset_y, float(scissor.offset[1]));
+  const float right = std::min(x_hi + box_offset_x,
+                               float(scissor.offset[0] + scissor.extent[0]));
+  const float bottom = std::min(y_hi + box_offset_y,
+                                float(scissor.offset[1] + scissor.extent[1]));
+  // Whole rows of the surface from its top: no sample of a pixel is closer
+  // than 1/8 of a pixel to its edges, so an edge within 1/16 of a pixel
+  // boundary (float rounding of the transform) covers the same samples as one
+  // exactly on it.
+  constexpr float kEdgeTolerance = 1.0f / 16.0f;
+  const uint32_t msaa_x_log2 =
+      uint32_t(msaa_samples >= xenos::MsaaSamples::k4X);
+  const uint32_t msaa_y_log2 =
+      uint32_t(msaa_samples >= xenos::MsaaSamples::k2X);
+  const uint32_t surface_width =
+      (pitch_tiles_at_32bpp * xenos::kEdramTileWidthSamples) >> msaa_x_log2;
+  if (left > kEdgeTolerance || top > kEdgeTolerance ||
+      right < float(surface_width) - kEdgeTolerance ||
+      !(bottom >= 1.0f - kEdgeTolerance)) {
+    return 0;
+  }
+  const uint32_t rows = uint32_t(std::min(
+      bottom + kEdgeTolerance, float(xenos::kTexture2DCubeMaxWidthHeight)));
+  const uint32_t tile_rows =
+      (rows << msaa_y_log2) / xenos::kEdramTileHeightSamples;
+  if (!tile_rows) {
+    return 0;
+  }
+  overwrites_out = overwrites;
+
+  // Depth 0 or 1 at all the vertices (as in GetDepthClearRetarget, clamped
+  // to 0...1 with no viewport Z transform) is exact in both formats.
+  if ((overwrites & 1) && !clear_quad_pixel_shader_writes_depth_) {
+    float z = window_z[0];
+    if (window_z[1] == z && window_z[2] == z && std::isfinite(z)) {
+      if (!vte.vport_z_scale_ena && !vte.vport_z_offset_ena) {
+        z = std::min(std::max(z, 0.0f), 1.0f);
+      }
+      if (z == 0.0f || z == 1.0f) {
+        uint32_t guest_depth = 0;
+        if (z == 1.0f) {
+          guest_depth = depth_format == xenos::DepthRenderTargetFormat::kD24S8
+                            ? 0xFFFFFF
+                            : xenos::Float32To20e4(1.0f, true);
+        }
+        depth_constant_valid_out = true;
+        depth_constant_out = (guest_depth << 8) | stencil_value;
+      }
+    }
+  }
+  return tile_rows;
+}
+
+void RenderTargetCache::MarkOwnershipRangesConstant(uint32_t start_tiles,
+                                                    uint32_t end_tiles,
+                                                    uint32_t value) {
+  assert_true(start_tiles < end_tiles);
+  assert_true(end_tiles <= xenos::kEdramTileCount);
+  // The map has no gaps, so a range starting at or before any tile exists.
+  auto split_at = [this](uint32_t tile) {
+    if (tile >= xenos::kEdramTileCount) {
+      return;
+    }
+    auto it = ownership_ranges_.upper_bound(tile);
+    if (it == ownership_ranges_.begin()) {
+      return;
+    }
+    --it;
+    if (it->first < tile && it->second.end_tiles > tile) {
+      ownership_ranges_.emplace(tile, it->second);
+      it->second.end_tiles = tile;
+    }
+  };
+  split_at(start_tiles);
+  split_at(end_tiles);
+  for (auto it = ownership_ranges_.lower_bound(start_tiles);
+       it != ownership_ranges_.end() && it->first < end_tiles; ++it) {
+    it->second.constant_valid = true;
+    it->second.constant_value = value;
+  }
+  // Keep adjacent ranges distinct, from the one before to the one after.
+  auto it = ownership_ranges_.lower_bound(start_tiles);
+  if (it != ownership_ranges_.begin()) {
+    --it;
+  }
+  while (it != ownership_ranges_.end() && it->first <= end_tiles) {
+    auto it_next = std::next(it);
+    if (it_next != ownership_ranges_.end() &&
+        it_next->first == it->second.end_tiles &&
+        it->second.AreOwnersSame(it_next->second)) {
+      it->second.end_tiles = it_next->second.end_tiles;
+      ownership_ranges_.erase(it_next);
+      continue;
+    }
+    it = it_next;
+  }
 }
 
 uint32_t RenderTargetCache::GetLastUpdateBoundRenderTargets(
@@ -2000,7 +2360,8 @@ bool RenderTargetCache::WouldOwnershipChangeRequireTransfers(
 void RenderTargetCache::ChangeOwnership(
     RenderTargetKey dest, uint32_t start_tiles_base_relative,
     uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
-    const Transfer::Rectangle* resolve_clear_cutout, bool dest_written) {
+    const Transfer::Rectangle* resolve_clear_cutout, bool dest_written,
+    std::vector<ConstantFill>* constant_fills_append_out) {
   // xenos::kEdramTileCount with length 0 is fine if both the start and the end
   // are clamped to xenos::kEdramTileCount.
   assert_true(start_tiles_base_relative <=
@@ -2034,8 +2395,10 @@ void RenderTargetCache::ChangeOwnership(
           it = std::next(it_pre);
         } else if (dest_written) {
           // Already owned, and about to be written: other copies go stale
-          // (also in the head before the extent, which is just conservative).
+          // (also in the head before the extent, which is just conservative),
+          // and so does the constant the range may hold.
           it_pre->second.intact_render_target = RenderTargetKey();
+          it_pre->second.constant_valid = false;
         }
       }
     }
@@ -2047,8 +2410,10 @@ void RenderTargetCache::ChangeOwnership(
       if (it->second.IsOwnedBy(dest, host_depth_encoding_different)) {
         // Already owned by the needed render target - no need to transfer
         // anything.
-        if (dest_written && !it->second.intact_render_target.IsEmpty()) {
+        if (dest_written && (!it->second.intact_render_target.IsEmpty() ||
+                             it->second.constant_valid)) {
           it->second.intact_render_target = RenderTargetKey();
+          it->second.constant_valid = false;
           // Keep adjacent ranges distinct.
           if (it != ownership_ranges_.begin()) {
             auto it_prev = std::prev(it);
@@ -2071,6 +2436,8 @@ void RenderTargetCache::ChangeOwnership(
       }
       // Whether the previous owner's copy will match dest's after this.
       bool previous_owner_matches = false;
+      // Whether dest will hold the constant the range holds, if any.
+      bool constant_kept = false;
       if (transfers_append_out) {
         RenderTargetKey transfer_source = it->second.render_target;
         // Only perform the copying when actually changing the latest owner, not
@@ -2084,7 +2451,26 @@ void RenderTargetCache::ChangeOwnership(
           if (cvars::skip_unchanged_render_target_transfers) {
             ++skipped_transfers_;
             previous_owner_matches = true;
+            constant_kept = true;
           }
+        }
+        if (!transfer_source.IsEmpty() && transfer_source != dest &&
+            !previous_owner_matches && constant_fills_append_out &&
+            it->second.constant_valid && !resolve_clear_cutout) {
+          // clear_quad_constant_fills: write the value instead of copying.
+          uint32_t fill_end_tiles = std::min(it->second.end_tiles, extent_end);
+          if (!constant_fills_append_out->empty() &&
+              constant_fills_append_out->back().end_tiles == it->first &&
+              constant_fills_append_out->back().value ==
+                  it->second.constant_value) {
+            constant_fills_append_out->back().end_tiles = fill_end_tiles;
+          } else {
+            constant_fills_append_out->emplace_back(it->first, fill_end_tiles,
+                                                    it->second.constant_value);
+          }
+          ++clear_quad_constant_fills_;
+          previous_owner_matches = true;
+          constant_kept = true;
         }
         if (!transfer_source.IsEmpty() && transfer_source != dest &&
             !previous_owner_matches) {
@@ -2151,6 +2537,10 @@ void RenderTargetCache::ChangeOwnership(
       it->second.intact_render_target = previous_owner_matches && !dest_written
                                             ? previous_owner
                                             : RenderTargetKey();
+      // A copy may not reproduce every bit of the value in another format, so
+      // only a fill or the dest's own unchanged copy keep it.
+      it->second.constant_valid =
+          it->second.constant_valid && constant_kept && !dest_written;
       // Check if can merge with the next range after claiming.
       std::map<uint32_t, OwnershipRange>::iterator it_next;
       if (it != ownership_ranges_.end()) {
