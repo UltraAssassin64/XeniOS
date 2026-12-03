@@ -191,6 +191,11 @@ class MetalCommandProcessor : public CommandProcessor,
   void DrawStripMergeBands(const std::function<void()>& draw);
   bool strip_merge_replicate_draw_ = false;
   bool strip_merge_first_band_only_ = false;
+  // Swaps since strip merge last merged a session (UINT32_MAX: never). While
+  // merging, passes don't begin with DontCare loads (clear_quad_dontcare_loads
+  // gave GTA IV's loading screen garbage with Merge Tiled Strips on; GTA IV
+  // has no such passes unmerged).
+  uint32_t strip_merge_swaps_since_merge_ = UINT32_MAX;
   // The render target height the last IssueDrawMsl clamped the scissor to
   // (with msl_viewport_ and msl_scissor_, what it set).
   uint32_t msl_render_height_ = 0;

@@ -4275,6 +4275,38 @@ strip-merge copy, is drawn in its own pass (FlushPendingDrawPassTransfers).
 The render area grows to the transfers' extent. The perf line "Metal render
 target transfer passes" counts both kinds.
 
+## GPU traces: how to read them (2026-12-03)
+
+tools/gpu_trace/xtr_parse.py walks an .xtr (header, commands, snappy register
+blocks, PM4 packets with bin-mask predication applied) and calls back per
+draw with the full register state; tools/gpu_trace/dump_draws.py prints one
+line per draw (EDRAM mode, primitive, pitch/MSAA, color and depth bases,
+scissor, window offset, viewport). Needs `pip install python-snappy`. The
+Metal backend doesn't record memory reads, so vertex data and textures aren't
+in the trace (it can't be replayed to render), but every packet and register
+is. (Older notes mention tools/xtr_parse.py and edram_sim.py: those were
+never committed; this is a rewrite.)
+
+GTA IV frame (PR 16 trace 13-24-43): before the scene strips, four rectangle
+clears through 640-pitch views (color c0@512, then depth-only d@1024, d@1536
+before the first SET_BIN_SELECT, d@0 after it); each strip is then ~460 draws
+at pitch 1280 2x MSAA, scissor (0,256k)-(1280,256k+256), window offset
+-256k; strips 2 and 3 start with only the d@0 clear.
+
+## Skip Loads Under Clears with strip merge (owner's logs, 2026-12-03)
+
+Owner: the purple loading screen comes from "Skip Loads Under Clears"
+(clear_quad_dontcare_loads). Logs "Loading screen logs" (13-45-44 .. 13-53-29):
+DontCare passes happen only in merged frames (3 per frame: 360 per 120
+frames in PR 16's log, 215 in 13-45-44) and never unmerged (0 in every
+unmerged window). Unmerged, the depth clears through the 4x views go to their
+owners (depth_clear_retargets 360 per 120 frames); merged they are drawn
+(retargets 240 with DontCare off, 87 with it on). Exact mechanism not pinned
+down; fix: no DontCare loads while merging, within 2 swaps of a merged
+session, or while strip-merged render targets are bound
+(strip_merge_swaps_since_merge_). GTA IV loses nothing (it had none
+unmerged).
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

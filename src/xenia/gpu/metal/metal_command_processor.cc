@@ -3287,6 +3287,9 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     draw_stats_.frames_over_50ms += metal_perf_frame_us > 50000;
   }
   metal_perf_last_swap_ = metal_perf_swap_time;
+  if (strip_merge_swaps_since_merge_ != UINT32_MAX) {
+    ++strip_merge_swaps_since_merge_;
+  }
   if (++draw_stats_.frames >= kDrawStatsFrames) {
     // "other" is every draw that left the draw path for a reason not counted
     // separately (errors are logged where they happen).
@@ -7347,6 +7350,9 @@ const char* MetalCommandProcessor::StripMergeBegin(
   const char* refusal = render_target_cache_->BeginStripMerge(
       layout.strip_count, layout.band_tile_rows(), layout.pitch_tiles_at_32bpp,
       layout.msaa_samples, layout.frame_rows);
+  if (!refusal) {
+    strip_merge_swaps_since_merge_ = 0;
+  }
   if (!refusal && cvars::strip_merge_log) {
     XELOGI(
         "Strip merge: merging {} strips of {} rows ({} frame rows), pitch {} "
@@ -8909,8 +8915,11 @@ void MetalCommandProcessor::BeginCommandBuffer() {
     }
     // clear_quad_dontcare_loads: a rectangle beginning the pass may
     // overwrite all it would load.
+    const bool strip_merge_recent =
+        strip_merge_.merging() || strip_merge_swaps_since_merge_ <= 2 ||
+        (render_target_cache_ && render_target_cache_->strip_merge_active());
     const uint32_t clear_quad_dontcare_mask =
-        clear_quad_pass_begin_ && render_target_cache_
+        clear_quad_pass_begin_ && !strip_merge_recent && render_target_cache_
             ? render_target_cache_->SetClearQuadLoadActions(
                   pass_descriptor, area_width, area_height)
             : 0;
