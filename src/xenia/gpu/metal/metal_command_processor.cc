@@ -94,6 +94,8 @@ using BYTE = uint8_t;
 DECLARE_bool(clear_memory_page_state);
 DECLARE_bool(submit_on_primary_buffer_end);
 DECLARE_bool(skip_unchanged_render_target_transfers);
+DECLARE_bool(clear_quad_skip_transfers);
+DECLARE_bool(clear_quad_constant_fills);
 DECLARE_bool(metal_spirv2air_self_test);
 DEFINE_bool(
     metal_gpu_ordered_fences, true,
@@ -3405,6 +3407,17 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             "skipped (skip_unchanged_render_target_transfers {})",
             draw_stats_.frames, unchanged_transfers, skipped_transfers,
             cvars::skip_unchanged_render_target_transfers ? "on" : "off");
+        uint64_t clear_quad_skipped, clear_quad_filled;
+        render_target_cache_->TakeClearQuadCounts(clear_quad_skipped,
+                                                  clear_quad_filled);
+        XELOGI(
+            "Metal clear rectangles over {} frames: {} copies skipped for "
+            "tiles a draw overwrote whole (clear_quad_skip_transfers {}), {} "
+            "ranges filled with a cleared value instead of copied "
+            "(clear_quad_constant_fills {})",
+            draw_stats_.frames, clear_quad_skipped,
+            cvars::clear_quad_skip_transfers ? "on" : "off", clear_quad_filled,
+            cvars::clear_quad_constant_fills ? "on" : "off");
       }
       if (cvars::occlusion_query_enable) {
         XELOGI(
@@ -3809,6 +3822,14 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     normalized_color_mask = pixel_shader ? draw_util::GetNormalizedColorMask(
                                                regs, ps_writes_color_targets)
                                          : 0;
+    // clear_quad_skip_transfers: a rectangle whose pixels may all be written.
+    render_target_cache_->SetClearQuadCandidate(
+        is_rasterization_done && !memexport_used &&
+            !use_tessellation_emulation &&
+            regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type ==
+                xenos::PrimitiveType::kRectangleList &&
+            (!pixel_shader || !pixel_shader->kills_pixels()),
+        pixel_shader && pixel_shader->writes_depth());
     // depth_clear_retarget_4x: a rectangle with only depth or stencil to
     // write and no occlusion query counting it may be written into the owner
     // of the tiles instead of being drawn.

@@ -120,6 +120,8 @@ DECLARE_bool(context_promote_vec128);
 DECLARE_bool(occlusion_query_enable);
 DECLARE_bool(native_stencil_value_output);
 DECLARE_bool(skip_unchanged_render_target_transfers);
+DECLARE_bool(clear_quad_skip_transfers);
+DECLARE_bool(clear_quad_constant_fills);
 DECLARE_bool(msaa_samples_as_pixels);
 
 DEFINE_int32(priority_class, 0,
@@ -2273,11 +2275,13 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   XELOGI(
       "Settings at launch: context_promote_vec128 {}, occlusion_query_enable "
       "{}, native_stencil_value_output {}, "
-      "skip_unchanged_render_target_transfers {}, msaa_samples_as_pixels {}",
+      "skip_unchanged_render_target_transfers {}, msaa_samples_as_pixels {}, "
+      "clear_quad_skip_transfers {}, clear_quad_constant_fills {}",
       cvars::context_promote_vec128, cvars::occlusion_query_enable,
       cvars::native_stencil_value_output,
       cvars::skip_unchanged_render_target_transfers,
-      cvars::msaa_samples_as_pixels);
+      cvars::msaa_samples_as_pixels, cvars::clear_quad_skip_transfers,
+      cvars::clear_quad_constant_fills);
   kernel::shim::StartGuestValueWatch();
 
   auto main_thread = kernel_state_->LaunchModule(module);

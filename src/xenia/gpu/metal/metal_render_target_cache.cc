@@ -3166,6 +3166,43 @@ bool MetalRenderTargetCache::Update(
                                    accumulated_targets, last_update_transfers(),
                                    nullptr, nullptr, nullptr);
 
+  // clear_quad_constant_fills: tiles holding the value a clear left in them,
+  // written as resolve clears instead of copied.
+  const std::vector<ConstantFill>* constant_fills =
+      last_update_constant_fills();
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    RenderTarget* fill_target = accumulated_targets[i];
+    if (!fill_target || constant_fills[i].empty()) {
+      continue;
+    }
+    const RenderTargetKey fill_key = fill_target->key();
+    const bool fill_is_64bpp = IsKey64bpp(fill_key);
+    static const std::vector<Transfer> kNoTransfers;
+    for (const ConstantFill& fill : constant_fills[i]) {
+      uint64_t fill_value = fill.value;
+      if (fill_is_64bpp) {
+        fill_value |= uint64_t(fill.value) << 32;
+      }
+      if (metal_perf_counters.frame_detail_frames.load(
+              std::memory_order_relaxed)) {
+        XELOGI("Frame detail constant fill to {}: tiles {}-{}, value {:08X}",
+               fill_key.GetDebugName(), fill.start_tiles, fill.end_tiles,
+               fill.value);
+      }
+      Transfer::Rectangle
+          fill_rectangles[Transfer::kMaxRectanglesWithoutCutout];
+      uint32_t fill_rectangle_count = Transfer::GetRangeRectangles(
+          fill.start_tiles, fill.end_tiles, fill_key.base_tiles,
+          fill_key.GetPitchTiles(), fill_key.msaa_samples, fill_is_64bpp,
+          fill_rectangles);
+      for (uint32_t j = 0; j < fill_rectangle_count; ++j) {
+        PerformTransfersAndResolveClears(1, &fill_target, &kNoTransfers,
+                                         &fill_value, &fill_rectangles[j],
+                                         nullptr);
+      }
+    }
+  }
+
   // Only mark render pass descriptor as dirty if targets actually changed
   if (targets_changed) {
     render_pass_descriptor_dirty_ = true;

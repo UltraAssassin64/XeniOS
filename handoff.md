@@ -4127,6 +4127,62 @@ Changes:
   `metal_resolve_keep_command_buffer` (fewer command buffers).
 - GTA IV 9725: 33 ms at 120% GPU, then 56-70 ms after the GPU clock drops.
 
+## GTA IV clear rectangles (owner's frame detail of build 9739, 2026-12-03; owner chose "both, fix first")
+
+What the frame shows (20 frames, all alike: 48 passes, ~5800 draws, 30
+transfers, 43 resolves; msaa_samples_as_pixels on):
+- Passes 16-18 are one constant rectangle each (VS 0A6D1DD7767FDF27,
+  DEPTHCONTROL 00008777: depth ALWAYS + write, stencil ALWAYS/REPLACE) through
+  a 4x view (SURFACE_INFO 0A020280, 640x256, 512 tiles each) into 1x targets
+  of the samples: 16 is color @512 (PS 2E372EA28CC404B7) + depth @0, 17 and 18
+  depth only @1024 and @1536. Each first copied the old tiles in (1x D24FS8
+  @0 from four sources, 8888 @512 from 32F, D24S8 @1024 from three, D24S8
+  @1536 from 2x 8888), all of which the rectangle then overwrites.
+- Before pass 19 the scene's 2x MRT (color @512/1024/1536, depth @0) took
+  the same tiles back with four 1x->2x copies of 512 tiles each, of what
+  were only the cleared values: ~9 ms of GPU ("rt transfer 1280x256 x2").
+
+The fix (one PR, two settings, default on, Settings > Performance):
+- `clear_quad_skip_transfers` ("Skip Copies Under Clears"): the command
+  processor marks a rasterized rectangle list with no memexport, no
+  tessellation and a pixel shader that doesn't kill as a candidate
+  (SetClearQuadCandidate); RenderTargetCache::GetClearQuadOverwrite then
+  checks: depth/stencil functions ALWAYS, AA mask 0xF, no alpha test or
+  alpha to mask, clip_disable without user planes, no polygon offset or
+  culling, one axis-aligned rectangle (vertices from the draw extent
+  estimator, or the vertex shader run for it if the estimate didn't), whole
+  surface width and from row 0 down to a whole row of tiles (edges within
+  1/16 pixel). Overwritten: depth if depth and all 8 stencil bits are written
+  (REPLACE or ZERO, same both faces); color if all components are in the
+  normalized mask and blending is ONE/ZERO/ADD. Those tiles are taken by
+  ChangeOwnership with no transfers; the rest of the range as usual.
+- `clear_quad_constant_fills` ("Fill Cleared Depth Instead of Copying"):
+  if the depth written is 0 or 1 (window Z, clamped when there is no
+  viewport Z transform, PS not writing depth), OwnershipRange gets
+  constant_valid/constant_value = guest depth << 8 | stencil
+  (MarkOwnershipRangesConstant). A later owner of another format or sample
+  count gets a ConstantFill instead of a Transfer (last_update_constant_fills,
+  only if the backend's SupportsConstantFills); Metal writes it with
+  PerformTransfersAndResolveClears as a resolve clear of each rectangle of
+  the range (value in both halves for 64bpp). The constant survives only a
+  fill or the destination's own unchanged copy, and is dropped by any write
+  (dest_written), a regular transfer (a copy may not keep every bit in
+  another format) and depth clear retargets. Color clears through a pixel
+  shader aren't constants we know, so GTA's 8888 @512 copy stays.
+- Logged: "Metal clear rectangles over N frames: X copies skipped ..., Y
+  ranges filled ..." beside the transfer line; "Frame detail constant fill
+  to ..." lines in metal_frame_detail_log; both settings in "Settings at
+  launch".
+- Expected in GTA IV: the copies before passes 16-18 and three of the four
+  before pass 19 gone (pass 19's @512 color copy remains), roughly 10-15 ms of
+  GPU per frame of ~60.
+- Known risk: if a draw is dropped after Update (pipeline still compiling
+  under async compile), skipped tiles keep stale contents instead of the
+  copied ones; the constant fill then still gives the cleared value.
+- Next (owner's second choice): scope porting upstream's strip merge and
+  clear rules (b1af182eb, efdafb9a6, 89f45b9a8, fab185b54, cfc731fca,
+  8b5dacc83) on top of this.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.
