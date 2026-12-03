@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -7276,6 +7277,44 @@ bool MetalCommandProcessor::IssueCopy() {
         snapshot_blit->endEncoding();
       }
       resolve_probes_.push_back(probe);
+    } else if (written_length && texture_cache_ &&
+               texture_cache_->draw_resolution_scale_x() == 1 &&
+               texture_cache_->draw_resolution_scale_y() == 1) {
+      // Color resolves: what they wrote, to find where an image goes black
+      // (at 1x only, where shared memory holds what was written).
+      const auto dest_pitch = register_file_->Get<reg::RB_COPY_DEST_PITCH>();
+      const auto dest_info = register_file_->Get<reg::RB_COPY_DEST_INFO>();
+      const uint32_t dest_endian = uint32_t(dest_info.copy_dest_endian);
+      MetalResolveProbe probe;
+      probe.is_color = true;
+      probe.color_format = uint32_t(dest_info.copy_dest_format);
+      probe.color_swap = dest_info.copy_dest_swap != 0;
+      probe.color_exp_bias = dest_info.copy_dest_exp_bias;
+      probe.color_endian128 = dest_endian;
+      probe.address = values[XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF;
+      probe.written_begin = written_address;
+      probe.written_end = written_address + written_length;
+      probe.width = dest_pitch.copy_dest_pitch;
+      probe.height = dest_pitch.copy_dest_height;
+      probe.endian =
+          dest_endian <= 3 ? xenos::Endian(dest_endian) : xenos::Endian::kNone;
+      probe.draw = frame_detail_draws_;
+      probe.submission = GetCurrentSubmission();
+      MTL::BlitCommandEncoder* snapshot_blit =
+          copy_command_buffer->blitCommandEncoder();
+      if (snapshot_blit) {
+        if (shared_memory_ && shared_memory_->GetBuffer()) {
+          probe.snapshot = device_->newBuffer(written_length,
+                                              MTL::ResourceStorageModeShared);
+          if (probe.snapshot) {
+            snapshot_blit->copyFromBuffer(shared_memory_->GetBuffer(),
+                                          written_address, probe.snapshot, 0,
+                                          written_length);
+          }
+        }
+        snapshot_blit->endEncoding();
+      }
+      resolve_probes_.push_back(probe);
     }
   }
 
@@ -7555,6 +7594,14 @@ void MetalCommandProcessor::LogResolveProbes() {
       probe_memory = static_cast<const uint8_t*>(probe->snapshot->contents());
       probe_memory_base = probe->written_begin;
     }
+    if (probe->is_color) {
+      LogColorResolveProbe(*probe, probe_memory, probe_memory_base);
+      if (probe->snapshot) {
+        probe->snapshot->release();
+      }
+      probe = resolve_probes_.erase(probe);
+      continue;
+    }
     // A 16-wide grid, as many rows as keep it about square.
     const uint32_t probe_cols = 16;
     const uint32_t probe_rows =
@@ -7773,6 +7820,207 @@ void MetalCommandProcessor::LogResolveProbes() {
       probe->edram_snapshot->release();
     }
     probe = resolve_probes_.erase(probe);
+  }
+}
+
+void MetalCommandProcessor::LogColorResolveProbe(
+    const MetalResolveProbe& probe, const uint8_t* probe_memory,
+    uint32_t probe_memory_base) {
+  // Decodes a texel of the formats resolves write into up to 4 floats. Returns
+  // the component count, 0 for a format not decoded here.
+  const auto format = xenos::ColorFormat(probe.color_format);
+  uint32_t bpp_log2 = 2;
+  uint32_t components = 4;
+  switch (format) {
+    case xenos::ColorFormat::k_8_8_8_8:
+    case xenos::ColorFormat::k_8_8_8_8_AS_16_16_16_16:
+    case xenos::ColorFormat::k_2_10_10_10:
+    case xenos::ColorFormat::k_2_10_10_10_AS_16_16_16_16:
+    case xenos::ColorFormat::k_10_11_11:
+    case xenos::ColorFormat::k_10_11_11_AS_16_16_16_16:
+    case xenos::ColorFormat::k_11_11_10:
+    case xenos::ColorFormat::k_11_11_10_AS_16_16_16_16:
+      break;
+    case xenos::ColorFormat::k_16_16:
+    case xenos::ColorFormat::k_16_16_FLOAT:
+      components = 2;
+      break;
+    case xenos::ColorFormat::k_32_FLOAT:
+      components = 1;
+      break;
+    case xenos::ColorFormat::k_16_16_16_16:
+    case xenos::ColorFormat::k_16_16_16_16_FLOAT:
+    case xenos::ColorFormat::k_32_32_FLOAT:
+      bpp_log2 = 3;
+      components = format == xenos::ColorFormat::k_32_32_FLOAT ? 2 : 4;
+      break;
+    default:
+      components = 0;
+      break;
+  }
+  auto read_words = [&](uint32_t x, uint32_t y, uint32_t* words) {
+    if (x >= probe.width || y >= probe.height) {
+      return false;
+    }
+    const uint32_t texel_address =
+        probe.address + uint32_t(texture_util::GetTiledOffset2D(
+                            int32_t(x), int32_t(y), probe.width, bpp_log2));
+    const uint32_t texel_bytes = uint32_t(1) << bpp_log2;
+    if (texel_address < probe.written_begin ||
+        texel_address + texel_bytes > probe.written_end ||
+        texel_address + texel_bytes > SharedMemory::kBufferSize) {
+      return false;
+    }
+    std::memcpy(words, probe_memory + (texel_address - probe_memory_base),
+                texel_bytes);
+    if (probe.color_endian128 == uint32_t(xenos::Endian128::k8in64) &&
+        texel_bytes == 8) {
+      const uint32_t first = xe::byte_swap(words[0]);
+      words[0] = xe::byte_swap(words[1]);
+      words[1] = first;
+    } else {
+      for (uint32_t i = 0; i < (texel_bytes >> 2); ++i) {
+        words[i] = xenos::GpuSwap(words[i], probe.endian);
+      }
+    }
+    return true;
+  };
+  auto decode = [&](const uint32_t* words, float* rgba) {
+    const uint32_t w = words[0];
+    switch (format) {
+      case xenos::ColorFormat::k_8_8_8_8:
+      case xenos::ColorFormat::k_8_8_8_8_AS_16_16_16_16:
+        for (uint32_t i = 0; i < 4; ++i) {
+          rgba[i] = float((w >> (i * 8)) & 0xFF) / 255.0f;
+        }
+        break;
+      case xenos::ColorFormat::k_2_10_10_10:
+      case xenos::ColorFormat::k_2_10_10_10_AS_16_16_16_16:
+        for (uint32_t i = 0; i < 3; ++i) {
+          rgba[i] = float((w >> (i * 10)) & 0x3FF) / 1023.0f;
+        }
+        rgba[3] = float(w >> 30) / 3.0f;
+        break;
+      case xenos::ColorFormat::k_10_11_11:
+      case xenos::ColorFormat::k_10_11_11_AS_16_16_16_16:
+        rgba[0] = float(w & 0x7FF) / 2047.0f;
+        rgba[1] = float((w >> 11) & 0x7FF) / 2047.0f;
+        rgba[2] = float(w >> 22) / 1023.0f;
+        rgba[3] = 1.0f;
+        break;
+      case xenos::ColorFormat::k_11_11_10:
+      case xenos::ColorFormat::k_11_11_10_AS_16_16_16_16:
+        rgba[0] = float(w & 0x3FF) / 1023.0f;
+        rgba[1] = float((w >> 10) & 0x7FF) / 2047.0f;
+        rgba[2] = float(w >> 21) / 2047.0f;
+        rgba[3] = 1.0f;
+        break;
+      case xenos::ColorFormat::k_16_16:
+      case xenos::ColorFormat::k_16_16_16_16:
+        // Resolves write these as unsigned normalized (the texture fetch
+        // scales them further by its sign and exponent settings).
+        for (uint32_t i = 0; i < components; ++i) {
+          rgba[i] =
+              float((words[i >> 1] >> ((i & 1) * 16)) & 0xFFFF) / 65535.0f;
+        }
+        break;
+      case xenos::ColorFormat::k_16_16_FLOAT:
+      case xenos::ColorFormat::k_16_16_16_16_FLOAT:
+        for (uint32_t i = 0; i < components; ++i) {
+          rgba[i] = xe::xenos_half_to_float(
+              uint16_t(words[i >> 1] >> ((i & 1) * 16)));
+        }
+        break;
+      case xenos::ColorFormat::k_32_FLOAT:
+      case xenos::ColorFormat::k_32_32_FLOAT:
+        for (uint32_t i = 0; i < components; ++i) {
+          std::memcpy(&rgba[i], &words[i], sizeof(float));
+        }
+        break;
+      default:
+        break;
+    }
+  };
+  // Every texel: per component the minimum, maximum and the count of non-zero
+  // values, and the counts of all-zero and non-finite texels.
+  float component_min[4] = {INFINITY, INFINITY, INFINITY, INFINITY};
+  float component_max[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  uint32_t component_nonzero[4] = {};
+  uint32_t texels = 0, zero_texels = 0, nonfinite_texels = 0;
+  double rgb_sum[3] = {};
+  for (uint32_t y = 0; y < probe.height && components; ++y) {
+    for (uint32_t x = 0; x < probe.width; ++x) {
+      uint32_t words[2] = {};
+      if (!read_words(x, y, words)) {
+        continue;
+      }
+      float rgba[4] = {};
+      decode(words, rgba);
+      ++texels;
+      bool all_zero = true, nonfinite = false;
+      for (uint32_t i = 0; i < components; ++i) {
+        if (!std::isfinite(rgba[i])) {
+          nonfinite = true;
+          continue;
+        }
+        component_min[i] = std::min(component_min[i], rgba[i]);
+        component_max[i] = std::max(component_max[i], rgba[i]);
+        if (rgba[i] != 0.0f) {
+          ++component_nonzero[i];
+          all_zero = false;
+        }
+        if (i < 3) {
+          rgb_sum[i] += rgba[i];
+        }
+      }
+      zero_texels += all_zero;
+      nonfinite_texels += nonfinite;
+    }
+  }
+  std::string components_text;
+  static const char kComponentNames[] = "rgba";
+  for (uint32_t i = 0; i < components; ++i) {
+    fmt::format_to(std::back_inserter(components_text),
+                   " {} {:.4g}..{:.4g} ({} non-zero{});", kComponentNames[i],
+                   component_min[i], component_max[i], component_nonzero[i],
+                   i < 3 && texels
+                       ? fmt::format(", average {:.4g}", rgb_sum[i] / texels)
+                       : std::string());
+  }
+  XELOGI(
+      "Frame detail color resolve after draw {}: {:08X} {}x{} format {}{}{}, "
+      "exp bias {}, endian {}; {} texels written, {} all zero, {} not "
+      "finite;{}",
+      probe.draw, probe.address, probe.width, probe.height,
+      probe.color_format, probe.color_swap ? " red/blue swapped" : "",
+      components ? "" : " (not decoded)", probe.color_exp_bias,
+      probe.color_endian128, texels, zero_texels, nonfinite_texels,
+      components_text);
+  if (!components || !texels) {
+    return;
+  }
+  // An 8x4 grid of texels, as written (red/blue as stored).
+  for (uint32_t row = 0; row < 4; ++row) {
+    const uint32_t y = (2 * row + 1) * probe.height / 8;
+    std::string grid_line;
+    for (uint32_t col = 0; col < 8; ++col) {
+      const uint32_t x = (2 * col + 1) * probe.width / 16;
+      uint32_t words[2] = {};
+      if (!read_words(x, y, words)) {
+        grid_line += " -";
+        continue;
+      }
+      float rgba[4] = {};
+      decode(words, rgba);
+      grid_line += " (";
+      for (uint32_t i = 0; i < components; ++i) {
+        fmt::format_to(std::back_inserter(grid_line), "{}{:.3g}",
+                       i ? " " : "", rgba[i]);
+      }
+      grid_line += ")";
+    }
+    XELOGI("Frame detail color resolve {:08X} y {}:{}", probe.address, y,
+           grid_line);
   }
 }
 

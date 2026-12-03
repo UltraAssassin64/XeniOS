@@ -972,7 +972,11 @@ Changes for the next build:
   (shaders, state registers, viewport, texture fetch constants raw with a
   "resolved" mark), resolves (copy registers, memory written), transfers
   (target and sources), occlusion queries, per-frame totals. Raw register
-  values are logged; decode them offline with registers.h.
+  values are logged; decode them offline with registers.h. Color resolves
+  also log what they wrote ("Frame detail color resolve", 1x only): the
+  destination format, per-component range, all-zero and non-finite counts
+  and an 8x4 texel grid, to find the pass where an image goes black
+  (Splinter Cell: Conviction title screen, 2026-12-03).
 - 198fb502 (docs only): rows for the CPU test build script, stale CI rows.
 - 028920a8: the iOS build of af206569 (run 44336513400, attempt 7) failed
   to link: new Metal sources must be listed in

@@ -738,8 +738,18 @@ class MetalCommandProcessor : public CommandProcessor {
     // Not 0: not a resolve but the EDRAM of a 24-bit unorm depth target at the
     // start of this frame detail pass (width and height in EDRAM samples).
     uint32_t pass = 0;
+    // A color resolve (the destination format, a xenos::ColorFormat) rather
+    // than depth.
+    bool is_color = false;
+    bool color_swap = false;
+    uint32_t color_format = 0;
+    int32_t color_exp_bias = 0;
+    uint32_t color_endian128 = 0;
   };
   std::vector<MetalResolveProbe> resolve_probes_;
+  void LogColorResolveProbe(const MetalResolveProbe& probe,
+                            const uint8_t* probe_memory,
+                            uint32_t probe_memory_base);
   std::chrono::steady_clock::time_point metal_perf_last_swap_{};
   std::unordered_map<uint64_t, MTL::RenderPipelineState*> msl_pipeline_cache_;
 
