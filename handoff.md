@@ -4269,6 +4269,54 @@ Changes:
   `XeniaBackgroundTrim.<slot>` (@[start, end]); a new file or Remove clears
   them.
 
+## ui folders, ui.toml and packs (owner's request, 2026-12-03)
+
+- Layout (Files > XeniOS > ui): bg_library, bg_cards, bg_shelf,
+  bg_cards_vertical, bg_cards_horizontal, bg_shelf_vertical,
+  bg_shelf_horizontal; sounds/achievement_sounds, open_sound, navigate_sound,
+  input_sound, close_sound, keyboard_sound; ui.toml; packs/<name>.toml.
+  `src/xenia/ui/ui_assets_ios.{h,mm}` owns it.
+- ui.toml (written with comments; arrays of file names per folder, in order):
+  [backgrounds] mode (off/single/layout/orientation) and the bg_* lists;
+  [backgrounds.slideshow] interval_seconds (0: each time the library opens),
+  order (shuffle/in_order), crossfade_seconds, video_loop (loop/boomerang);
+  [sounds] order and the *_sound(s) lists; [framing."<folder>/<file>"] fit,
+  vertical, wide, trim. "builtin:bg_cards.jpg" / "builtin:bg_shelf.jpg" are
+  the AutisticDirtVeggie art, listed but not copied. Without ui.toml: each
+  folder's first file (built-in art for bg_cards/bg_shelf), and the file is
+  written. Edits in Files are picked up when the file's time changes.
+- Migration (once, when there is no ui.toml): ui/backgrounds/bg_*.* and
+  their NSUserDefaults framing (XeniaBackgroundFit/Crop/Trim.<slot>), the
+  flat ui/sounds/<name>[_N].* (or sounds.toml's lists; renamed to
+  "sounds (before ui folders).toml"), and achievement_sound_path's file
+  (cvar cleared) move into the folders.
+- Settings rows stay config variables mirrored to ui.toml (read at launch and
+  whenever a settings page is built, written on save):
+  ios_library_background, ios_background_slideshow_seconds,
+  ios_background_slideshow_order, ios_background_crossfade_ms,
+  ios_background_video_loop, ios_ui_sounds_order.
+- Each folder has a page (`XeniaUIAssetFolderViewController`): tick files
+  (order ticked = slideshow order), ⓘ plays a sound or frames a background,
+  swipe to delete, Import from Files / Photos (the first import is ticked
+  alone). Packs page (`XeniaUIPacksViewController`): import a .zip or folder
+  (any part of the layout, an optional <name>.toml; legacy flat sound names
+  and backgrounds/bg_*.* are recognised; a same-named different file gets
+  " (2)"), use a pack (its choices replace those of the folders it covers),
+  forget it, export (name; everything, backgrounds or sounds; chosen files
+  plus <name>.toml, stored zip) to the share sheet.
+- Sounds: several chosen take turns at random (never the same twice) or in
+  order. Achievement sound plays from its folder (mute still silences it).
+- Library: a timer advances the slideshow (at least one play of a video's
+  trimmed part, twice for boomerang) and crossfades; interval 0 advances on
+  showLauncherOverlay. Boomerang uses forward/reverse end times and
+  AVPlayerItemDidPlayToEndTimeNotification; a video that can't play
+  backward starts over.
+- Removed: Import Sound Pack / Remove All UI Sounds / Remove All Backgrounds
+  / Remove Achievement Sound rows (enum values kept), `XeniaBackgroundSlot`
+  and the slot helpers, `InstallUISound`, `ImportUISoundPack`,
+  `RemoveAllUISounds`, `DescribeUISound`, `UISoundsDirectory`,
+  `frameBackgroundForSlot:source:`, the settings VC's pickers.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

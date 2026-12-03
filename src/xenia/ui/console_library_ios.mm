@@ -157,6 +157,9 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   double video_start_;
   double video_end_;
   BOOL video_fit_;
+  // Boomerang: no looper; the item stops at either end and turns round.
+  BOOL video_boomerang_;
+  float video_direction_;
   UIView* dim_view_;
   UIView* header_;
   UIView* body_;
@@ -497,9 +500,37 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
                       start:(double)start
                         end:(double)end
                         fit:(BOOL)fit {
+  const BOOL boomerang = self.backgroundBoomerang;
   const BOOL same = video_player_ && [video_url_ isEqual:url] && video_start_ == start &&
-                    video_end_ == end;
-  if (!same) {
+                    video_end_ == end && video_boomerang_ == boomerang;
+  if (!same && boomerang) {
+    [self stopBackgroundVideo];
+    AVPlayerItem* item = [AVPlayerItem playerItemWithURL:url];
+    if (end > start + 0.1) {
+      item.forwardPlaybackEndTime = CMTimeMakeWithSeconds(end, 600);
+    }
+    item.reversePlaybackEndTime = CMTimeMakeWithSeconds(start, 600);
+    video_player_ = [[AVQueuePlayer alloc] initWithItems:@[ item ]];
+    video_player_.muted = YES;
+    video_player_.preventsDisplaySleepDuringVideoPlayback = NO;
+    video_player_.actionAtItemEnd = AVPlayerActionAtItemEndPause;
+    if (start > 0) {
+      [video_player_ seekToTime:CMTimeMakeWithSeconds(start, 600)
+                toleranceBefore:kCMTimeZero
+                 toleranceAfter:kCMTimeZero];
+    }
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(backgroundVideoReachedEnd:)
+                                                 name:AVPlayerItemDidPlayToEndTimeNotification
+                                               object:item];
+    video_layer_ = [[AVPlayerLayer playerLayerWithPlayer:video_player_] retain];
+    [video_view_.layer addSublayer:video_layer_];
+    video_url_ = [url copy];
+    video_start_ = start;
+    video_end_ = end;
+    video_boomerang_ = YES;
+    video_direction_ = 1;
+  } else if (!same) {
     [self stopBackgroundVideo];
     AVPlayerItem* item = [AVPlayerItem playerItemWithURL:url];
     video_player_ = [[AVQueuePlayer alloc] init];
@@ -528,6 +559,8 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
     video_url_ = [url copy];
     video_start_ = start;
     video_end_ = end;
+    video_boomerang_ = NO;
+    video_direction_ = 1;
   }
   video_crop_ = crop;
   video_fit_ = fit;
@@ -543,10 +576,49 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   }
   if (self.window && !self.hidden && !_backgroundPaused &&
       [UIApplication sharedApplication].applicationState != UIApplicationStateBackground) {
-    [video_player_ play];
+    if (video_boomerang_) {
+      video_player_.rate = video_direction_;
+    } else {
+      [video_player_ play];
+    }
   } else {
     [video_player_ pause];
   }
+}
+
+// Boomerang: the item stopped at its end (forward) or its start (backward);
+// it turns round. A video that can't play backward starts over instead.
+- (void)backgroundVideoReachedEnd:(NSNotification*)notification {
+  AVPlayerItem* item = notification.object;
+  if (!video_boomerang_ || item != video_player_.currentItem) {
+    return;
+  }
+  if (video_direction_ > 0 && item.canPlayReverse) {
+    video_direction_ = -1;
+  } else {
+    video_direction_ = 1;
+    if (!item.canPlayReverse) {
+      [video_player_ seekToTime:CMTimeMakeWithSeconds(video_start_, 600)
+                toleranceBefore:kCMTimeZero
+                 toleranceAfter:kCMTimeZero];
+    }
+  }
+  [self updateBackgroundPlayback];
+}
+
+- (void)reloadBackgroundWithCrossfade:(NSTimeInterval)seconds {
+  if (seconds <= 0 || !self.window) {
+    [self reloadBackground];
+    return;
+  }
+  [UIView transitionWithView:backdrop_
+                    duration:seconds
+                     options:UIViewAnimationOptionTransitionCrossDissolve |
+                             UIViewAnimationOptionAllowUserInteraction
+                  animations:^{
+                    [self reloadBackground];
+                  }
+                  completion:nil];
 }
 
 - (void)setBackgroundPaused:(BOOL)paused {
@@ -584,6 +656,12 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
 }
 
 - (void)stopBackgroundVideo {
+  if (video_player_.currentItem) {
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:AVPlayerItemDidPlayToEndTimeNotification
+                                                  object:nil];
+  }
+  video_boomerang_ = NO;
   [video_player_ pause];
   [video_looper_ disableLooping];
   [video_layer_ removeFromSuperlayer];

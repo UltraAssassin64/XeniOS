@@ -72,6 +72,9 @@ typedef NS_ENUM(NSInteger, XeniaConsoleLibraryLayout) {
 @property(nonatomic, copy) NSURL* (^backgroundVideoProvider)(XeniaConsoleLibraryLayout layout,
                                                              BOOL vertical, CGRect* crop,
                                                              double* start, double* end, BOOL* fit);
+// A video background plays forward then backward instead of starting over
+// (set before reloadBackground).
+@property(nonatomic, assign) BOOL backgroundBoomerang;
 // Holds a video background still (while a game runs over the library).
 @property(nonatomic, assign) BOOL backgroundPaused;
 // 0..1 of black over the background, so the games stay readable.
@@ -100,6 +103,8 @@ typedef NS_ENUM(NSInteger, XeniaConsoleLibraryLayout) {
 // A cover or art that arrived later (a download), in place.
 - (void)setCover:(UIImage*)cover art:(UIImage*)art forGameAtIndex:(NSInteger)index;
 - (void)reloadBackground;
+// The same, the old background fading into the new over |seconds|.
+- (void)reloadBackgroundWithCrossfade:(NSTimeInterval)seconds;
 // The games fade in and pop up into place one after another, as the
 // dashboard's My Games does on arrival; waits for the games if there are none
 // yet.

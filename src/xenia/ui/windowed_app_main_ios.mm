@@ -65,6 +65,8 @@
 #include "xenia/ui/console_library_ios.h"
 #include "xenia/ui/console_screens_ios.h"
 #import "xenia/ui/media_editor_ios.h"
+#include "xenia/ui/ui_assets_ios.h"
+#include "xenia/ui/ui_assets_page_ios.h"
 #include "xenia/ui/ui_sounds_ios.h"
 #include "xenia/ui/shader_cache_paths_ios.h"
 #include "xenia/ui/surface_ios.h"
@@ -132,11 +134,31 @@ DEFINE_int32(ios_game_art_delay_ms, 3000,
              "screen as the game starts, in milliseconds (100 to 5000).",
              "UI");
 DEFINE_string(ios_library_background, "layout",
-              "Custom background art behind the Console theme's library "
-              "(Documents/ui/backgrounds): off, single (bg_library), layout "
-              "(bg_cards and bg_shelf) or orientation (bg_cards_vertical, "
-              "bg_cards_horizontal, bg_shelf_vertical and bg_shelf_horizontal). "
-              "Slots without a file use the art built into the app.",
+              "Background art behind the Console theme's library, from the ui "
+              "folders: off, single (bg_library), layout (bg_cards and bg_shelf) "
+              "or orientation (bg_cards_vertical, bg_cards_horizontal, "
+              "bg_shelf_vertical and bg_shelf_horizontal). Kept in ui/ui.toml, "
+              "which wins over this value.",
+              "UI");
+DEFINE_int32(ios_background_slideshow_seconds, 30,
+             "With several backgrounds chosen in a folder: seconds between them; 0 "
+             "changes it each time the library opens. Kept in ui/ui.toml.",
+             "UI");
+DEFINE_string(ios_background_slideshow_order, "shuffle",
+              "The order of a background slideshow: shuffle or in_order. Kept in "
+              "ui/ui.toml.",
+              "UI");
+DEFINE_int32(ios_background_crossfade_ms, 1000,
+             "How long one background fades into the next, in milliseconds. Kept in "
+             "ui/ui.toml.",
+             "UI");
+DEFINE_string(ios_background_video_loop, "loop",
+              "A video background: loop (starts over) or boomerang (plays forward, "
+              "then backward). Kept in ui/ui.toml.",
+              "UI");
+DEFINE_string(ios_ui_sounds_order, "shuffle",
+              "With several sounds chosen for one: shuffle (at random) or in_order. "
+              "Kept in ui/ui.toml.",
               "UI");
 DEFINE_int32(ios_library_background_dim, 35,
              "Percent of black over the library's background art (0 to 80), so "
@@ -157,8 +179,8 @@ DEFINE_string(ios_prompt_symbols_button, "RT",
               "keyboard: LT, RT, L3 or R3.",
               "UI");
 DEFINE_path(achievement_sound_path, "",
-            "Sound played with the achievement pop-up (chosen in Settings > "
-            "Interface). Empty: no sound.",
+            "Before the ui folders: the achievement pop-up's sound. A file named "
+            "here moves into ui/sounds/achievement_sounds at launch.",
             "UI");
 DECLARE_bool(show_achievement_notification);
 DECLARE_bool(mute);
@@ -693,9 +715,11 @@ enum class IOSConfigAction {
   kRemoveUISounds,
   // Settings > UI & Theme.
   kOpenUIPage,
-  // action_arg: the XeniaBackgroundSlot.
+  // A ui folder's page; action_arg: the xe::ui::ios::UIAssetFolder.
   kChooseBackground,
   kRemoveBackgrounds,
+  // The imported UI packs, and export.
+  kOpenUIPacks,
   // Shows the achievement pop-up and plays its sound, unlocking nothing.
   kTestAchievement,
 };
@@ -2009,242 +2033,93 @@ static void XeniaSetGameArtCrops(uint32_t title_id, CGRect vertical, CGRect wide
   [defaults setObject:crops forKey:@"XeniaGameArtCrops"];
 }
 
-// ---- Library backgrounds (Settings > UI > Library Background), kept in
-// Documents/ui/backgrounds as bg_<slot>.<png|jpg|jpeg|heic>. A slot with no
-// file of the user's falls back to the art bundled with the app
-// (ui_backgrounds/<slot>.*), if any, then to the broader slot.
+// ---- Library backgrounds: the files chosen in the ui folders (bg_library,
+// bg_cards, bg_shelf and the per-orientation ones; see ui_assets_ios.h).
+// Several chosen files make a slideshow.
 
-enum class XeniaBackgroundSlot : int {
-  kLibrary = 0,
-  kCards,
-  kShelf,
-  kCardsVertical,
-  kCardsHorizontal,
-  kShelfVertical,
-  kShelfHorizontal,
-  kCount,
-};
+using xe::ui::ios::UIAsset;
+using xe::ui::ios::UIAssetFolder;
 
-static const char* XeniaBackgroundSlotName(XeniaBackgroundSlot slot) {
-  static const char* const kNames[] = {
-      "bg_library",          "bg_cards",          "bg_shelf",           "bg_cards_vertical",
-      "bg_cards_horizontal", "bg_shelf_vertical", "bg_shelf_horizontal",
-  };
-  const int index = int(slot);
-  return index >= 0 && index < int(XeniaBackgroundSlot::kCount) ? kNames[index] : "";
-}
-
-static NSString* XeniaBackgroundSlotTitle(XeniaBackgroundSlot slot) {
-  switch (slot) {
-    case XeniaBackgroundSlot::kLibrary:
-      return @"Library";
-    case XeniaBackgroundSlot::kCards:
-      return @"Cards";
-    case XeniaBackgroundSlot::kShelf:
-      return @"Shelf";
-    case XeniaBackgroundSlot::kCardsVertical:
-      return @"Cards, Upright";
-    case XeniaBackgroundSlot::kCardsHorizontal:
-      return @"Cards, Wide";
-    case XeniaBackgroundSlot::kShelfVertical:
-      return @"Shelf, Upright";
-    case XeniaBackgroundSlot::kShelfHorizontal:
-      return @"Shelf, Wide";
-    default:
-      return @"";
-  }
-}
-
-static std::filesystem::path XeniaUIDirectory() {
-  NSArray* paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-  std::filesystem::path documents = paths.count > 0
-                                        ? std::filesystem::path([paths[0] UTF8String])
-                                        : std::filesystem::path([NSHomeDirectory() UTF8String]) /
-                                              "Documents";
-  return documents / "ui";
-}
-
-static std::filesystem::path XeniaBackgroundsDirectory() {
-  return XeniaUIDirectory() / "backgrounds";
-}
-
-static NSArray<NSString*>* XeniaBackgroundExtensions() {
-  return @[ @"png", @"jpg", @"jpeg", @"heic", @"webp", @"gif", @"mp4", @"mov", @"m4v" ];
-}
-
-// The user's file for the slot (and, with |bundled|, else the art bundled
-// with the app); nil if none.
-static NSString* XeniaBackgroundPath(XeniaBackgroundSlot slot, BOOL bundled = YES) {
-  NSString* name = [NSString stringWithUTF8String:XeniaBackgroundSlotName(slot)];
-  NSString* folder = [NSString stringWithUTF8String:XeniaBackgroundsDirectory().c_str()];
-  NSFileManager* files = [NSFileManager defaultManager];
-  for (NSString* extension in XeniaBackgroundExtensions()) {
-    NSString* path =
-        [folder stringByAppendingPathComponent:[name stringByAppendingPathExtension:extension]];
-    if ([files fileExistsAtPath:path]) {
-      return path;
-    }
-  }
-  if (!bundled) {
-    return nil;
-  }
-  for (NSString* extension in XeniaBackgroundExtensions()) {
-    NSString* path = [[NSBundle mainBundle] pathForResource:name
-                                                     ofType:extension
-                                                inDirectory:@"ui_backgrounds"];
-    if (path) {
-      return path;
-    }
-  }
-  return nil;
-}
-
-static NSString* XeniaBackgroundFitKey(XeniaBackgroundSlot slot) {
-  return [NSString stringWithFormat:@"XeniaBackgroundFit.%s", XeniaBackgroundSlotName(slot)];
-}
-
-// Scaled to fit (else cropped to fill), as chosen when the art was picked.
-static BOOL XeniaBackgroundFits(XeniaBackgroundSlot slot) {
-  return [[NSUserDefaults standardUserDefaults] boolForKey:XeniaBackgroundFitKey(slot)];
-}
-
-// A video background (played muted, looping its trimmed part).
-static BOOL XeniaIsVideoBackground(NSString* path) {
-  return [@[ @"mp4", @"mov", @"m4v" ] containsObject:path.pathExtension.lowercaseString];
-}
-
-// The framing chosen in the editor: a crop per orientation ({vertical, wide},
-// in 0..1 of the picture) and a video's trim (@[start, end], seconds).
-static NSString* XeniaBackgroundCropKey(XeniaBackgroundSlot slot) {
-  return [NSString stringWithFormat:@"XeniaBackgroundCrop.%s", XeniaBackgroundSlotName(slot)];
-}
-
-static NSString* XeniaBackgroundTrimKey(XeniaBackgroundSlot slot) {
-  return [NSString stringWithFormat:@"XeniaBackgroundTrim.%s", XeniaBackgroundSlotName(slot)];
-}
-
-// CGRectNull: the largest centred crop.
-static CGRect XeniaBackgroundCrop(XeniaBackgroundSlot slot, BOOL vertical) {
-  NSDictionary* crops =
-      [[NSUserDefaults standardUserDefaults] dictionaryForKey:XeniaBackgroundCropKey(slot)];
-  id value = crops[vertical ? @"vertical" : @"wide"];
-  return [value isKindOfClass:[NSString class]] ? XeniaCropFromString(value) : CGRectNull;
-}
-
-// End 0: the video's end.
-static void XeniaBackgroundTrim(XeniaBackgroundSlot slot, double* start, double* end) {
-  NSArray* trim =
-      [[NSUserDefaults standardUserDefaults] arrayForKey:XeniaBackgroundTrimKey(slot)];
-  *start = 0;
-  *end = 0;
-  if (trim.count == 2 && [trim[0] isKindOfClass:[NSNumber class]] &&
-      [trim[1] isKindOfClass:[NSNumber class]]) {
-    *start = std::max(0.0, [trim[0] doubleValue]);
-    *end = std::max(0.0, [trim[1] doubleValue]);
-  }
-}
-
-static void XeniaClearBackgroundFraming(XeniaBackgroundSlot slot) {
-  NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
-  [defaults removeObjectForKey:XeniaBackgroundCropKey(slot)];
-  [defaults removeObjectForKey:XeniaBackgroundTrimKey(slot)];
-}
-
-// Bumped whenever a background changes, so the library loads it again.
-static NSUInteger g_xenia_background_generation = 1;
-
-static NSString* XeniaBackgroundDescription(XeniaBackgroundSlot slot) {
-  NSString* path = XeniaBackgroundPath(slot);
-  if (!path) {
-    return @"None";
-  }
-  NSString* folder = [NSString stringWithUTF8String:XeniaBackgroundsDirectory().c_str()];
-  const BOOL bundled = ![path hasPrefix:folder];
-  const BOOL framed = !CGRectIsNull(XeniaBackgroundCrop(slot, YES)) ||
-                      !CGRectIsNull(XeniaBackgroundCrop(slot, NO));
-  return [NSString stringWithFormat:@"%@%@ · %@", path.lastPathComponent,
-                                    bundled ? @" (built in)" : @"",
-                                    XeniaBackgroundFits(slot) ? @"Scaled to fit"
-                                    : framed                  ? @"Framed"
-                                                              : @"Cropped to fill"];
-}
-
-// Copies the art into the slot (removing the slot's other file types) and
-// records how it's fitted.
-static bool XeniaInstallBackground(XeniaBackgroundSlot slot, const std::filesystem::path& source,
-                                   NSString* extension, BOOL fit, std::string* error) {
-  std::error_code ec;
-  const std::filesystem::path folder = XeniaBackgroundsDirectory();
-  std::filesystem::create_directories(folder, ec);
-  const std::string name = XeniaBackgroundSlotName(slot);
-  for (NSString* other in XeniaBackgroundExtensions()) {
-    std::filesystem::remove(folder / (name + "." + std::string([other UTF8String])), ec);
-  }
-  XeniaClearBackgroundFraming(slot);
-  NSString* ext = extension.length ? extension.lowercaseString : @"png";
-  if (![XeniaBackgroundExtensions() containsObject:ext]) {
-    ext = @"png";
-  }
-  const std::filesystem::path destination = folder / (name + "." + std::string([ext UTF8String]));
-  ec.clear();
-  std::filesystem::copy_file(source, destination,
-                             std::filesystem::copy_options::overwrite_existing, ec);
-  if (ec) {
-    if (error) {
-      *error = ec.message();
-    }
-    return false;
-  }
-  [[NSUserDefaults standardUserDefaults] setBool:fit forKey:XeniaBackgroundFitKey(slot)];
-  ++g_xenia_background_generation;
-  return true;
-}
-
-static void XeniaRemoveBackgrounds() {
-  std::error_code ec;
-  std::filesystem::remove_all(XeniaBackgroundsDirectory(), ec);
-  for (int i = 0; i < int(XeniaBackgroundSlot::kCount); ++i) {
-    [[NSUserDefaults standardUserDefaults]
-        removeObjectForKey:XeniaBackgroundFitKey(XeniaBackgroundSlot(i))];
-    XeniaClearBackgroundFraming(XeniaBackgroundSlot(i));
-  }
-  ++g_xenia_background_generation;
-}
-
-// The slots the library looks in for a layout and orientation, most
-// specific first, under the Library Background setting.
-static std::vector<XeniaBackgroundSlot> XeniaBackgroundSlotsFor(BOOL shelf, BOOL vertical) {
-  const std::string mode = ToLowerAsciiCopy(cvars::ios_library_background);
-  std::vector<XeniaBackgroundSlot> slots;
+// The folders the library looks in for a layout and orientation, most
+// specific first, under the background mode; "single" with nothing in
+// bg_library falls back to the layout's (the built-in art).
+static std::vector<UIAssetFolder> XeniaBackgroundFoldersFor(BOOL shelf, BOOL vertical) {
+  const std::string mode = xe::ui::ios::UIBackgroundMode();
+  const UIAssetFolder layout = shelf ? UIAssetFolder::kBgShelf : UIAssetFolder::kBgCards;
+  std::vector<UIAssetFolder> folders;
   if (mode == "orientation") {
-    slots.push_back(shelf ? (vertical ? XeniaBackgroundSlot::kShelfVertical
-                                      : XeniaBackgroundSlot::kShelfHorizontal)
-                          : (vertical ? XeniaBackgroundSlot::kCardsVertical
-                                      : XeniaBackgroundSlot::kCardsHorizontal));
+    folders.push_back(shelf ? (vertical ? UIAssetFolder::kBgShelfVertical
+                                        : UIAssetFolder::kBgShelfHorizontal)
+                            : (vertical ? UIAssetFolder::kBgCardsVertical
+                                        : UIAssetFolder::kBgCardsHorizontal));
+    folders.push_back(layout);
+    folders.push_back(UIAssetFolder::kBgLibrary);
+  } else if (mode == "layout") {
+    folders.push_back(layout);
+    folders.push_back(UIAssetFolder::kBgLibrary);
+  } else if (mode == "single") {
+    folders.push_back(UIAssetFolder::kBgLibrary);
+    folders.push_back(layout);
   }
-  if (mode == "orientation" || mode == "layout") {
-    slots.push_back(shelf ? XeniaBackgroundSlot::kShelf : XeniaBackgroundSlot::kCards);
-  }
-  if (mode == "orientation" || mode == "layout" || mode == "single") {
-    slots.push_back(XeniaBackgroundSlot::kLibrary);
-  }
-  return slots;
+  return folders;
 }
 
-// The decoded art, kept while its file and the generation stay the same.
+// The slideshow: each folder's place in its chosen files, and a count of the
+// changes (so the library reloads).
+static std::map<int, size_t>& XeniaBackgroundPositions() {
+  static std::map<int, size_t> positions;
+  return positions;
+}
+static NSUInteger g_xenia_background_step = 0;
+
+// The background shown now for a layout and orientation; false for none.
+static bool XeniaCurrentBackground(BOOL shelf, BOOL vertical, UIAssetFolder* folder_out,
+                                   UIAsset* asset_out) {
+  for (UIAssetFolder folder : XeniaBackgroundFoldersFor(shelf, vertical)) {
+    const std::vector<UIAsset> chosen = xe::ui::ios::SelectedUIAssets(folder);
+    if (!chosen.empty()) {
+      *folder_out = folder;
+      *asset_out = chosen[XeniaBackgroundPositions()[int(folder)] % chosen.size()];
+      return true;
+    }
+  }
+  return false;
+}
+
+// The next background of every slideshow: in order, or at random (never the
+// same one twice in a row).
+static void XeniaAdvanceBackgrounds() {
+  const bool shuffle = xe::ui::ios::GetUISlideshow().shuffle;
+  for (int i = 0; i < int(UIAssetFolder::kCount); ++i) {
+    const UIAssetFolder folder = UIAssetFolder(i);
+    if (!xe::ui::ios::IsBackgroundFolder(folder)) {
+      continue;
+    }
+    const size_t count = xe::ui::ios::SelectedUIAssets(folder).size();
+    if (count < 2) {
+      continue;
+    }
+    size_t& position = XeniaBackgroundPositions()[i];
+    const size_t current = position % count;
+    position = shuffle ? (current + 1 + arc4random_uniform(uint32_t(count - 1))) % count
+                       : (current + 1) % count;
+  }
+  ++g_xenia_background_step;
+}
+
+// The decoded art (a GIF plays), kept while ui.toml stays the same.
 static UIImage* XeniaLoadBackground(NSString* path) {
   static NSMutableDictionary<NSString*, UIImage*>* cache = nil;
-  static NSUInteger cache_generation = 0;
+  static uint64_t cache_generation = 0;
   if (!cache) {
     cache = [[NSMutableDictionary alloc] init];
   }
-  if (cache_generation != g_xenia_background_generation) {
+  if (cache_generation != xe::ui::ios::UIAssetsGeneration()) {
     [cache removeAllObjects];
-    cache_generation = g_xenia_background_generation;
+    cache_generation = xe::ui::ios::UIAssetsGeneration();
   }
   UIImage* image = cache[path];
   if (!image) {
-    // A GIF plays (a single-frame one is a still).
     image = [path.pathExtension.lowercaseString isEqualToString:@"gif"]
                 ? XeniaImageFromData([NSData dataWithContentsOfFile:path])
                 : [UIImage imageWithContentsOfFile:path];
@@ -2262,13 +2137,13 @@ static UIImage* XeniaLoadFramedBackground(NSString* path, CGRect crop) {
     return image;
   }
   static NSMutableDictionary<NSString*, UIImage*>* cache = nil;
-  static NSUInteger cache_generation = 0;
+  static uint64_t cache_generation = 0;
   if (!cache) {
     cache = [[NSMutableDictionary alloc] init];
   }
-  if (cache_generation != g_xenia_background_generation) {
+  if (cache_generation != xe::ui::ios::UIAssetsGeneration()) {
     [cache removeAllObjects];
-    cache_generation = g_xenia_background_generation;
+    cache_generation = xe::ui::ios::UIAssetsGeneration();
   }
   NSString* key = [path stringByAppendingFormat:@"|%@", XeniaStringFromCrop(crop)];
   UIImage* framed = cache[key];
@@ -2281,27 +2156,66 @@ static UIImage* XeniaLoadFramedBackground(NSString* path, CGRect crop) {
   return framed;
 }
 
-// The background file for a layout and orientation: the user's art for the
-// most specific slot, else the art bundled with the app (bg_cards and
-// bg_shelf, by AutisticDirtVeggie), the layout's own when only one background
-// is used. |slot_out| gets the slot whose framing applies.
-static NSString* XeniaResolveBackground(BOOL shelf, BOOL vertical, XeniaBackgroundSlot* slot_out) {
-  std::vector<XeniaBackgroundSlot> slots = XeniaBackgroundSlotsFor(shelf, vertical);
-  for (int pass = 0; pass < 2; ++pass) {
-    if (pass == 1 && !slots.empty()) {
-      slots.push_back(shelf ? XeniaBackgroundSlot::kShelf : XeniaBackgroundSlot::kCards);
-    }
-    for (XeniaBackgroundSlot slot : slots) {
-      NSString* path = XeniaBackgroundPath(slot, pass == 1);
-      if (path) {
-        *slot_out = slot;
-        return path;
-      }
-    }
-  }
-  return nil;
+// The crop for an orientation; CGRectNull for the largest centred one.
+static CGRect XeniaFramingCrop(const xe::ui::ios::UIAssetFraming& framing, BOOL vertical) {
+  const std::string& text = vertical ? framing.vertical : framing.wide;
+  return text.empty() ? CGRectNull : XeniaCropFromString(ToNSString(text));
 }
 
+// The settings in ui.toml that Settings shows as config rows: read into the
+// config variables (at launch, and when ui.toml changed in Files), and
+// written back when Settings saves.
+static void XeniaSyncUIAssetSettings(bool from_ui_toml) {
+  if (from_ui_toml) {
+    xe::ui::ios::ReloadUIAssets();
+    const xe::ui::ios::UISlideshow slideshow = xe::ui::ios::GetUISlideshow();
+    SetConfigVarString("ios_library_background", xe::ui::ios::UIBackgroundMode());
+    SetConfigVarInt32("ios_background_slideshow_seconds", slideshow.interval_seconds);
+    SetConfigVarString("ios_background_slideshow_order",
+                       slideshow.shuffle ? "shuffle" : "in_order");
+    SetConfigVarInt32("ios_background_crossfade_ms",
+                      int32_t(std::lround(slideshow.crossfade_seconds * 1000)));
+    SetConfigVarString("ios_background_video_loop", slideshow.boomerang ? "boomerang" : "loop");
+    SetConfigVarString("ios_ui_sounds_order",
+                       xe::ui::ios::UISoundsShuffle() ? "shuffle" : "in_order");
+    return;
+  }
+  xe::ui::ios::SetUIBackgroundMode(ToLowerAsciiCopy(cvars::ios_library_background));
+  xe::ui::ios::UISlideshow slideshow;
+  slideshow.interval_seconds = std::clamp(cvars::ios_background_slideshow_seconds, 0, 86400);
+  slideshow.shuffle = ToLowerAsciiCopy(cvars::ios_background_slideshow_order) != "in_order";
+  slideshow.crossfade_seconds = std::clamp(cvars::ios_background_crossfade_ms, 0, 10000) / 1000.0;
+  slideshow.boomerang = ToLowerAsciiCopy(cvars::ios_background_video_loop) == "boomerang";
+  xe::ui::ios::SetUISlideshow(slideshow);
+  xe::ui::ios::SetUISoundsShuffle(ToLowerAsciiCopy(cvars::ios_ui_sounds_order) != "in_order");
+}
+
+// Before the ui folders, the achievement sound was one file named by
+// achievement_sound_path (kept in Documents); it moves into
+// ui/sounds/achievement_sounds, once.
+static void XeniaMoveAchievementSound() {
+  if (cvars::achievement_sound_path.empty()) {
+    return;
+  }
+  std::filesystem::path path = cvars::achievement_sound_path;
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    // The container can move (reinstall, update); the copy was in Documents.
+    path = xe_get_ios_documents_path() / path.filename();
+  }
+  if (std::filesystem::exists(path, ec)) {
+    std::string error;
+    if (xe::ui::ios::ImportUIAsset(UIAssetFolder::kAchievementSounds, path, true, nullptr,
+                                   &error)) {
+      std::filesystem::remove(path, ec);
+    } else {
+      XELOGW("Achievement sound could not be moved into the ui folder: {}", error);
+      return;
+    }
+  }
+  SetConfigVarString("achievement_sound_path", "");
+  config::SaveConfig();
+}
 
 bool LooksLikeHexIdentifier(const std::string& value, size_t min_length = 8,
                             size_t max_length = 32) {
@@ -2511,40 +2425,12 @@ static NSString* xe_installed_content_kind_label(IOSInstalledContentKind kind) {
   return @"Content";
 }
 
-// Plays achievement_sound_path once, unless audio is muted. AVAudioPlayer
-// mixes with the game's audio output without changing it.
+// Plays one of the chosen achievement sounds (ui/sounds/achievement_sounds),
+// unless audio is muted. AVAudioPlayer mixes with the game's audio output
+// without changing it.
 static void xe_play_achievement_sound() {
-  static AVAudioPlayer* player = nil;
-  if (cvars::achievement_sound_path.empty() || cvars::mute) {
-    return;
-  }
-  std::filesystem::path sound_path = cvars::achievement_sound_path;
-  std::error_code ec;
-  if (!std::filesystem::exists(sound_path, ec)) {
-    // The stored path is absolute, and the app's data container can move
-    // (reinstall, update); the copy is always kept in Documents, so look there.
-    const std::filesystem::path moved_path =
-        xe_get_ios_documents_path() / sound_path.filename();
-    if (!std::filesystem::exists(moved_path, ec)) {
-      XELOGW("Achievement sound file not found: {}", sound_path.string());
-      return;
-    }
-    sound_path = moved_path;
-  }
-  NSURL* url = [NSURL fileURLWithPath:ToNSString(sound_path.string())];
-  if (!player || ![player.url isEqual:url]) {
-    [player release];
-    NSError* error = nil;
-    player = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&error];
-    if (!player) {
-      XELOGE("Achievement sound could not be loaded: {}",
-             error ? std::string([error.localizedDescription UTF8String]) : std::string());
-      return;
-    }
-    [player prepareToPlay];
-  }
-  player.currentTime = 0;
-  if (![player play]) {
+  if (!cvars::mute && !xe::ui::ios::PlayAchievementSound() &&
+      !xe::ui::ios::SelectedUIAssets(xe::ui::ios::UIAssetFolder::kAchievementSounds).empty()) {
     XELOGW("Achievement sound did not start playing");
   }
 }
@@ -2553,18 +2439,13 @@ static void xe_play_achievement_sound() {
 // session), for a test pop-up: whether a silent pop-up is a missing file, a
 // muted app or the ring/silent switch.
 static void xe_log_achievement_sound_state(NSString* name, uint32_t gamerscore) {
-  std::string sound = "none chosen";
-  if (!cvars::achievement_sound_path.empty()) {
-    std::error_code ec;
-    const std::filesystem::path path = cvars::achievement_sound_path;
-    const std::filesystem::path in_documents = xe_get_ios_documents_path() / path.filename();
-    if (std::filesystem::exists(path, ec)) {
-      sound = path.string() + " (found)";
-    } else if (std::filesystem::exists(in_documents, ec)) {
-      sound = in_documents.string() + " (found in Documents)";
-    } else {
-      sound = path.string() + " (NOT FOUND)";
-    }
+  std::string sound;
+  for (const auto& asset :
+       xe::ui::ios::SelectedUIAssets(xe::ui::ios::UIAssetFolder::kAchievementSounds)) {
+    sound += (sound.empty() ? "" : ", ") + asset.path.string();
+  }
+  if (sound.empty()) {
+    sound = "none chosen";
   }
   AVAudioSession* session = [AVAudioSession sharedInstance];
   XELOGI("Test achievement \"{}\" ({}G), not saved to any profile: sound {}, mute {}, "
@@ -4744,6 +4625,8 @@ bool IsDeveloperOnlySetting(const std::string& key) {
 
 std::vector<IOSConfigSection> BuildIOSConfigSections() {
   std::vector<IOSConfigSection> sections;
+  // ui.toml may have been edited in Files: its settings show as rows.
+  XeniaSyncUIAssetSettings(true);
 
   // First, so a capture is a tap away during the game.
   IOSConfigSection frame_capture;
@@ -4997,14 +4880,14 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
   backgrounds.page = "ui";
   backgrounds.title = "Library Background";
   backgrounds.footer =
-      "Kept in Files > XeniOS > ui > backgrounds. Wide art: 2880 x 1620; upright: 1620 x "
-      "2880; one image for both: 2880 x 2880 with what matters in the middle. PNG or JPEG. "
-      "After changing Background, save to see its rows.";
+      "Each background has a folder in Files > XeniOS > ui (bg_cards, bg_shelf and so on); "
+      "open one to choose, import and frame its art. Wide art: 2880 x 1620; upright: 1620 x "
+      "2880. Images, GIFs and videos. After changing Background, save to see its rows.";
   AddStringChoiceSetting(backgrounds.items, "ios_library_background", "Background",
-                         "Art behind the library: one image, one per layout (Cards and "
-                         "Shelf), or one per layout and orientation. Slots without art of "
-                         "your own use the built-in Xbox-style art. Off: the theme's "
-                         "gradient.",
+                         "Art behind the library: one for the Library, one per layout "
+                         "(Cards and Shelf), or one per layout and orientation (falling back "
+                         "to the layout's). Cards and Shelf start with the built-in "
+                         "Xbox-style art. Off: the theme's gradient.",
                          "layout",
                          {{"Off", "off"},
                           {"One for the Library", "single"},
@@ -5014,27 +4897,63 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                    "Darkens the art so the games stay readable.", 35, 0, 80, 5, "percent");
   {
     const std::string mode = ToLowerAsciiCopy(cvars::ios_library_background);
-    std::vector<XeniaBackgroundSlot> slots;
+    std::vector<xe::ui::ios::UIAssetFolder> folders;
     if (mode == "single") {
-      slots = {XeniaBackgroundSlot::kLibrary};
+      folders = {xe::ui::ios::UIAssetFolder::kBgLibrary};
     } else if (mode == "layout") {
-      slots = {XeniaBackgroundSlot::kCards, XeniaBackgroundSlot::kShelf};
+      folders = {xe::ui::ios::UIAssetFolder::kBgCards, xe::ui::ios::UIAssetFolder::kBgShelf};
     } else if (mode == "orientation") {
-      slots = {XeniaBackgroundSlot::kCardsHorizontal, XeniaBackgroundSlot::kCardsVertical,
-               XeniaBackgroundSlot::kShelfHorizontal, XeniaBackgroundSlot::kShelfVertical};
+      folders = {xe::ui::ios::UIAssetFolder::kBgCardsHorizontal,
+                 xe::ui::ios::UIAssetFolder::kBgCardsVertical,
+                 xe::ui::ios::UIAssetFolder::kBgShelfHorizontal,
+                 xe::ui::ios::UIAssetFolder::kBgShelfVertical,
+                 xe::ui::ios::UIAssetFolder::kBgCards,
+                 xe::ui::ios::UIAssetFolder::kBgShelf};
     }
-    for (XeniaBackgroundSlot slot : slots) {
+    for (xe::ui::ios::UIAssetFolder folder : folders) {
       AddActionSetting(backgrounds.items, IOSConfigAction::kChooseBackground,
-                       std::string("Choose ") + [XeniaBackgroundSlotTitle(slot) UTF8String] +
-                           " Background…",
-                       [XeniaBackgroundDescription(slot) UTF8String], int(slot));
-    }
-    if (!slots.empty()) {
-      AddActionSetting(backgrounds.items, IOSConfigAction::kRemoveBackgrounds,
-                       "Remove All Backgrounds", "Back to the theme's gradient.");
+                       std::string(xe::ui::ios::UIAssetFolderTitle(folder)) + " Backgrounds…",
+                       xe::ui::ios::DescribeUIAssets(folder), int(folder));
     }
   }
   sections.push_back(std::move(backgrounds));
+
+  IOSConfigSection slideshow;
+  slideshow.page = "ui";
+  slideshow.title = "Background Slideshow";
+  slideshow.footer =
+      "When a folder has several backgrounds ticked, they take turns. A video stays up for "
+      "at least one play of its trimmed part. A single video just keeps looping.";
+  AddChoiceSetting(slideshow.items, IOSConfigControlType::kChoiceInt32,
+                   "ios_background_slideshow_seconds", "Change Every",
+                   "How long each background stays.", 30,
+                   {{"Each Time the Library Opens", 0},
+                    {"10 Seconds", 10},
+                    {"30 Seconds", 30},
+                    {"1 Minute", 60},
+                    {"5 Minutes", 300},
+                    {"15 Minutes", 900}});
+  AddStringChoiceSetting(slideshow.items, "ios_background_slideshow_order", "Order",
+                         "Shuffle never shows the same one twice in a row.", "shuffle",
+                         {{"Shuffle", "shuffle"}, {"In Order", "in_order"}});
+  AddSliderSetting(slideshow.items, "ios_background_crossfade_ms", "Crossfade",
+                   "How long one background fades into the next.", 1000, 0, 3000, 250,
+                   "seconds");
+  AddStringChoiceSetting(slideshow.items, "ios_background_video_loop", "Video Loop",
+                         "Loop starts a video over; Boomerang plays it forward, then "
+                         "backward, with no pause.",
+                         "loop", {{"Loop", "loop"}, {"Boomerang", "boomerang"}});
+  sections.push_back(std::move(slideshow));
+
+  IOSConfigSection packs;
+  packs.page = "ui";
+  packs.title = "Packs";
+  packs.footer =
+      "A pack is a .zip laid out like the ui folder, with any of its backgrounds and sounds. "
+      "Importing one adds its files; its choices apply when you pick it.";
+  AddActionSetting(packs.items, IOSConfigAction::kOpenUIPacks, "Background & Sound Packs…",
+                   "Import, use or export a pack.");
+  sections.push_back(std::move(packs));
 
   IOSConfigSection launch;
   launch.page = "ui";
@@ -5078,18 +4997,17 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
   ui_sounds.title = "Sounds";
   if (cvars::ios_console_prompts || console_theme) {
     ui_sounds.footer =
-        "Kept in Files > XeniOS > ui > sounds as open, navigate, input, close and keyboard "
-        "(any audio type). Numbered copies such as keyboard_1 and keyboard_2 play in turn. "
-        "A sounds.toml in the folder can name the files instead, under [sounds], as a path "
-        "or a list of paths relative to the folder. A sound with no file is silent.";
+        "Each sound has a folder in Files > XeniOS > ui > sounds (open_sound, "
+        "navigate_sound and so on); open one to choose and import its files. Several ticked "
+        "take turns. None ticked: silent.";
     AddBoolSetting(ui_sounds.items, "ios_prompt_sounds", "UI Sounds",
                    "Plays the sounds below in the Xbox-style prompts, the Guide and the "
                    "library. Muting audio mutes them too.",
                    true);
-    AddActionSetting(ui_sounds.items, IOSConfigAction::kImportUISoundPack,
-                     "Import Sound Pack…",
-                     "A .zip or a folder laid out like ui/sounds. Replaces the sounds "
-                     "below.");
+    AddStringChoiceSetting(ui_sounds.items, "ios_ui_sounds_order", "Sound Order",
+                           "With several files ticked for a sound: at random (never the same "
+                           "one twice in a row) or in order.",
+                           "shuffle", {{"Random", "shuffle"}, {"In Order", "in_order"}});
     const std::pair<IOSConfigAction, xe::ui::ios::UISound> sound_rows[] = {
         {IOSConfigAction::kChooseUISoundOpen, xe::ui::ios::UISound::kOpen},
         {IOSConfigAction::kChooseUISoundNavigate, xe::ui::ios::UISound::kNavigate},
@@ -5099,10 +5017,8 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
     };
     for (const auto& row : sound_rows) {
       AddActionSetting(ui_sounds.items, row.first, UISoundRowTitle(row.second),
-                       xe::ui::ios::DescribeUISound(row.second));
+                       xe::ui::ios::DescribeUIAssets(xe::ui::ios::UISoundFolder(row.second)));
     }
-    AddActionSetting(ui_sounds.items, IOSConfigAction::kRemoveUISounds, "Remove All UI Sounds",
-                     "Every prompt goes silent.");
     sections.push_back(std::move(ui_sounds));
   }
 
@@ -5114,11 +5030,8 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "unlocks, in the Xbox-style prompts' theme. Applies at once.",
                  true);
   AddActionSetting(popups.items, IOSConfigAction::kChooseAchievementSound,
-                   "Choose Achievement Sound…",
-                   "Plays with the pop-up. Pick an audio file; a copy is kept by the app. "
-                   "It plays alongside the game's audio and doesn't change it.");
-  AddActionSetting(popups.items, IOSConfigAction::kClearAchievementSound,
-                   "Remove Achievement Sound", "The pop-up shows without a sound.");
+                   "Achievement Sounds…",
+                   xe::ui::ios::DescribeUIAssets(xe::ui::ios::UIAssetFolder::kAchievementSounds));
   AddActionSetting(popups.items, IOSConfigAction::kTestAchievement, "Test Achievement…",
                    "Shows the pop-up with a name and gamerscore of your choice and plays the "
                    "sound, to check them. Nothing is unlocked or saved to a profile; "
@@ -5421,6 +5334,7 @@ bool ApplyIOSConfigSections(const std::vector<IOSConfigSection>& sections) {
       cvars::ios_console_prompts == prompts_before && !prompts_before) {
     ok &= SetConfigVarBool("ios_console_prompts", true);
   }
+  XeniaSyncUIAssetSettings(false);
   config::SaveConfig();
   XeniaRefreshDeveloperMode();
   return ok;
@@ -5556,6 +5470,15 @@ toml::table BuildGameConfigTable(const std::vector<IOSConfigSection>& sections,
 }
 
 }  // namespace
+
+// At launch, after the config is read: the ui folders and ui.toml (made,
+// and files from before them moved in), the achievement sound moved in, and
+// ui.toml's settings into the config variables.
+void XeniaPrepareUIAssets() {
+  xe::ui::ios::ReloadUIAssets();
+  XeniaMoveAchievementSound();
+  XeniaSyncUIAssetSettings(true);
+}
 
 @interface XeniaConfigViewController : UITableViewController
 @end
@@ -9540,8 +9463,7 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
 
 @end
 
-@interface XeniaConfigViewController () <UISearchBarDelegate, UIDocumentPickerDelegate,
-                                         PHPickerViewControllerDelegate>
+@interface XeniaConfigViewController () <UISearchBarDelegate>
 // The settings of one game (its config/<title id>.config.toml overrides).
 - (instancetype)initWithGameTitleId:(uint32_t)title_id title:(NSString*)title;
 // A page of its own (IOSConfigSection::page): "ui" is Settings > UI & Theme.
@@ -10223,335 +10145,57 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
 
 // Shows the UI Sounds rows' current files after a change.
 - (void)refreshUISoundRows {
-  for (IOSConfigSection& section : sections_) {
-    for (IOSConfigItem& item : section.items) {
-      const xe::ui::ios::UISound sound = UISoundForAction(item.action);
-      if (sound != xe::ui::ios::UISound::kCount) {
-        item.subtitle = xe::ui::ios::DescribeUISound(sound);
-      }
-    }
-  }
-  [self.tableView reloadData];
+  [self refreshAssetRows];
 }
 
-// Shows the background rows' current files after a change.
 - (void)refreshBackgroundRows {
+  [self refreshAssetRows];
+}
+
+// The ui folder rows show what's chosen in each, after a change.
+- (void)refreshAssetRows {
   for (IOSConfigSection& section : sections_) {
     for (IOSConfigItem& item : section.items) {
-      if (item.action == IOSConfigAction::kChooseBackground) {
-        item.subtitle =
-            [XeniaBackgroundDescription(XeniaBackgroundSlot(item.action_arg)) UTF8String];
+      switch (item.action) {
+        case IOSConfigAction::kChooseBackground:
+          item.subtitle = xe::ui::ios::DescribeUIAssets(UIAssetFolder(item.action_arg));
+          break;
+        case IOSConfigAction::kChooseAchievementSound:
+          item.subtitle = xe::ui::ios::DescribeUIAssets(UIAssetFolder::kAchievementSounds);
+          break;
+        default: {
+          const xe::ui::ios::UISound sound = UISoundForAction(item.action);
+          if (sound != xe::ui::ios::UISound::kCount) {
+            item.subtitle = xe::ui::ios::DescribeUIAssets(xe::ui::ios::UISoundFolder(sound));
+          }
+        } break;
       }
     }
   }
   [self.tableView reloadData];
 }
 
-// A background from Photos or Files.
-- (void)chooseBackgroundForSlot:(int)slot sourceView:(UIView*)source_view {
-  UIAlertController* sheet = [UIAlertController
-      alertControllerWithTitle:[NSString stringWithFormat:@"%@ Background",
-                                                          XeniaBackgroundSlotTitle(
-                                                              XeniaBackgroundSlot(slot))]
-                       message:nil
-                preferredStyle:UIAlertControllerStyleActionSheet];
-  [sheet addAction:[UIAlertAction actionWithTitle:@"Photos"
-                                            style:UIAlertActionStyleDefault
-                                          handler:^(__unused UIAlertAction* action) {
-                                            picker_action_ = IOSConfigAction::kChooseBackground;
-                                            picker_action_arg_ = slot;
-                                            PHPickerConfiguration* configuration =
-                                                [[[PHPickerConfiguration alloc] init]
-                                                    autorelease];
-                                            configuration.filter = [PHPickerFilter
-                                                anyFilterMatchingSubfilters:@[
-                                                  [PHPickerFilter imagesFilter],
-                                                  [PHPickerFilter videosFilter]
-                                                ]];
-                                            // GIFs and videos as they are.
-                                            configuration.preferredAssetRepresentationMode =
-                                                PHPickerConfigurationAssetRepresentationModeCurrent;
-                                            configuration.selectionLimit = 1;
-                                            PHPickerViewController* picker =
-                                                [[[PHPickerViewController alloc]
-                                                    initWithConfiguration:configuration]
-                                                    autorelease];
-                                            picker.delegate = self;
-                                            [self presentViewController:picker
-                                                               animated:YES
-                                                             completion:nil];
-                                          }]];
-  [sheet addAction:[UIAlertAction actionWithTitle:@"Files"
-                                            style:UIAlertActionStyleDefault
-                                          handler:^(__unused UIAlertAction* action) {
-                                            picker_action_arg_ = slot;
-                                            [self presentPickerForAction:IOSConfigAction::
-                                                                             kChooseBackground
-                                                                   types:@[
-                                                                     UTTypeImage, UTTypeMovie
-                                                                   ]];
-                                          }]];
-  if (XeniaBackgroundPath(XeniaBackgroundSlot(slot))) {
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Frame Current"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction* action) {
-                                              [self frameBackgroundForSlot:slot source:nil];
-                                            }]];
+// After a pack is used: its background mode and slideshow show in the rows
+// (unless there are unsaved edits, which stay).
+- (void)reloadSectionsAfterPack {
+  if (hasPendingChanges_) {
+    [self refreshAssetRows];
+    return;
   }
-  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
-                                            style:UIAlertActionStyleCancel
-                                          handler:nil]];
-  sheet.popoverPresentationController.sourceView = source_view ?: self.view;
-  sheet.popoverPresentationController.sourceRect =
-      source_view ? source_view.bounds : CGRectMake(self.view.bounds.size.width / 2, 80, 1, 1);
-  [self presentViewController:sheet animated:YES completion:nil];
+  sections_ = [self sectionsForPage];
+  [self applySettingsSearch:nil];
 }
 
-// Frames a background in the editor: a crop for each orientation the slot is
-// used in (or the whole image, scaled to fit) and, for a video, the part that
-// loops. |source| is a newly picked file, copied into the slot on Done (and
-// removed if it's a temporary copy); nil reframes the slot's current art.
-- (void)frameBackgroundForSlot:(int)slot source:(NSString*)source {
-  if (self.presentedViewController) {
-    return;
-  }
-  const XeniaBackgroundSlot background_slot = XeniaBackgroundSlot(slot);
-  NSString* path = source ?: XeniaBackgroundPath(background_slot);
-  if (!path) {
-    return;
-  }
-  const BOOL video = XeniaIsVideoBackground(path);
-  UIImage* image = nil;
-  if (!video) {
-    image = [path.pathExtension.lowercaseString isEqualToString:@"gif"]
-                ? XeniaImageFromData([NSData dataWithContentsOfFile:path])
-                : [UIImage imageWithContentsOfFile:path];
-    if (!image) {
-      xe_present_ok_alert(self, @"Library Background", @"The image could not be read.");
-      return;
-    }
-  }
-  // The screen's shape, upright and wide.
-  CGSize screen = self.view.window ? self.view.window.bounds.size : self.view.bounds.size;
-  const CGFloat long_side = std::max(screen.width, screen.height);
-  const CGFloat short_side = std::max<CGFloat>(std::min(screen.width, screen.height), 1);
-  const BOOL keep = source == nil;
-  XeniaCropTarget* upright = [XeniaCropTarget
-      targetWithTitle:@"Upright"
-               aspect:short_side / long_side
-                 rect:keep ? XeniaBackgroundCrop(background_slot, YES) : CGRectNull];
-  XeniaCropTarget* wide = [XeniaCropTarget
-      targetWithTitle:@"Wide"
-               aspect:long_side / short_side
-                 rect:keep ? XeniaBackgroundCrop(background_slot, NO) : CGRectNull];
-  NSArray<XeniaCropTarget*>* targets;
-  switch (background_slot) {
-    case XeniaBackgroundSlot::kCardsVertical:
-    case XeniaBackgroundSlot::kShelfVertical:
-      targets = @[ upright ];
-      break;
-    case XeniaBackgroundSlot::kCardsHorizontal:
-    case XeniaBackgroundSlot::kShelfHorizontal:
-      targets = @[ wide ];
-      break;
-    default:
-      targets = @[ upright, wide ];
-      break;
-  }
-  XeniaMediaEditorViewController* editor = [[[XeniaMediaEditorViewController alloc]
-      initWithImage:image
-           videoURL:video ? [NSURL fileURLWithPath:path] : nil
-            targets:targets
-              title:[NSString stringWithFormat:@"%@ Background",
-                                               XeniaBackgroundSlotTitle(background_slot)]]
-      autorelease];
-  editor.offersFit = YES;
-  editor.maxDuration = 30;
-  if (video && keep) {
-    double start = 0, end = 0;
-    XeniaBackgroundTrim(background_slot, &start, &end);
-    editor.trimStart = start;
-    editor.trimEnd = end;
-  }
-  editor.message = video ? @"Frame it: drag and pinch. The trimmed part loops, muted."
-                         : @"Frame it: drag and pinch. Whole Image shows all of it, with the "
-                           @"theme's colour around it.";
-  NSString* held_source = [[source copy] autorelease];
-  editor.completion = ^(BOOL fit, NSArray<XeniaCropTarget*>* framed, double start, double end) {
-    if (held_source) {
-      std::string error;
-      const bool ok = XeniaInstallBackground(background_slot,
-                                             std::filesystem::path([held_source UTF8String]),
-                                             held_source.pathExtension, fit, &error);
-      // The picker's copy, in the app's temporary folder.
-      if ([held_source rangeOfString:@"/tmp/"].location != NSNotFound) {
-        [[NSFileManager defaultManager] removeItemAtPath:held_source error:nil];
-      }
-      if (!ok) {
-        [self refreshBackgroundRows];
-        xe_present_ok_alert(self, @"Library Background",
-                            ToNSString("The file could not be copied: " + error));
-        return;
-      }
-    }
-    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
-    [defaults setBool:fit forKey:XeniaBackgroundFitKey(background_slot)];
-    NSMutableDictionary* crops = [NSMutableDictionary dictionary];
-    for (XeniaCropTarget* target in framed) {
-      if (!CGRectIsNull(target.rect)) {
-        crops[target.aspect < 1 ? @"vertical" : @"wide"] = XeniaStringFromCrop(target.rect);
-      }
-    }
-    if (fit || !crops.count) {
-      [defaults removeObjectForKey:XeniaBackgroundCropKey(background_slot)];
-    } else {
-      [defaults setObject:crops forKey:XeniaBackgroundCropKey(background_slot)];
-    }
-    if (video && end > start) {
-      [defaults setObject:@[ @(start), @(end) ] forKey:XeniaBackgroundTrimKey(background_slot)];
-    } else {
-      [defaults removeObjectForKey:XeniaBackgroundTrimKey(background_slot)];
-    }
-    ++g_xenia_background_generation;
-    [self refreshBackgroundRows];
+// A ui folder's page: its files, ticked to choose them.
+- (void)openAssetFolder:(UIAssetFolder)folder {
+  XeniaUIAssetFolderViewController* page =
+      [[[XeniaUIAssetFolderViewController alloc] initWithFolder:int(folder)] autorelease];
+  __block XeniaConfigViewController* weak_self = self;
+  page.onChange = ^{
+    xe::ui::ios::ReloadUISounds();
+    [weak_self refreshAssetRows];
   };
-  [self presentViewController:editor animated:YES completion:nil];
-}
-
-- (void)picker:(PHPickerViewController*)picker didFinishPicking:(NSArray<PHPickerResult*>*)results {
-  const int slot = picker_action_arg_;
-  picker_action_ = IOSConfigAction::kNone;
-  [picker dismissViewControllerAnimated:YES completion:nil];
-  NSItemProvider* provider = results.firstObject.itemProvider;
-  if (!provider) {
-    return;
-  }
-  // A temporary file for the editor: the GIF's data, the video's copy, or
-  // the still as a JPEG.
-  XeniaLoadPickedMedia(provider, ^(UIImage* image, NSData* gif, NSURL* video) {
-    NSString* path = video.path;
-    if (!path && (gif || image)) {
-      NSData* data = gif ?: UIImageJPEGRepresentation(image, 0.95);
-      path = [NSTemporaryDirectory()
-          stringByAppendingPathComponent:[NSString stringWithFormat:@"background-%@.%@",
-                                                                    [NSUUID UUID].UUIDString,
-                                                                    gif ? @"gif" : @"jpg"]];
-      if (!data || ![data writeToFile:path atomically:YES]) {
-        path = nil;
-      }
-    }
-    if (!path) {
-      xe_present_ok_alert(self, @"Library Background", @"The photo or video could not be read.");
-      return;
-    }
-    // The picker may still be going away.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.4 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-                     [self frameBackgroundForSlot:slot source:path];
-                   });
-  });
-}
-
-- (void)presentPickerForAction:(IOSConfigAction)action types:(NSArray<UTType*>*)types {
-  picker_action_ = action;
-  // Folders can only be opened in place, not copied.
-  const BOOL in_place = action == IOSConfigAction::kImportUISoundPack;
-  UIDocumentPickerViewController* picker =
-      [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:!in_place];
-  picker.delegate = self;
-  picker.allowsMultipleSelection = NO;
-  picker.shouldShowFileExtensions = YES;
-  [self presentViewController:picker animated:YES completion:nil];
-  [picker release];
-}
-
-// A UI sound or a sound pack, copied into Documents/ui_sounds; a sound plays
-// once to try it.
-- (void)handlePickedUISoundURL:(NSURL*)url action:(IOSConfigAction)action {
-  const BOOL access_granted = [url startAccessingSecurityScopedResource];
-  const std::filesystem::path source([url.path UTF8String]);
-  std::string error;
-  if (action == IOSConfigAction::kImportUISoundPack) {
-    const int found = xe::ui::ios::ImportUISoundPack(source, &error);
-    if (access_granted) {
-      [url stopAccessingSecurityScopedResource];
-    }
-    [self refreshUISoundRows];
-    if (found > 0) {
-      xe::ui::ios::PlayUISound(xe::ui::ios::UISound::kOpen);
-      xe_present_ok_alert(
-          self, @"Sound Pack Imported",
-          [NSString stringWithFormat:@"%@ has %d of the 5 prompt sounds.%@",
-                                     url.lastPathComponent, found,
-                                     found < 5 ? @" The others are silent." : @""]);
-    } else {
-      xe_present_ok_alert(self, @"Sound Pack Not Imported",
-                          ToNSString(error.empty() ? "The pack has no sounds." : error));
-    }
-    return;
-  }
-  const xe::ui::ios::UISound sound = UISoundForAction(action);
-  const bool installed = xe::ui::ios::InstallUISound(sound, source, &error);
-  if (access_granted) {
-    [url stopAccessingSecurityScopedResource];
-  }
-  [self refreshUISoundRows];
-  if (!installed) {
-    xe_present_ok_alert(self, @"UI Sound", ToNSString("The file could not be copied: " + error));
-    return;
-  }
-  xe::ui::ios::PlayUISound(sound);
-}
-
-// The achievement sound: the picked file (a copy, as the picker gives) is kept
-// in Documents as achievement_sound.<extension>, and played once to try it.
-- (void)documentPicker:(UIDocumentPickerViewController* __unused)controller
-    didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
-  if (urls.count == 0) {
-    return;
-  }
-  NSURL* url = urls[0];
-  const IOSConfigAction picker_action = picker_action_;
-  picker_action_ = IOSConfigAction::kNone;
-  if (picker_action == IOSConfigAction::kChooseBackground) {
-    // The picker's copy (asCopy) is in the app's inbox; it's copied again
-    // into the slot.
-    // The picker's copy (asCopy) is in the app's inbox or temporary folder.
-    [self frameBackgroundForSlot:picker_action_arg_ source:url.path];
-    return;
-  }
-  if (picker_action == IOSConfigAction::kImportUISoundPack ||
-      UISoundForAction(picker_action) != xe::ui::ios::UISound::kCount) {
-    [self handlePickedUISoundURL:url action:picker_action];
-    return;
-  }
-  const BOOL access_granted = [url startAccessingSecurityScopedResource];
-  NSString* extension = url.pathExtension.length ? url.pathExtension.lowercaseString : @"m4a";
-  const std::filesystem::path destination =
-      xe_get_ios_documents_path() /
-      (std::string("achievement_sound.") + std::string([extension UTF8String]));
-  std::error_code ec;
-  if (!cvars::achievement_sound_path.empty() && cvars::achievement_sound_path != destination) {
-    std::filesystem::remove(cvars::achievement_sound_path, ec);
-  }
-  std::filesystem::copy_file(std::filesystem::path([url.path UTF8String]), destination,
-                             std::filesystem::copy_options::overwrite_existing, ec);
-  if (access_granted) {
-    [url stopAccessingSecurityScopedResource];
-  }
-  if (ec) {
-    xe_present_ok_alert(self, @"Achievement Sound", @"The file could not be copied.");
-    return;
-  }
-  // Through the config var, so the saved config keeps it: a plain assignment
-  // only sets the live value, which SaveConfig skips and the next config
-  // reload (relaunch, game launch) drops.
-  SetConfigVarString("achievement_sound_path", destination.string());
-  config::SaveConfig();
-  xe_play_achievement_sound();
-  xe_present_ok_alert(
-      self, @"Achievement Sound",
-      [NSString stringWithFormat:@"%@ plays with the achievement pop-up.", url.lastPathComponent]);
+  [self.navigationController pushViewController:page animated:YES];
 }
 
 - (void)tableView:(UITableView*)tableView didSelectRowAtIndexPath:(NSIndexPath*)indexPath {
@@ -10574,17 +10218,26 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
         [self.navigationController pushViewController:page animated:YES];
       } break;
       case IOSConfigAction::kChooseBackground: {
-        [self chooseBackgroundForSlot:item->action_arg
-                           sourceView:[tableView cellForRowAtIndexPath:indexPath]];
+        [self openAssetFolder:UIAssetFolder(item->action_arg)];
       } break;
-      case IOSConfigAction::kRemoveBackgrounds: {
-        XeniaRemoveBackgrounds();
-        [self refreshBackgroundRows];
-        xe_present_ok_alert(self, @"Library Background",
-                            @"The library shows the theme's gradient again.");
+      case IOSConfigAction::kOpenUIPacks: {
+        XeniaUIPacksViewController* packs = [[[XeniaUIPacksViewController alloc] init] autorelease];
+        __block XeniaConfigViewController* weak_self = self;
+        packs.onChange = ^{
+          xe::ui::ios::ReloadUISounds();
+          // A pack can change the background mode and the slideshow.
+          [weak_self reloadSectionsAfterPack];
+        };
+        [self.navigationController pushViewController:packs animated:YES];
       } break;
+      case IOSConfigAction::kRemoveBackgrounds:
+      case IOSConfigAction::kImportUISoundPack:
+      case IOSConfigAction::kRemoveUISounds:
+      case IOSConfigAction::kClearAchievementSound:
+        // Replaced by the ui folders' pages and packs.
+        break;
       case IOSConfigAction::kChooseAchievementSound: {
-        [self presentPickerForAction:item->action types:@[ UTTypeAudio ]];
+        [self openAssetFolder:UIAssetFolder::kAchievementSounds];
       } break;
       case IOSConfigAction::kTestAchievement: {
         __block XeniaConfigViewController* weak_self = self;
@@ -10593,29 +10246,12 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
           xe_show_test_achievement(host, name, gamerscore);
         });
       } break;
-      case IOSConfigAction::kImportUISoundPack: {
-        [self presentPickerForAction:item->action types:@[ UTTypeZIP, UTTypeFolder ]];
-      } break;
       case IOSConfigAction::kChooseUISoundOpen:
       case IOSConfigAction::kChooseUISoundNavigate:
       case IOSConfigAction::kChooseUISoundInput:
       case IOSConfigAction::kChooseUISoundClose:
       case IOSConfigAction::kChooseUISoundKeyboard: {
-        [self presentPickerForAction:item->action types:@[ UTTypeAudio ]];
-      } break;
-      case IOSConfigAction::kRemoveUISounds: {
-        xe::ui::ios::RemoveAllUISounds();
-        [self refreshUISoundRows];
-        xe_present_ok_alert(self, @"UI Sounds", @"The prompts are silent now.");
-      } break;
-      case IOSConfigAction::kClearAchievementSound: {
-        if (!cvars::achievement_sound_path.empty()) {
-          std::error_code ec;
-          std::filesystem::remove(cvars::achievement_sound_path, ec);
-          SetConfigVarString("achievement_sound_path", "");
-          config::SaveConfig();
-        }
-        xe_present_ok_alert(self, @"Achievement Sound", @"The pop-up shows without a sound.");
+        [self openAssetFolder:xe::ui::ios::UISoundFolder(UISoundForAction(item->action))];
       } break;
       case IOSConfigAction::kClearAllShaderCaches: {
         if (xe_ios_game_active()) {
@@ -10852,7 +10488,6 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
     // A page of its own stays open, showing the rows its new values bring
     // (a background's slots, the sounds).
     BOOL page_saved = ApplyIOSConfigSections(sections_) ? YES : NO;
-    ++g_xenia_background_generation;
     hasPendingChanges_ = NO;
     saveButton_.enabled = NO;
     sections_ = [self sectionsForPage];
@@ -12293,6 +11928,8 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
   // The Console theme's library over the launcher (while that theme is on).
   XeniaConsoleLibraryView* console_library_view_;
   NSUInteger console_library_background_generation_;
+  // The next background of a slideshow (not retained: the run loop holds it).
+  NSTimer* background_timer_;
   BOOL console_launching_;
   // Leaving a game in the Console theme: the black the game fades to, whether
   // it's fully black yet, and whether the library should come up once it is.
@@ -16622,31 +16259,36 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
     };
     console_library_view_.backgroundProvider =
         ^UIImage*(XeniaConsoleLibraryLayout layout, BOOL vertical, BOOL* fit) {
-      XeniaBackgroundSlot slot = XeniaBackgroundSlot::kLibrary;
-      NSString* path =
-          XeniaResolveBackground(layout == XeniaConsoleLibraryLayoutShelf, vertical, &slot);
-      if (!path || XeniaIsVideoBackground(path)) {
+      UIAssetFolder folder = UIAssetFolder::kBgLibrary;
+      UIAsset asset;
+      if (!XeniaCurrentBackground(layout == XeniaConsoleLibraryLayoutShelf, vertical, &folder,
+                                  &asset) ||
+          xe::ui::ios::IsUIVideoFile(asset.path)) {
         return nil;
       }
-      const BOOL fits = XeniaBackgroundFits(slot);
+      const xe::ui::ios::UIAssetFraming framing = xe::ui::ios::GetUIAssetFraming(folder, asset.name);
       if (fit) {
-        *fit = fits;
+        *fit = framing.fit;
       }
-      return XeniaLoadFramedBackground(path, fits ? CGRectNull : XeniaBackgroundCrop(slot, vertical));
+      return XeniaLoadFramedBackground(ToNSString(asset.path.string()),
+                                       framing.fit ? CGRectNull : XeniaFramingCrop(framing, vertical));
     };
     console_library_view_.backgroundVideoProvider =
         ^NSURL*(XeniaConsoleLibraryLayout layout, BOOL vertical, CGRect* crop, double* start,
                 double* end, BOOL* fit) {
-      XeniaBackgroundSlot slot = XeniaBackgroundSlot::kLibrary;
-      NSString* path =
-          XeniaResolveBackground(layout == XeniaConsoleLibraryLayoutShelf, vertical, &slot);
-      if (!path || !XeniaIsVideoBackground(path)) {
+      UIAssetFolder folder = UIAssetFolder::kBgLibrary;
+      UIAsset asset;
+      if (!XeniaCurrentBackground(layout == XeniaConsoleLibraryLayoutShelf, vertical, &folder,
+                                  &asset) ||
+          !xe::ui::ios::IsUIVideoFile(asset.path)) {
         return nil;
       }
-      *fit = XeniaBackgroundFits(slot);
-      *crop = XeniaBackgroundCrop(slot, vertical);
-      XeniaBackgroundTrim(slot, start, end);
-      return [NSURL fileURLWithPath:path];
+      const xe::ui::ios::UIAssetFraming framing = xe::ui::ios::GetUIAssetFraming(folder, asset.name);
+      *fit = framing.fit;
+      *crop = XeniaFramingCrop(framing, vertical);
+      *start = framing.start;
+      *end = framing.end;
+      return [NSURL fileURLWithPath:ToNSString(asset.path.string())];
     };
     console_library_view_.onPlay = ^(NSInteger index) {
       [self consoleLaunchGameAtIndex:index];
@@ -16682,19 +16324,80 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
   }
   console_library_view_.theme = XeniaPromptThemeSetting();
   console_library_view_.layout = XeniaLibraryLayoutSetting();
-  // The background setting, its dim, or a picked file changed.
-  const NSUInteger background_generation =
-      g_xenia_background_generation * 1000003u +
-      std::hash<std::string>()(ToLowerAsciiCopy(cvars::ios_library_background)) * 131u +
-      NSUInteger(std::clamp(cvars::ios_library_background_dim, 0, 80));
+  // The background setting, its dim, a chosen file or the slideshow changed.
+  const NSUInteger background_generation = [self consoleBackgroundKey];
   if (background_generation != console_library_background_generation_) {
     console_library_background_generation_ = background_generation;
     console_library_view_.backgroundDim =
         CGFloat(std::clamp(cvars::ios_library_background_dim, 0, 80)) / 100;
+    console_library_view_.backgroundBoomerang = xe::ui::ios::GetUISlideshow().boomerang;
     [console_library_view_ reloadBackground];
+    [self scheduleBackgroundSlideshow];
   }
   console_library_view_.statusText =
       self.jitAcquired ? self.statusLabel.text : self.jitStatusLabel.text;
+}
+
+// Changes whenever the library's background should be loaded again.
+- (NSUInteger)consoleBackgroundKey {
+  xe::ui::ios::ReloadUIAssets();
+  return NSUInteger(xe::ui::ios::UIAssetsGeneration()) * 1000003u +
+         g_xenia_background_step * 7919u +
+         std::hash<std::string>()(ToLowerAsciiCopy(cvars::ios_library_background)) * 131u +
+         NSUInteger(std::clamp(cvars::ios_library_background_dim, 0, 80));
+}
+
+// With several backgrounds chosen for what the library shows now: the next
+// one after the slideshow's interval (at least one play of a video's
+// trimmed part, both ways for a boomerang).
+- (void)scheduleBackgroundSlideshow {
+  [background_timer_ invalidate];
+  background_timer_ = nil;
+  if (!console_library_view_) {
+    return;
+  }
+  const xe::ui::ios::UISlideshow slideshow = xe::ui::ios::GetUISlideshow();
+  UIAssetFolder folder = UIAssetFolder::kBgLibrary;
+  UIAsset asset;
+  if (slideshow.interval_seconds <= 0 ||
+      !XeniaCurrentBackground(console_library_view_.layout == XeniaConsoleLibraryLayoutShelf,
+                              console_library_view_.vertical, &folder, &asset) ||
+      xe::ui::ios::SelectedUIAssets(folder).size() < 2) {
+    return;
+  }
+  double seconds = slideshow.interval_seconds;
+  if (xe::ui::ios::IsUIVideoFile(asset.path)) {
+    const xe::ui::ios::UIAssetFraming framing = xe::ui::ios::GetUIAssetFraming(folder, asset.name);
+    double length = framing.end > framing.start
+                        ? framing.end - framing.start
+                        : XeniaVideoDuration([NSURL fileURLWithPath:ToNSString(
+                                                        asset.path.string())]) -
+                              framing.start;
+    if (slideshow.boomerang) {
+      length *= 2;
+    }
+    seconds = std::max(seconds, length);
+  }
+  background_timer_ = [NSTimer scheduledTimerWithTimeInterval:std::max(seconds, 1.0)
+                                                       target:self
+                                                     selector:@selector(backgroundSlideshowTick:)
+                                                     userInfo:nil
+                                                      repeats:NO];
+}
+
+- (void)backgroundSlideshowTick:(NSTimer* __unused)timer {
+  background_timer_ = nil;
+  if (![self consoleLibraryActive]) {
+    // Not on screen: it changes once the library is back.
+    [self scheduleBackgroundSlideshow];
+    return;
+  }
+  XeniaAdvanceBackgrounds();
+  console_library_background_generation_ = [self consoleBackgroundKey];
+  console_library_view_.backgroundBoomerang = xe::ui::ios::GetUISlideshow().boomerang;
+  [console_library_view_
+      reloadBackgroundWithCrossfade:xe::ui::ios::GetUISlideshow().crossfade_seconds];
+  [self scheduleBackgroundSlideshow];
 }
 
 - (BOOL)consoleLibraryActive {
@@ -18528,6 +18231,11 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
   }
   self.launcherOverlay.hidden = NO;
   console_library_view_.backgroundPaused = NO;
+  // A slideshow set to change each time the library opens.
+  if (console_library_view_ && xe::ui::ios::GetUISlideshow().interval_seconds == 0) {
+    XeniaAdvanceBackgrounds();
+    [self syncConsoleLibrary];
+  }
   self.statusLabel.text = @"";
   // Console theme: the library comes up out of the black the game faded to.
   const BOOL console_exit = XeniaConsoleThemeOn() && console_library_view_ != nil;

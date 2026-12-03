@@ -10,33 +10,25 @@
 #ifndef XENIA_UI_UI_SOUNDS_IOS_H_
 #define XENIA_UI_UI_SOUNDS_IOS_H_
 
-// Sounds for the Xbox-style prompts (Settings > UI & Theme > Sounds), kept in
-// Documents/ui/sounds, which the Files app shows under XeniOS (sounds in the
-// older Documents/ui_sounds move there on first use):
+// Sounds for the Xbox-style prompts, the Guide and the library, and the
+// achievement sound. Each has a folder, ui/sounds/<name>_sound (and
+// ui/sounds/achievement_sounds), whose chosen files ui.toml lists (see
+// ui_assets_ios.h). Any audio type AVAudioPlayer reads works (wav, mp3, m4a,
+// aac, caf, aiff, flac).
 //
-//   open.wav      a prompt opens
-//   navigate.wav  the focus moves
-//   input.wav     a choice is made (A, B, Shift, Caps, Symbols, Done)
-//   close.wav     a prompt closes
-//   keyboard.wav  a key types
-//
-// Any audio type AVAudioPlayer reads works (wav, mp3, m4a, aac, caf, aiff,
-// flac). Numbered variants of a name (keyboard_1.wav, keyboard_2.wav, ...)
-// play in turn. A sounds.toml in the folder can name the files instead,
-// relative to the folder:
-//
-//   [sounds]
-//   open = "menu/open.wav"
-//   keyboard = ["keys/k1.wav", "keys/k2.wav"]
-//
-// A name with no file is silent. A pack is a .zip, or a folder, holding the
-// same layout; importing one replaces the folder's contents.
+//   open      a prompt opens
+//   navigate  the focus moves
+//   input     a choice is made (A, B, Shift, Caps, Symbols, Done)
+//   close     a prompt closes
+//   keyboard  a key types
 
 #include <filesystem>
 #include <functional>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "xenia/ui/ui_assets_ios.h"
 
 namespace xe {
 namespace ui {
@@ -53,31 +45,19 @@ enum class UISound : int {
 
 // "open", "navigate", "input", "close", "keyboard".
 const char* UISoundName(UISound sound);
+// Its folder, ui/sounds/<name>_sound.
+UIAssetFolder UISoundFolder(UISound sound);
 
-// Documents/ui/sounds (not created).
-std::filesystem::path UISoundsDirectory();
-
-// Plays a sound (the next variant of it) unless sounds are off, audio is
-// muted, or it has no file. Main thread only.
+// Plays a sound (the next of its chosen files, at random or in order) unless
+// sounds are off, audio is muted, or none is chosen. Main thread only.
 void PlayUISound(UISound sound);
 
-// Reads the folder again; call after changing it.
+// One of the chosen achievement sounds (ui/sounds/achievement_sounds), unless
+// audio is muted; false if none played. Main thread only.
+bool PlayAchievementSound();
+
+// Makes the players again (they're also remade when ui.toml changes).
 void ReloadUISounds();
-
-// Makes `source` the only file for `sound`, copied into the folder as
-// <name>.<extension>. False with `error` set if it could not be copied.
-bool InstallUISound(UISound sound, const std::filesystem::path& source, std::string* error);
-
-// Replaces the folder's contents with the sounds of a .zip or a folder.
-// Returns how many of the five sounds the pack has; `error` is set when the
-// pack could not be read.
-int ImportUISoundPack(const std::filesystem::path& pack, std::string* error);
-
-// Deletes the folder: every prompt goes silent.
-void RemoveAllUISounds();
-
-// For Settings: "keyboard_1.wav and 2 more", or "None (silent)".
-std::string DescribeUISound(UISound sound);
 
 // The files of a zip (stored or deflated entries, no Zip64) whose names
 // |want| accepts, as {name, data}. False when it isn't a zip that can be read.

@@ -3765,3 +3765,28 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `XeniaLoadFramedBackground`, `XeniaResolveBackground`,
   `frameBackgroundForSlot:source:` (replaces `installBackgroundFrom`),
   NSUserDefaults `XeniaBackgroundCrop.<slot>`, `XeniaBackgroundTrim.<slot>`.
+- ui folders, ui.toml and packs (owner's request, 2026-12-03): own names
+  `xenia/ui/ui_assets_ios.{h,mm}` (`UIAssetFolder`, `IsBackgroundFolder`,
+  `UIAssetFolderKey`, `UIAssetFolderPathName`, `UIAssetFolderTitle`,
+  `UIDirectory`, `UIAssetFolderPath`, `UIAsset`, `ListUIAssets`,
+  `SelectedUIAssets`, `SetSelectedUIAssets`, `ImportUIAsset`, `DeleteUIAsset`,
+  `UIAssetFileFits`, `IsUIVideoFile`, `DescribeUIAssets`, `UIAssetFraming`,
+  `GetUIAssetFraming`, `SetUIAssetFraming`, `UIBackgroundMode`,
+  `SetUIBackgroundMode`, `UISlideshow`, `GetUISlideshow`, `SetUISlideshow`,
+  `UISoundsShuffle`, `SetUISoundsShuffle`, `UIAssetsGeneration`,
+  `ReloadUIAssets`, `ExportUIPack`, `ImportUIPack`, `ListUIPacks`,
+  `DescribeUIPack`, `ApplyUIPack`, `DeleteUIPack`);
+  `xenia/ui/ui_assets_page_ios.{h,mm}` (`XeniaUIAssetFolderViewController`,
+  `XeniaUIPacksViewController`); `UISoundFolder`, `PlayAchievementSound`;
+  cvars `ios_background_slideshow_seconds`, `ios_background_slideshow_order`,
+  `ios_background_crossfade_ms`, `ios_background_video_loop`,
+  `ios_ui_sounds_order`; `kOpenUIPacks`; `XeniaBackgroundFoldersFor`,
+  `XeniaBackgroundPositions`, `g_xenia_background_step`,
+  `XeniaCurrentBackground`, `XeniaAdvanceBackgrounds`, `XeniaFramingCrop`,
+  `XeniaSyncUIAssetSettings`, `XeniaMoveAchievementSound`,
+  `XeniaPrepareUIAssets`; VC `refreshAssetRows`, `openAssetFolder`,
+  `reloadSectionsAfterPack`, `background_timer_`, `consoleBackgroundKey`,
+  `scheduleBackgroundSlideshow`, `backgroundSlideshowTick`; library
+  `backgroundBoomerang`, `reloadBackgroundWithCrossfade:`,
+  `video_boomerang_`, `video_direction_`, `backgroundVideoReachedEnd:`.
+  Files `ui/ui.toml`, `ui/packs/<name>.toml`.

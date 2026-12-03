@@ -100,6 +100,7 @@ DECLARE_bool(metal_hud);
 // windowed_app_main_ios.mm: works out Developer Mode from its setting and the
 // build, and stores it for xe::IsDeveloperMode().
 void XeniaRefreshDeveloperMode();
+void XeniaPrepareUIAssets();
 DECLARE_string(metal_hud_alignment);
 DECLARE_string(metal_hud_elements);
 DECLARE_string(launch_module);
@@ -793,6 +794,7 @@ bool EmulatorAppIOS::OnInitialize() {
 
   config::SetupConfig(storage_root);
   XeniaRefreshDeveloperMode();
+  XeniaPrepareUIAssets();
 
   // Metal performance HUD options (Settings > Display), for Metal to read when
   // it starts, which is later than this. main() turned the HUD on before the
