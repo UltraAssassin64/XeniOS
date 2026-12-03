@@ -3659,3 +3659,23 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `surface_width`, `tile_rows`, `split_at`, `fill_target`, `fill_key`,
   `fill_is_64bpp`, `kNoTransfers`, `fill_value`, `fill_rectangles`,
   `fill_rectangle_count`, `clear_quad_skipped`, `clear_quad_filled`.
+- Strip merge step 1 and DontCare loads (owner asked 2026-12-03), own names:
+  MetalCommandProcessor `StripMergeBegin`, `StripMergeSeedCarry`,
+  `StripMergeDropCarry`, `StripMergeMemoryUnfinished`, `StripMergeEnd`
+  (StripMerge::Backend, watch only), `strip_merge_logged_layout_`,
+  `strip_merge_would_merge_sessions_`, `clear_quad_pass_begin_`, locals
+  `strip_merge_draw`, `strip_merge_resolve_clear_bottom`,
+  `defer_pass_begin`, `deferred_pass_descriptor`,
+  `clear_quad_dontcare_mask`; RenderTargetCache `SetStripMerge`,
+  `strip_merge_`, `last_update_clear_quad_overwrites`,
+  `last_update_clear_quad_rows`, their `_` members, GetClearQuadOverwrite
+  parameter `rows_out`, locals `banded`, `tile_height_samples`,
+  `tile_rows`, `rts_remaining_tiles`, `rt_index_tiles`, `rt_pitch_tiles`,
+  `clear_quad_rows`; MetalRenderTargetCache `SetClearQuadLoadActions`,
+  `RestoreClearQuadLoadActions`, `SetPassLoadActions`,
+  `TakeClearQuadDontCarePasses`, `clear_quad_dontcare_passes_`, locals
+  `attachments_min_width`, `attachments_min_height`,
+  `attachments_max_width`, `attachments_max_height`, `covered_width`,
+  `covered_height`, `kTileEdgeAlignment`; cvar and iOS settings key
+  `clear_quad_dontcare_loads`; iOS settings keys `strip_merge` and
+  `strip_merge_log` (upstream's cvars, `strip_merge` default false here).

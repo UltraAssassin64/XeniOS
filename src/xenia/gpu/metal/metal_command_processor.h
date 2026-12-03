@@ -65,7 +65,8 @@ namespace metal {
 class MetalGraphicsSystem;
 struct MetalGpuPassRecord;
 
-class MetalCommandProcessor : public CommandProcessor {
+class MetalCommandProcessor : public CommandProcessor,
+                              public StripMerge::Backend {
  protected:
 #define OVERRIDING_BASE_CMDPROCESSOR
 #include "../pm4_command_processor_declare.h"
@@ -167,6 +168,30 @@ class MetalCommandProcessor : public CommandProcessor {
       uint32_t normalized_color_mask, const RegisterFile& regs);
   bool IssueCopy() override;
   void WriteRegister(uint32_t index, uint32_t value) override;
+
+  // StripMerge::Backend (strip_merge.h). This build watches tiling sessions
+  // and verifies them without merging: no strip-merged render targets.
+  const char* StripMergeBegin(const StripMerge::Layout& layout) override;
+  bool StripMergeSeedCarry(const StripMerge::Layout& layout,
+                           uint32_t band) override;
+  void StripMergeDropCarry() override {}
+  bool StripMergeMemoryUnfinished(uint32_t address, uint32_t length) override {
+    // Verification compares vertices and constants read from guest memory.
+    // GPU writes still in flight are not tracked per range here; a session
+    // compared against stale data only fails or passes learning, nothing is
+    // drawn differently.
+    return false;
+  }
+  void StripMergeEnd(uint32_t band, bool carry,
+                     uint32_t band_tile_rows) override {}
+  // The last layout logged as verified, and the verified sessions counted
+  // (reported with the frame timing).
+  // clear_quad_dontcare_loads: BeginCommandBuffer is called right before the
+  // draw of the last render target cache Update is encoded, as the first in
+  // the pass it may begin.
+  bool clear_quad_pass_begin_ = false;
+  StripMerge::Layout strip_merge_logged_layout_;
+  uint64_t strip_merge_would_merge_sessions_ = 0;
 
  private:
   // Initialize shader translation pipeline

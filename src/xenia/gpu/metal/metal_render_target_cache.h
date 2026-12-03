@@ -154,6 +154,26 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   // Metal-specific methods
   MTL::RenderPassDescriptor* GetRenderPassDescriptor(
       uint32_t expected_sample_count = 1);
+  // clear_quad_dontcare_loads: for the encoder about to be created from
+  // pass_descriptor (the cache's own) to begin with the last Update's draw,
+  // a rectangle overwriting every sample of render targets
+  // (last_update_clear_quad_overwrites): sets a DontCare load action instead
+  // of Load on the attachments it writes in full, if it covers the whole
+  // render area (area_width and area_height, 0 for the attachments' size).
+  // Returns them (bit 0 depth and stencil, 1 to 4 color), for
+  // RestoreClearQuadLoadActions right after the encoder is created, as the
+  // descriptor is reused for passes that have to load.
+  uint32_t SetClearQuadLoadActions(MTL::RenderPassDescriptor* pass_descriptor,
+                                   uint32_t area_width, uint32_t area_height);
+  void RestoreClearQuadLoadActions(MTL::RenderPassDescriptor* pass_descriptor,
+                                   uint32_t attachment_mask);
+  // Passes begun with DontCare loads (SetClearQuadLoadActions) since the
+  // last call.
+  uint64_t TakeClearQuadDontCarePasses() {
+    uint64_t passes = clear_quad_dontcare_passes_;
+    clear_quad_dontcare_passes_ = 0;
+    return passes;
+  }
 
   bool IsRenderPassDescriptorDirty() const {
     return render_pass_descriptor_dirty_;
@@ -221,6 +241,13 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
 
  private:
   void RecordRenderTargetViewCreated();
+
+  // Sets the load action of the attachments in attachment_mask (bit 0 depth
+  // and stencil, 1 to 4 color).
+  static void SetPassLoadActions(MTL::RenderPassDescriptor* pass_descriptor,
+                                 uint32_t attachment_mask,
+                                 MTL::LoadAction load_action);
+  uint64_t clear_quad_dontcare_passes_ = 0;
 
   static uint32_t GetMetalEdramDumpFormat(RenderTargetKey key);
   MTL::Library* GetOrCreateEdramLoadLibrary(bool msaa);

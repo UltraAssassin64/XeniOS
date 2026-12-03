@@ -26,6 +26,7 @@
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/shader.h"
+#include "xenia/gpu/strip_merge.h"
 #include "xenia/gpu/xenos.h"
 
 DECLARE_bool(depth_transfer_not_equal_test);
@@ -214,6 +215,9 @@ class RenderTargetCache {
     clear_quad_candidate_ = candidate;
     clear_quad_pixel_shader_writes_depth_ = pixel_shader_writes_depth;
   }
+  // Strip merge (strip_merge.h): Update runs the learning checks of the
+  // render targets a tiling session's draws claim.
+  void SetStripMerge(StripMerge* strip_merge) { strip_merge_ = strip_merge; }
   // Whether the last Update wrote the draw's depth or stencil into the 1x or
   // 2x render target owning the tiles instead of binding the 4x view the guest
   // set up: the update changed nothing else, and the draw must not be drawn.
@@ -232,6 +236,17 @@ class RenderTargetCache {
   // estimated the draw uses (what the render targets' EDRAM ownership is
   // based on), or 0 if it didn't get to estimate it.
   uint32_t last_update_height_used() const { return last_update_height_used_; }
+
+  // clear_quad_skip_transfers: the render targets (bit 0 depth and stencil,
+  // 1 to 4 color) the last Update's draw overwrites in every sample of its
+  // rows from 0 to last_update_clear_quad_rows (guest pixels) across the whole
+  // surface width, 0 if it isn't such a rectangle.
+  uint32_t last_update_clear_quad_overwrites() const {
+    return last_update_clear_quad_overwrites_;
+  }
+  uint32_t last_update_clear_quad_rows() const {
+    return last_update_clear_quad_rows_;
+  }
 
   // msaa_samples_as_pixels: how many times (log2) draws to the render targets
   // the last Update bound are scaled horizontally and vertically, on top of
@@ -710,6 +725,7 @@ class RenderTargetCache {
 
   DrawExtentEstimator draw_extent_estimator_;
   uint32_t last_update_height_used_ = 0;
+  StripMerge* strip_merge_ = nullptr;
   // The guest MSAA of the surface the last Update bound as 1x render targets
   // of its samples (msaa_samples_as_pixels), or k1X.
   xenos::MsaaSamples last_update_samples_as_pixels_ = xenos::MsaaSamples::k1X;
@@ -735,7 +751,9 @@ class RenderTargetCache {
       xenos::MsaaSamples msaa_samples, uint32_t pitch_tiles_at_32bpp,
       xenos::DepthRenderTargetFormat depth_format, const Shader& vertex_shader,
       uint32_t& overwrites_out, bool& depth_constant_valid_out,
-      uint32_t& depth_constant_out);
+      uint32_t& depth_constant_out, uint32_t& rows_out);
+  uint32_t last_update_clear_quad_overwrites_ = 0;
+  uint32_t last_update_clear_quad_rows_ = 0;
   // Marks the tiles as holding the guest value in every sample, splitting
   // the ranges at both ends if needed (no wrapping past the EDRAM end).
   void MarkOwnershipRangesConstant(uint32_t start_tiles, uint32_t end_tiles,

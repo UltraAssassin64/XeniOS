@@ -97,6 +97,7 @@ DECLARE_bool(submit_on_primary_buffer_end);
 DECLARE_bool(skip_unchanged_render_target_transfers);
 DECLARE_bool(clear_quad_skip_transfers);
 DECLARE_bool(clear_quad_constant_fills);
+DECLARE_bool(clear_quad_dontcare_loads);
 DECLARE_bool(metal_spirv2air_self_test);
 DEFINE_bool(
     metal_gpu_ordered_fences, true,
@@ -1884,6 +1885,8 @@ bool MetalCommandProcessor::SetupContext() {
     XELOGE("Failed to initialize Metal render target cache");
     return false;
   }
+  render_target_cache_->SetStripMerge(&strip_merge_);
+  strip_merge_.SetBackend(this);
 
   // Initialize shader translation pipeline
   if (!InitializeShaderTranslation()) {
@@ -2296,6 +2299,10 @@ void MetalCommandProcessor::WaitForPendingCompletionHandlers() {
 }
 
 void MetalCommandProcessor::ShutdownContext() {
+  strip_merge_.SetBackend(nullptr);
+  if (render_target_cache_) {
+    render_target_cache_->SetStripMerge(nullptr);
+  }
   // End any active render encoder before shutdown
   if (current_render_encoder_) {
     current_render_encoder_->endEncoding();
@@ -3415,10 +3422,13 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             "Metal clear rectangles over {} frames: {} copies skipped for "
             "tiles a draw overwrote whole (clear_quad_skip_transfers {}), {} "
             "ranges filled with a cleared value instead of copied "
-            "(clear_quad_constant_fills {})",
+            "(clear_quad_constant_fills {}), {} passes begun without loading "
+            "what a rectangle overwrote (clear_quad_dontcare_loads {})",
             draw_stats_.frames, clear_quad_skipped,
             cvars::clear_quad_skip_transfers ? "on" : "off", clear_quad_filled,
-            cvars::clear_quad_constant_fills ? "on" : "off");
+            cvars::clear_quad_constant_fills ? "on" : "off",
+            render_target_cache_->TakeClearQuadDontCarePasses(),
+            cvars::clear_quad_dontcare_loads ? "on" : "off");
       }
       if (cvars::occlusion_query_enable) {
         XELOGI(
@@ -3823,6 +3833,22 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     normalized_color_mask = pixel_shader ? draw_util::GetNormalizedColorMask(
                                                regs, ps_writes_color_targets)
                                          : 0;
+    // Strip merge (strip_merge.h): the draw-level checks of a tiling
+    // session's first strip.
+    if (strip_merge_.recording()) {
+      StripMerge::DrawInfo strip_merge_draw;
+      strip_merge_draw.vertex_shader = vertex_shader;
+      strip_merge_draw.pixel_shader = pixel_shader;
+      strip_merge_draw.banded =
+          is_rasterization_done && strip_merge_.IsSurfaceBanded();
+      strip_merge_draw.frame_space = strip_merge_.IsFrameSpace();
+      strip_merge_draw.memexport = memexport_used;
+      strip_merge_draw.pixel_position =
+          pixel_shader && regs.Get<reg::SQ_PROGRAM_CNTL>().param_gen;
+      strip_merge_draw.tessellated =
+          primitive_processing_result.IsTessellated();
+      strip_merge_.CheckDraw(strip_merge_draw);
+    }
     // clear_quad_skip_transfers: a rectangle whose pixels may all be written.
     render_target_cache_->SetClearQuadCandidate(
         is_rasterization_done && !memexport_used &&
@@ -3906,9 +3932,31 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     }
   }
 
+  // clear_quad_dontcare_loads: a render pass this rectangle would begin is
+  // begun in IssueDrawMsl once nothing is left that may skip the draw (a
+  // shader still compiling), as the pass may then not load what the
+  // rectangle overwrites.
+  bool defer_pass_begin = false;
+  if (UseSpirvCrossPath() && render_target_cache_ &&
+      cvars::clear_quad_dontcare_loads &&
+      render_target_cache_->last_update_clear_quad_overwrites()) {
+    MTL::RenderPassDescriptor* deferred_pass_descriptor =
+        render_target_cache_->GetRenderPassDescriptor(1);
+    if (current_render_encoder_ && deferred_pass_descriptor &&
+        current_render_pass_descriptor_ != deferred_pass_descriptor) {
+      // BeginCommandBuffer would restart it for the new descriptor anyway.
+      EndRenderEncoder();
+    }
+    defer_pass_begin = !current_render_encoder_;
+  }
   // Begin command buffer if needed (will use cache-provided render targets).
-  BeginCommandBuffer();
-  if (!current_command_buffer_ || !current_render_encoder_) {
+  if (defer_pass_begin) {
+    EnsureCommandBuffer();
+  } else {
+    BeginCommandBuffer();
+  }
+  if (!current_command_buffer_ ||
+      (!current_render_encoder_ && !defer_pass_begin)) {
     static bool spirv_no_command_buffer_logged = false;
     if (!spirv_no_command_buffer_logged) {
       spirv_no_command_buffer_logged = true;
@@ -5540,6 +5588,18 @@ bool MetalCommandProcessor::IssueDrawMsl(
             base_bytes, memexport_range.size_bytes);
         return false;
       }
+    }
+  }
+
+  // The render pass, if IssueDraw left it to begin here or something since
+  // ended it: this draw is the first in it (clear_quad_dontcare_loads).
+  if (!current_render_encoder_) {
+    clear_quad_pass_begin_ = true;
+    BeginCommandBuffer();
+    clear_quad_pass_begin_ = false;
+    if (!current_command_buffer_ || !current_render_encoder_) {
+      XELOGE("SPIRV-Cross: failed to begin the render pass for a draw");
+      return true;
     }
   }
 
@@ -7187,6 +7247,39 @@ bool MetalCommandProcessor::IssueDrawMsl(
   return true;
 }
 
+const char* MetalCommandProcessor::StripMergeBegin(
+    const StripMerge::Layout& layout) {
+  // Never reached: without a carry (StripMergeSeedCarry) no session is
+  // planned to merge.
+  return "merging isn't implemented in this build (watching only)";
+}
+
+bool MetalCommandProcessor::StripMergeSeedCarry(
+    const StripMerge::Layout& layout, uint32_t band) {
+  // A verified session would seed the carry of the first merged one here.
+  // Watching only: log it once per layout, and keep learning.
+  if (band == 0 &&
+      (strip_merge_logged_layout_.strip_count != layout.strip_count ||
+       strip_merge_logged_layout_.band_rows != layout.band_rows ||
+       strip_merge_logged_layout_.pitch_tiles_at_32bpp !=
+           layout.pitch_tiles_at_32bpp ||
+       strip_merge_logged_layout_.msaa_samples != layout.msaa_samples)) {
+    strip_merge_logged_layout_ = layout;
+    XELOGI(
+        "Strip merge: tiling verified, would merge: {} strips of {} rows "
+        "({} frame rows), pitch {} tiles, {}x MSAA, {} first-strip-only "
+        "draws, {} strip-own resolves",
+        layout.strip_count, layout.band_rows, layout.frame_rows,
+        layout.pitch_tiles_at_32bpp, 1u << uint32_t(layout.msaa_samples),
+        layout.first_strip_draws.size(), layout.resolve_bottoms.size());
+  }
+  if (!(++strip_merge_would_merge_sessions_ % 600)) {
+    XELOGI("Strip merge: {} tiling sessions verified so far",
+           strip_merge_would_merge_sessions_);
+  }
+  return false;
+}
+
 bool MetalCommandProcessor::IssueCopy() {
   // Finish any in-flight rendering so render target contents are visible to
   // resolve logic.
@@ -7200,6 +7293,12 @@ bool MetalCommandProcessor::IssueCopy() {
   if (!render_target_cache_) {
     XELOGW("MetalCommandProcessor::IssueCopy - No render target cache");
     return true;
+  }
+
+  // Strip merge (strip_merge.h): learning records the strip-own resolves.
+  if (strip_merge_.recording()) {
+    uint32_t strip_merge_resolve_clear_bottom = 0;
+    strip_merge_.NoteResolve(trace_writer_, strip_merge_resolve_clear_bottom);
   }
 
   uint32_t written_address = 0;
@@ -8644,11 +8743,24 @@ void MetalCommandProcessor::BeginCommandBuffer() {
         }
       }
     }
+    // clear_quad_dontcare_loads: a rectangle beginning the pass may
+    // overwrite all it would load.
+    const uint32_t clear_quad_dontcare_mask =
+        clear_quad_pass_begin_ && render_target_cache_
+            ? render_target_cache_->SetClearQuadLoadActions(
+                  pass_descriptor, area_width, area_height)
+            : 0;
     // Note: renderCommandEncoder() returns an autoreleased object, we must
     // retain it.
     current_render_encoder_ = metal_gpu_pass_timer.RenderEncoder(
         current_command_buffer_, pass_descriptor, "draws",
         &metal_gpu_pass_record_);
+    // The descriptor is the render target cache's, reused for passes that
+    // have to load.
+    if (clear_quad_dontcare_mask) {
+      render_target_cache_->RestoreClearQuadLoadActions(
+          pass_descriptor, clear_quad_dontcare_mask);
+    }
     if (area_width) {
       // The descriptor is the render target cache's, reused for other passes.
       pass_descriptor->setRenderTargetWidth(0);

@@ -4198,6 +4198,25 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "IV does this for its scene's buffers). Turn off if depth, shadows or "
                  "the scene's first frame after a clear look wrong. Applies at once.",
                  true);
+  AddBoolSetting(performance.items, "clear_quad_dontcare_loads", "Skip Loads Under Clears",
+                 "With Skip Copies Under Clears, a render pass that starts with such "
+                 "a clear covering all of it doesn't read the buffer's old contents "
+                 "into the GPU first, since the clear replaces them. Turn off if "
+                 "parts of the screen flicker or show garbage after a clear. Applies "
+                 "at once.",
+                 true);
+  AddBoolSetting(performance.items, "strip_merge", "Check Tiled Strips",
+                 "Games that draw a frame too big for the Xbox 360's video memory "
+                 "(GTA IV, Halo 3) draw it as two to four strips, running every "
+                 "draw once per strip. This checks whether every strip draws the "
+                 "same thing and logs it, the first step of drawing the strips as "
+                 "one. Nothing is drawn differently yet. Costs some CPU while on. "
+                 "Applies at once.",
+                 false);
+  AddBoolSetting(performance.items, "strip_merge_log", "Log Every Tiled Strip Check",
+                 "With Check Tiled Strips, logs the result of every check, and why "
+                 "a frame's strips can't be drawn as one. For test logs only.",
+                 false);
   AddBoolSetting(performance.items, "context_promote_vec128", "Keep Vector Registers in CPU",
                  "Lets the recompiler keep the Xbox 360's vector registers in host "
                  "registers between instructions instead of storing and reloading them "
