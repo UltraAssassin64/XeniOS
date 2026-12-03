@@ -64,6 +64,7 @@
 #include "xenia/ui/console_prompts_ios.h"
 #include "xenia/ui/console_library_ios.h"
 #include "xenia/ui/console_screens_ios.h"
+#import "xenia/ui/media_editor_ios.h"
 #include "xenia/ui/ui_sounds_ios.h"
 #include "xenia/ui/shader_cache_paths_ios.h"
 #include "xenia/ui/surface_ios.h"
@@ -1938,6 +1939,76 @@ std::string ToLowerAsciiCopy(std::string value) {
   return value;
 }
 
+// ---- A game's own name and Shelf art framing (Console library > Game
+// Options), kept in NSUserDefaults: XeniaGameNames maps the game's key (its
+// title ID, else its file's path) to the name shown; XeniaGameArtCrops maps a
+// title ID to {vertical, wide} crops of its Shelf art.
+
+static NSString* XeniaGameKey(uint32_t title_id, const std::filesystem::path& path) {
+  return title_id ? [NSString stringWithFormat:@"%08X", title_id]
+                  : [NSString stringWithUTF8String:path.string().c_str()];
+}
+
+static NSString* XeniaGameNameOverride(NSString* key) {
+  NSDictionary* names = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"XeniaGameNames"];
+  NSString* name = key ? names[key] : nil;
+  return [name isKindOfClass:[NSString class]] && name.length ? name : nil;
+}
+
+// nil or an empty name goes back to the game's own.
+static void XeniaSetGameNameOverride(NSString* key, NSString* name) {
+  if (!key) {
+    return;
+  }
+  NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+  NSMutableDictionary* names =
+      [NSMutableDictionary dictionaryWithDictionary:[defaults dictionaryForKey:@"XeniaGameNames"]
+                                                        ?: @{}];
+  if (name.length) {
+    names[key] = name;
+  } else {
+    [names removeObjectForKey:key];
+  }
+  [defaults setObject:names forKey:@"XeniaGameNames"];
+}
+
+static CGRect XeniaGameArtCrop(uint32_t title_id, BOOL vertical) {
+  if (!title_id) {
+    return CGRectNull;
+  }
+  NSDictionary* crops =
+      [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"XeniaGameArtCrops"];
+  NSDictionary* entry = crops[[NSString stringWithFormat:@"%08X", title_id]];
+  if (![entry isKindOfClass:[NSDictionary class]]) {
+    return CGRectNull;
+  }
+  return XeniaCropFromString(entry[vertical ? @"vertical" : @"wide"]);
+}
+
+// Both null: the art is shown centred again.
+static void XeniaSetGameArtCrops(uint32_t title_id, CGRect vertical, CGRect wide) {
+  if (!title_id) {
+    return;
+  }
+  NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+  NSMutableDictionary* crops = [NSMutableDictionary
+      dictionaryWithDictionary:[defaults dictionaryForKey:@"XeniaGameArtCrops"] ?: @{}];
+  NSString* key = [NSString stringWithFormat:@"%08X", title_id];
+  NSMutableDictionary* entry = [NSMutableDictionary dictionary];
+  if (NSString* text = XeniaStringFromCrop(vertical)) {
+    entry[@"vertical"] = text;
+  }
+  if (NSString* text = XeniaStringFromCrop(wide)) {
+    entry[@"wide"] = text;
+  }
+  if (entry.count) {
+    crops[key] = entry;
+  } else {
+    [crops removeObjectForKey:key];
+  }
+  [defaults setObject:crops forKey:@"XeniaGameArtCrops"];
+}
+
 // ---- Library backgrounds (Settings > UI > Library Background), kept in
 // Documents/ui/backgrounds as bg_<slot>.<png|jpg|jpeg|heic>. A slot with no
 // file of the user's falls back to the art bundled with the app
@@ -2472,6 +2543,73 @@ static void xe_prompt_test_achievement(UIViewController* presenter, NSString* in
                                  done_copy(chosen_name, uint32_t(chosen_score));
                                }]];
   [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+// The photo, GIF or video picked in Photos: a GIF's data (with |image| its
+// animated image), a video copied to the temporary folder, else the still.
+// Called on the main queue; all nil when it can't be read.
+static void XeniaLoadPickedMedia(NSItemProvider* provider,
+                                 void (^done)(UIImage* image, NSData* gif, NSURL* video)) {
+  void (^held)(UIImage*, NSData*, NSURL*) = [[done copy] autorelease];
+  void (^finish)(UIImage*, NSData*, NSURL*) = ^(UIImage* image, NSData* gif, NSURL* video) {
+    [image retain];
+    [gif retain];
+    [video retain];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      held(image, gif, video);
+      [image release];
+      [gif release];
+      [video release];
+    });
+  };
+  if (!provider) {
+    finish(nil, nil, nil);
+    return;
+  }
+  if ([provider hasItemConformingToTypeIdentifier:UTTypeGIF.identifier]) {
+    [provider loadDataRepresentationForTypeIdentifier:UTTypeGIF.identifier
+                                    completionHandler:^(NSData* data, NSError* __unused error) {
+                                      if (XeniaDataIsAnimatedGIF(data)) {
+                                        finish(XeniaImageFromData(data), data, nil);
+                                      } else {
+                                        finish(data ? [UIImage imageWithData:data] : nil, nil,
+                                               nil);
+                                      }
+                                    }];
+    return;
+  }
+  if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
+    [provider
+        loadFileRepresentationForTypeIdentifier:UTTypeMovie.identifier
+                              completionHandler:^(NSURL* url, NSError* __unused error) {
+                                // The file is gone once this returns: copy it now.
+                                NSURL* copy = nil;
+                                if (url) {
+                                  NSString* extension =
+                                      url.pathExtension.length ? url.pathExtension : @"mov";
+                                  NSString* path = [NSTemporaryDirectory()
+                                      stringByAppendingPathComponent:
+                                          [NSString stringWithFormat:@"picked-%@.%@",
+                                                                     [NSUUID UUID].UUIDString,
+                                                                     extension]];
+                                  if ([[NSFileManager defaultManager] copyItemAtPath:url.path
+                                                                              toPath:path
+                                                                               error:nil]) {
+                                    copy = [NSURL fileURLWithPath:path];
+                                  }
+                                }
+                                finish(nil, nil, copy);
+                              }];
+    return;
+  }
+  if ([provider canLoadObjectOfClass:[UIImage class]]) {
+    [provider loadObjectOfClass:[UIImage class]
+              completionHandler:^(id<NSItemProviderReading> object, NSError* __unused error) {
+                finish([object isKindOfClass:[UIImage class]] ? (UIImage*)object : nil, nil, nil);
+              }];
+    return;
+  }
+  finish(nil, nil, nil);
 }
 
 // Whether a game is running or stopping (XeniaViewController's gameRunning and
@@ -11825,6 +11963,45 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
   return std::vector<uint8_t>(bytes, bytes + data.length);
 }
 
+// An animated gamer picture (Gamer Picture > Choose from Photos, a GIF or a
+// video): a 128x128 GIF kept in the profile's own folder, so it travels with
+// the profile in a .xeniosprofile. Games, and Xenia elsewhere, see the still
+// picture saved with it.
+static NSString* XeniaAnimatedGamerPicturePath(uint64_t xuid) {
+  char xuid_hex[17] = {};
+  std::snprintf(xuid_hex, sizeof(xuid_hex), "%016llX", static_cast<unsigned long long>(xuid));
+  const std::filesystem::path path = xe_get_ios_documents_path() / "content" / xuid_hex /
+                                     "FFFE07D1" / "00010000" / xuid_hex /
+                                     "XeniOS_gamer_picture.gif";
+  return [NSString stringWithUTF8String:path.string().c_str()];
+}
+
+// The profile's picture: the animated one if it has one, else its still.
+static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& picture) {
+  static NSMutableDictionary<NSString*, NSArray*>* cache = nil;
+  if (xuid) {
+    NSString* path = XeniaAnimatedGamerPicturePath(xuid);
+    NSDictionary* attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:path
+                                                                                error:nil];
+    if (attributes) {
+      if (!cache) {
+        cache = [[NSMutableDictionary alloc] init];
+      }
+      NSDate* modified = attributes.fileModificationDate ?: [NSDate distantPast];
+      NSArray* cached = cache[path];
+      if (cached && [cached[0] isEqual:modified]) {
+        return cached[1];
+      }
+      UIImage* animated = XeniaImageFromData([NSData dataWithContentsOfFile:path]);
+      if (animated) {
+        cache[path] = @[ modified, animated ];
+        return animated;
+      }
+    }
+  }
+  return XeniaImageFromBytes(picture);
+}
+
 // Hands a document or photo picker's result to a block, so a screen can use
 // a picker without being its delegate. The caller keeps it while the picker
 // shows (the picker's delegate isn't retained).
@@ -11832,6 +12009,8 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
 // nil when cancelled.
 @property(nonatomic, copy) void (^onDocument)(NSURL* url);
 @property(nonatomic, copy) void (^onImage)(UIImage* image);
+// Instead of onImage: a photo, GIF or video (see XeniaLoadPickedMedia).
+@property(nonatomic, copy) void (^onMedia)(UIImage* image, NSData* gif, NSURL* video);
 @end
 
 @implementation XeniaPickerRelay
@@ -11839,6 +12018,7 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
 - (void)dealloc {
   [_onDocument release];
   [_onImage release];
+  [_onMedia release];
   [super dealloc];
 }
 
@@ -11860,6 +12040,19 @@ static std::vector<uint8_t> XeniaSquarePNG(UIImage* image, CGFloat side) {
 }
 
 - (void)picker:(PHPickerViewController*)picker didFinishPicking:(NSArray<PHPickerResult*>*)results {
+  if (_onMedia) {
+    void (^media)(UIImage*, NSData*, NSURL*) = [[_onMedia retain] autorelease];
+    self.onMedia = nil;
+    // The editor opens once the picker has gone.
+    NSItemProvider* provider = [[results.firstObject.itemProvider retain] autorelease];
+    [picker dismissViewControllerAnimated:YES
+                               completion:^{
+                                 if (provider) {
+                                   XeniaLoadPickedMedia(provider, media);
+                                 }
+                               }];
+    return;
+  }
   void (^handler)(UIImage*) = [[_onImage retain] autorelease];
   self.onImage = nil;
   [picker dismissViewControllerAnimated:YES completion:nil];
@@ -15103,7 +15296,7 @@ static NSString* XeniaByteCountString(uint64_t bytes) {
                                                                profile.live_enabled
                                                                    ? @"Xbox Live"
                                                                    : @"Offline"]];
-  row.image = XeniaImageFromBytes(profile.picture);
+  row.image = XeniaGamerPicture(profile.xuid, profile.picture);
   row.initials = XeniaProfileInitials(gamertag);
   row.tileRGB = XeniaProfileTileRGB(profile.xuid);
   if (profile.signed_in) {
@@ -15117,7 +15310,7 @@ static NSString* XeniaByteCountString(uint64_t bytes) {
 - (XeniaConsoleCard*)gamercardForProfile:(const xe::ui::IOSProfileSummary&)profile {
   NSString* gamertag = ToNSString(profile.gamertag) ?: @"Profile";
   XeniaConsoleCard* card = [[[XeniaConsoleCard alloc] init] autorelease];
-  card.image = XeniaImageFromBytes(profile.picture);
+  card.image = XeniaGamerPicture(profile.xuid, profile.picture);
   card.initials = XeniaProfileInitials(gamertag);
   card.tileRGB = XeniaProfileTileRGB(profile.xuid);
   card.title = gamertag;
@@ -15509,35 +15702,33 @@ static XeniaConsolePage* XeniaActionPage(NSArray<XeniaConsoleRow*>* rows,
 - (XeniaConsolePage*)consolePicturePageForXUID:(uint64_t)xuid {
   NSMutableArray<XeniaConsoleRow*>* rows = [NSMutableArray array];
   NSMutableArray* actions = [NSMutableArray array];
-  auto set_picture = ^(UIImage* image) {
-    xe::ui::IOSProfileService* s = [self profileService];
-    const bool ok = image && s &&
-                    s->SetGamerPicture(xuid, XeniaSquarePNG(image, 64), XeniaSquarePNG(image, 32));
-    [self refreshSignedInProfileUI];
-    if (ok) {
-      [console_screen_view_ popPage];
-    }
-    [console_screen_view_ showMessage:ok ? @"Gamer picture changed."
-                                         : @"The picture couldn't be saved."];
+  // Every picture is framed first; a GIF or a video becomes an animated
+  // picture as well.
+  void (^apply)(UIImage*) = ^(UIImage* image) {
+    [self editGamerPictureForXUID:xuid image:image gif:nil video:nil];
   };
-  void (^apply)(UIImage*) = [[set_picture copy] autorelease];
 
-  XeniaConsoleRow* photos = [XeniaConsoleRow rowWithTitle:@"Choose from Photos"
-                                                 subtitle:@"Cropped to a square"];
+  XeniaConsoleRow* photos = [XeniaConsoleRow
+      rowWithTitle:@"Choose from Photos"
+          subtitle:@"A photo, or a GIF or video for an animated picture; framed next"];
   photos.initials = @"◎";
   photos.tileRGB = 0x3A3F47;
   [rows addObject:photos];
   [actions addObject:[[^{
     PHPickerConfiguration* configuration = [[[PHPickerConfiguration alloc] init] autorelease];
     configuration.selectionLimit = 1;
-    configuration.filter = [PHPickerFilter imagesFilter];
+    configuration.filter = [PHPickerFilter
+        anyFilterMatchingSubfilters:@[ [PHPickerFilter imagesFilter], [PHPickerFilter videosFilter] ]];
+    // GIFs and videos as they are, not converted.
+    configuration.preferredAssetRepresentationMode =
+        PHPickerConfigurationAssetRepresentationModeCurrent;
     PHPickerViewController* picker =
         [[[PHPickerViewController alloc] initWithConfiguration:configuration] autorelease];
     [picker_relay_ release];
     picker_relay_ = [[XeniaPickerRelay alloc] init];
-    picker_relay_.onImage = ^(UIImage* image) {
-      if (image) {
-        apply(image);
+    picker_relay_.onMedia = ^(UIImage* image, NSData* gif, NSURL* video) {
+      if (image || video) {
+        [self editGamerPictureForXUID:xuid image:image gif:gif video:video];
       }
     };
     picker.delegate = picker_relay_;
@@ -15574,6 +15765,83 @@ static XeniaConsolePage* XeniaActionPage(NSArray<XeniaConsoleRow*>* rows,
   page.title = @"Gamer Picture";
   page.subtitle = @"Choose a picture";
   return page;
+}
+
+// Frames a gamer picture (and trims a video), then saves it: the still into
+// the profile (what games see; a video's frame where the trim starts, a GIF's
+// first frame) and, for a GIF or a video, the animated picture beside it.
+- (void)editGamerPictureForXUID:(uint64_t)xuid
+                          image:(UIImage*)image
+                            gif:(NSData*)gif
+                          video:(NSURL*)video {
+  if (self.presentedViewController) {
+    return;
+  }
+  XeniaMediaEditorViewController* editor = [[[XeniaMediaEditorViewController alloc]
+      initWithImage:image
+           videoURL:video
+            targets:@[ [XeniaCropTarget targetWithTitle:@"Picture" aspect:1 rect:CGRectNull] ]
+              title:@"Gamer Picture"] autorelease];
+  editor.maxDuration = 6;
+  editor.message = (gif || video)
+                       ? @"Frame it: drag and pinch. It plays in XeniOS; games see its first frame."
+                       : @"Frame it: drag and pinch.";
+  NSData* held_gif = [[gif retain] autorelease];
+  NSURL* held_video = [[video retain] autorelease];
+  UIImage* held_image = [[image retain] autorelease];
+  editor.completion = ^(__unused BOOL fit, NSArray<XeniaCropTarget*>* targets, double start,
+                        double end) {
+    const CGRect rect = targets.firstObject ? targets.firstObject.rect : CGRectNull;
+    UIImage* still = held_video ? XeniaVideoFrame(held_video, start)
+                                : (held_image.images.count ? held_image.images[0] : held_image);
+    still = XeniaCropImage(still, rect);
+    xe::ui::IOSProfileService* service = [self profileService];
+    const bool ok = still && service &&
+                    service->SetGamerPicture(xuid, XeniaSquarePNG(still, 64),
+                                             XeniaSquarePNG(still, 32));
+    NSString* animated_path = XeniaAnimatedGamerPicturePath(xuid);
+    if (!ok) {
+      [self refreshSignedInProfileUI];
+      [console_screen_view_ showMessage:@"The picture couldn't be saved."];
+      return;
+    }
+    if (!held_gif && !held_video) {
+      [[NSFileManager defaultManager] removeItemAtPath:animated_path error:nil];
+      [self refreshSignedInProfileUI];
+      [console_screen_view_ popPage];
+      [console_screen_view_ showMessage:@"Gamer picture changed."];
+      return;
+    }
+    [console_screen_view_ showBusy:@"Making the animated picture…"];
+    [self retain];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSData* data = [XeniaMakeAnimatedGIF(held_gif, held_video, rect, start, end,
+                                           CGSizeMake(128, 128), 15) retain];
+      BOOL written = NO;
+      if (data) {
+        [[NSFileManager defaultManager]
+                   createDirectoryAtPath:[animated_path stringByDeletingLastPathComponent]
+            withIntermediateDirectories:YES
+                             attributes:nil
+                                  error:nil];
+        written = [data writeToFile:animated_path atomically:YES];
+      }
+      [data release];
+      if (held_video) {
+        [[NSFileManager defaultManager] removeItemAtURL:held_video error:nil];
+      }
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [console_screen_view_ hideBusy];
+        [self refreshSignedInProfileUI];
+        [console_screen_view_ popPage];
+        [console_screen_view_ showMessage:written ? @"Animated gamer picture set."
+                                                  : @"The still was saved, but the animation "
+                                                    @"couldn't be made."];
+        [self release];
+      });
+    });
+  };
+  [self presentViewController:editor animated:YES completion:nil];
 }
 
 // ---- Games and achievements.
@@ -16289,6 +16557,8 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
       missing_art.push_back(game.title_id);
     }
     item.art = art;
+    item.artCropVertical = XeniaGameArtCrop(game.title_id, YES);
+    item.artCropWide = XeniaGameArtCrop(game.title_id, NO);
     item.initials = XeniaProfileInitials(name);
     item.tileRGB = XeniaProfileTileRGB(game.title_id ? game.title_id : std::hash<std::string>()(game.title));
     if (game.has_compat_info) {
@@ -16410,7 +16680,7 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
   [console_library_view_
       setProfileName:gamertag
           gamerscore:[NSString stringWithFormat:@"%u G", profile.gamerscore]
-               image:XeniaImageFromBytes(profile.picture)
+               image:XeniaGamerPicture(profile.xuid, profile.picture)
             initials:XeniaProfileInitials(gamertag)
              tileRGB:XeniaProfileTileRGB(profile.xuid)];
   // Gamerscore on the games changes with the profile.
@@ -16478,6 +16748,21 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
       [console_screen_view_ showMessage:@"Launch URL copied."];
     });
   }
+  NSString* game_key = XeniaGameKey(title_id, game.path);
+  const BOOL renamed = XeniaGameNameOverride(game_key) != nil;
+  add(@"Rename", renamed ? @"Shown under a name of your own" : @"Show it under another name", ^{
+    [self renameConsoleGameWithKey:game_key name:name renamed:renamed];
+  });
+  if (title_id && xe_game_system_supports_remote_art(game.system) &&
+      xe_cached_game_background_art(title_id)) {
+    const BOOL framed = !CGRectIsNull(XeniaGameArtCrop(title_id, YES)) ||
+                        !CGRectIsNull(XeniaGameArtCrop(title_id, NO));
+    add(@"Frame Shelf Art",
+        framed ? @"Framed by you, upright and wide" : @"Pick the part of the art the Shelf shows",
+        ^{
+          [self frameShelfArtForTitleID:title_id name:name];
+        });
+  }
   if (title_id && !xe_ios_game_active() &&
       !xe::ui::ios::TitleShaderCacheDirectories(title_id).empty()) {
     add(@"Delete Shader Cache", @"Compiled again next time, with more stutter at first", ^{
@@ -16500,6 +16785,85 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
                   : [@"Compatibility: " stringByAppendingString:ToNSString(game.compat_status)];
   page.card = card;
   [[self consoleScreenView] pushPage:page];
+}
+
+// Game Options > Rename: a name of the player's own for the library (both
+// themes); an empty one, or Use Original Name, goes back to the game's.
+- (void)renameConsoleGameWithKey:(NSString*)key name:(NSString*)name renamed:(BOOL)renamed {
+  NSString* held_key = [[key copy] autorelease];
+  void (^apply)(NSString*) = ^(NSString* text) {
+    NSString* trimmed =
+        [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    XeniaSetGameNameOverride(held_key, trimmed);
+    [self refreshImportedGames];
+    [console_screen_view_ popPage];
+    [console_screen_view_ showMessage:trimmed.length
+                                          ? [NSString stringWithFormat:@"Now shown as %@.", trimmed]
+                                          : @"Shown under its own name again."];
+  };
+  void (^held_apply)(NSString*) = [[apply copy] autorelease];
+  void (^ask)(void) = ^{
+    [self presentConsoleKeyboardWithTitle:@"Rename"
+                              description:@"The name the library shows. Leave it empty for the "
+                                          @"game's own."
+                              defaultText:name
+                                maxLength:80
+                               completion:^(BOOL cancelled, NSString* text) {
+                                 if (!cancelled) {
+                                   held_apply(text);
+                                 }
+                               }];
+  };
+  if (!renamed) {
+    ask();
+    return;
+  }
+  void (^held_ask)(void) = [[ask copy] autorelease];
+  [self presentConsoleMessageBoxWithTitle:@"Rename"
+                                     text:[NSString stringWithFormat:@"%@ has a name of your own.",
+                                                                     name]
+                                  buttons:@[ @"Change Name", @"Use Original Name", @"Cancel" ]
+                            defaultButton:0
+                                     icon:0
+                               completion:^(uint32_t selected) {
+                                 if (selected == 0) {
+                                   held_ask();
+                                 } else if (selected == 1) {
+                                   held_apply(@"");
+                                 }
+                               }];
+}
+
+// Game Options > Frame Shelf Art: the part of the game's art the Shelf shows,
+// framed for an upright and a wide screen.
+- (void)frameShelfArtForTitleID:(uint32_t)title_id name:(NSString*)name {
+  UIImage* art = xe_cached_game_background_art(title_id);
+  if (!art || self.presentedViewController) {
+    return;
+  }
+  NSArray<XeniaCropTarget*>* targets = @[
+    [XeniaCropTarget targetWithTitle:@"Upright"
+                              aspect:[console_library_view_ shelfArtAspectVertical:YES]
+                                rect:XeniaGameArtCrop(title_id, YES)],
+    [XeniaCropTarget targetWithTitle:@"Wide"
+                              aspect:[console_library_view_ shelfArtAspectVertical:NO]
+                                rect:XeniaGameArtCrop(title_id, NO)],
+  ];
+  XeniaMediaEditorViewController* editor =
+      [[[XeniaMediaEditorViewController alloc] initWithImage:art
+                                                    videoURL:nil
+                                                     targets:targets
+                                                       title:name ?: @"Shelf Art"] autorelease];
+  editor.message = @"Frame the art for an upright and a wide screen: drag and pinch it.";
+  editor.completion = ^(__unused BOOL fit, NSArray<XeniaCropTarget*>* framed, __unused double a,
+                        __unused double b) {
+    XeniaSetGameArtCrops(title_id, framed.count > 0 ? framed[0].rect : CGRectNull,
+                         framed.count > 1 ? framed[1].rect : CGRectNull);
+    [self refreshConsoleLibrary];
+    [console_screen_view_ reloadTopPage];
+    [console_screen_view_ showMessage:@"Shelf art framed."];
+  };
+  [self presentViewController:editor animated:YES completion:nil];
 }
 
 // ---- Achievement Manager (profile manager > Achievement Manager): a
@@ -16883,6 +17247,13 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
   }
 
   [title_name_cache release];
+
+  // Names given in Game Options > Rename.
+  for (auto& game : discovered_games_) {
+    if (NSString* name = XeniaGameNameOverride(XeniaGameKey(game.title_id, game.path))) {
+      game.title = std::string([name UTF8String]);
+    }
+  }
 
   for (auto& game : discovered_games_) {
     if (!game.title_id) {

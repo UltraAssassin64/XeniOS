@@ -71,6 +71,7 @@ project("xenia-app")
       "../ui/console_prompts_ios.mm",
       "../ui/console_library_ios.mm",
       "../ui/console_screens_ios.mm",
+      "../ui/media_editor_ios.mm",
       "../ui/ui_sounds_ios.mm",
       "../ui/windowed_app_main_ios.mm",
       "xenia_main_ios.mm",
@@ -260,6 +261,8 @@ project("xenia-app")
       "CoreAudio.framework",
       "AudioToolbox.framework",
       "AVFoundation.framework",
+      "CoreMedia.framework",
+      "ImageIO.framework",
       -- SDL input (MFi/GameController backend).
       "GameController.framework",
       "CoreMotion.framework",

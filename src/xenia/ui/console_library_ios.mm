@@ -11,6 +11,7 @@
 // app: every alloc/copy/retain here is balanced by hand.
 
 #import "xenia/ui/console_library_ios.h"
+#import "xenia/ui/media_editor_ios.h"
 #import "xenia/ui/console_style_ios.h"
 
 #import <QuartzCore/QuartzCore.h>
@@ -118,6 +119,8 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
 - (instancetype)init {
   if ((self = [super init])) {
     _progress = -1;
+    _artCropVertical = CGRectNull;
+    _artCropWide = CGRectNull;
   }
   return self;
 }
@@ -979,7 +982,9 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   // the grid when wide, and a little under the header.
   UIView* art_layer = [[[UIView alloc] initWithFrame:hero_.bounds] autorelease];
   art_layer.userInteractionEnabled = NO;
-  UIImage* art_image = game.art ?: game.image;
+  UIImage* art_image =
+      game.art ? XeniaCropImage(game.art, vertical ? game.artCropVertical : game.artCropWide)
+               : game.image;
   if (art_image) {
     UIImageView* art = [[[UIImageView alloc] initWithImage:art_image] autorelease];
     art.contentMode = UIViewContentModeScaleAspectFill;
@@ -1142,6 +1147,30 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
                      text_layer.transform = CGAffineTransformIdentity;
                    }
                    completion:nil];
+}
+
+- (CGFloat)shelfArtAspectVertical:(BOOL)vertical {
+  // The art's own frame when the Shelf is up in that orientation, else as
+  // buildShelf would lay it out on the screen turned.
+  if (hero_ && self.layout == XeniaConsoleLibraryLayoutShelf && vertical == self.vertical &&
+      hero_.bounds.size.height > 0) {
+    return hero_.bounds.size.width / hero_.bounds.size.height;
+  }
+  CGSize size = self.bounds.size;
+  if ((size.height > size.width) != vertical) {
+    size = CGSizeMake(size.height, size.width);
+  }
+  const CGFloat header = 90;
+  const CGFloat footer = 56;
+  if (vertical) {
+    const CGFloat body = std::max<CGFloat>(size.height - header - footer, 1);
+    const CGFloat height = header + std::round(std::clamp<CGFloat>(body * 0.5, 230, 520));
+    return size.width / std::max<CGFloat>(height, 1);
+  }
+  const CGFloat inner = size.width - 2 * 48 - kPad * 2;
+  const CGFloat text_width = std::round(std::min<CGFloat>(380, inner * 0.4));
+  const CGFloat width = 48 + kPad + text_width + kPad * 2;
+  return width / std::max<CGFloat>(size.height - footer, 1);
 }
 
 - (CGRect)focusedArtFrameInView:(UIView*)view {

@@ -35,6 +35,10 @@
 // The wide art the Shelf shows for the focused game; the cover stands in
 // when there's none.
 @property(nonatomic, retain) UIImage* art;
+// The part of the art the Shelf shows when upright and when wide, in 0..1 of
+// the art (Game Options > Frame Shelf Art); CGRectNull: the centre, filled.
+@property(nonatomic, assign) CGRect artCropVertical;
+@property(nonatomic, assign) CGRect artCropWide;
 // The compatibility badge ("Playable"), drawn as on the native library: the
 // colour's text on a tint of it.
 @property(nonatomic, copy) NSString* compatText;
@@ -94,6 +98,8 @@ typedef NS_ENUM(NSInteger, XeniaConsoleLibraryLayout) {
 - (void)playEntrance;
 // Where the focused game's art (the Shelf's) or cover (Cards) is, in |view|.
 - (CGRect)focusedArtFrameInView:(UIView*)view;
+// Width over height of the Shelf's art when upright or wide, on this screen.
+- (CGFloat)shelfArtAspectVertical:(BOOL)vertical;
 // The focused game dips and comes back; then |completion|.
 - (void)pressFocusedGameWithCompletion:(void (^)(void))completion;
 - (void)setProfileName:(NSString*)name
