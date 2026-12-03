@@ -4238,8 +4238,36 @@ Changes:
 - Credit at the bottom of Settings > UI & Theme: "Thanks to
   AutisticDirtVeggie for the Xbox-style backgrounds!", the name linking to
   https://www.deviantart.com/autisticdirtveggie.
-- Owed: reframe/crop and animated art for every background slot (with the
-  game art and profile picture work).
+
+## Media editor: Shelf art framing, game names, animated gamer pictures and backgrounds (owner's request, 2026-12-03)
+
+- `src/xenia/ui/media_editor_ios.{h,mm}`: a full-screen editor that frames a
+  still, an animated GIF or a video's frame under one frame per shape
+  (segmented when several), with Reset, an optional Whole Image (scale to
+  fit) and a Start/Length trimmer for videos. Crops are rects in 0..1 of the
+  picture; original files are never changed. Helpers decode and crop GIFs,
+  read video frames and make animated GIFs (ImageIO, AVAssetImageGenerator).
+- Game Options gains Rename (console keyboard; Use Original Name undoes it;
+  NSUserDefaults `XeniaGameNames`, keyed by title ID or path) and Frame
+  Shelf Art (only when the game has cached background art; Upright and Wide
+  crops in `XeniaGameArtCrops`).
+- Gamer picture: Photos takes photos, GIFs and videos; every pick (game art
+  too) is framed square. The still goes into the profile as before (a GIF's
+  first frame, a video's frame at the trim start, so trimming picks the
+  frame). A GIF or video (at most 6 s) also becomes a 128x128 15 fps GIF,
+  `XeniOS_gamer_picture.gif`, in the profile folder, which XeniOS shows
+  animated. The .xeniosprofile package exports every file in that folder, so
+  the animation travels with the profile; desktop Xenia ignores it and shows
+  the still. No export warning is needed.
+- Backgrounds: every slot takes photos, GIFs (play animated) and videos
+  (mp4/mov/m4v; muted loop of the trimmed part, at most 30 s, paused while a
+  game runs and in the background). Picking from Photos or Files opens the
+  editor (replacing the old Crop to Fill / Scale to Fit alert); Frame Current
+  reframes the slot's art, built-in art included. Orientation slots get one
+  frame (the screen's upright or wide shape), the others both. Stored per slot
+  in NSUserDefaults `XeniaBackgroundCrop.<slot>` ({vertical, wide}) and
+  `XeniaBackgroundTrim.<slot>` (@[start, end]); a new file or Remove clears
+  them.
 
 ## Owed from the original request
 

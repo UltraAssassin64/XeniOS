@@ -14,6 +14,7 @@
 #import "xenia/ui/media_editor_ios.h"
 #import "xenia/ui/console_style_ios.h"
 
+#import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
@@ -146,6 +147,16 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   UIView* backdrop_;
   CAGradientLayer* backdrop_gradient_;
   UIImageView* background_view_;
+  // A video background: a muted loop in its own clipped view.
+  UIView* video_view_;
+  AVPlayerLayer* video_layer_;
+  AVQueuePlayer* video_player_;
+  AVPlayerLooper* video_looper_;
+  NSURL* video_url_;
+  CGRect video_crop_;
+  double video_start_;
+  double video_end_;
+  BOOL video_fit_;
   UIView* dim_view_;
   UIView* header_;
   UIView* body_;
@@ -198,6 +209,21 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     background_view_.clipsToBounds = YES;
     [backdrop_ addSubview:background_view_];
+    video_view_ = [[UIView alloc] initWithFrame:self.bounds];
+    video_view_.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    video_view_.clipsToBounds = YES;
+    video_view_.userInteractionEnabled = NO;
+    video_view_.hidden = YES;
+    [backdrop_ addSubview:video_view_];
+    video_crop_ = CGRectNull;
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(applicationActivityChanged:)
+                                                 name:UIApplicationWillEnterForegroundNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(applicationActivityChanged:)
+                                                 name:UIApplicationDidEnterBackgroundNotification
+                                               object:nil];
     dim_view_ = [[UIView alloc] initWithFrame:self.bounds];
     dim_view_.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     dim_view_.backgroundColor = [UIColor blackColor];
@@ -212,6 +238,9 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   [backdrop_ release];
   [backdrop_gradient_ release];
   [background_view_ release];
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+  [self stopBackgroundVideo];
+  [video_view_ release];
   [dim_view_ release];
   [header_ release];
   [body_ release];
@@ -234,6 +263,7 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   [_onGuide release];
   [_onLayout release];
   [_backgroundProvider release];
+  [_backgroundVideoProvider release];
   [super dealloc];
 }
 
@@ -432,6 +462,22 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
 
   BOOL fit = NO;
   UIImage* image = nil;
+  NSURL* (^video_provider)(XeniaConsoleLibraryLayout, BOOL, CGRect*, double*, double*, BOOL*) =
+      [[_backgroundVideoProvider retain] autorelease];
+  NSURL* video = nil;
+  CGRect crop = CGRectNull;
+  double start = 0, end = 0;
+  if (video_provider) {
+    video = video_provider(self.layout, self.vertical, &crop, &start, &end, &fit);
+  }
+  if (video) {
+    [self showBackgroundVideo:video crop:crop start:start end:end fit:fit];
+    background_view_.image = nil;
+    background_view_.hidden = YES;
+    dim_view_.alpha = self.backgroundDim;
+    return;
+  }
+  [self stopBackgroundVideo];
   UIImage* (^provider)(XeniaConsoleLibraryLayout, BOOL, BOOL*) =
       [[_backgroundProvider retain] autorelease];
   if (provider) {
@@ -442,6 +488,124 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
       fit ? UIViewContentModeScaleAspectFit : UIViewContentModeScaleAspectFill;
   background_view_.hidden = image == nil;
   dim_view_.alpha = image ? self.backgroundDim : 0;
+}
+
+// Plays |url| (muted, looping the part from |start| to |end|) behind the
+// games; the same file and part keeps playing and only the frame changes.
+- (void)showBackgroundVideo:(NSURL*)url
+                       crop:(CGRect)crop
+                      start:(double)start
+                        end:(double)end
+                        fit:(BOOL)fit {
+  const BOOL same = video_player_ && [video_url_ isEqual:url] && video_start_ == start &&
+                    video_end_ == end;
+  if (!same) {
+    [self stopBackgroundVideo];
+    AVPlayerItem* item = [AVPlayerItem playerItemWithURL:url];
+    video_player_ = [[AVQueuePlayer alloc] init];
+    video_player_.muted = YES;
+    video_player_.preventsDisplaySleepDuringVideoPlayback = NO;
+    CMTimeRange range = kCMTimeRangeInvalid;
+    if (end > start + 0.1) {
+      range = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds(start, 600),
+                                        CMTimeMakeWithSeconds(end, 600));
+    } else if (start > 0) {
+      const double duration = XeniaVideoDuration(url);
+      if (duration > start + 0.1) {
+        range = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds(start, 600),
+                                          CMTimeMakeWithSeconds(duration, 600));
+      }
+    }
+    if (CMTIMERANGE_IS_VALID(range)) {
+      video_looper_ = [[AVPlayerLooper alloc] initWithPlayer:video_player_
+                                                templateItem:item
+                                                   timeRange:range];
+    } else {
+      video_looper_ = [[AVPlayerLooper alloc] initWithPlayer:video_player_ templateItem:item];
+    }
+    video_layer_ = [[AVPlayerLayer playerLayerWithPlayer:video_player_] retain];
+    [video_view_.layer addSublayer:video_layer_];
+    video_url_ = [url copy];
+    video_start_ = start;
+    video_end_ = end;
+  }
+  video_crop_ = crop;
+  video_fit_ = fit;
+  video_view_.hidden = NO;
+  [self layoutBackgroundVideo];
+  [self updateBackgroundPlayback];
+}
+
+// Plays while the library is on screen and the app is active.
+- (void)updateBackgroundPlayback {
+  if (!video_player_) {
+    return;
+  }
+  if (self.window && !self.hidden && !_backgroundPaused &&
+      [UIApplication sharedApplication].applicationState != UIApplicationStateBackground) {
+    [video_player_ play];
+  } else {
+    [video_player_ pause];
+  }
+}
+
+- (void)setBackgroundPaused:(BOOL)paused {
+  _backgroundPaused = paused;
+  [self updateBackgroundPlayback];
+}
+
+- (void)applicationActivityChanged:(NSNotification* __unused)notification {
+  [self updateBackgroundPlayback];
+}
+
+// A crop fills the view with that part of the frame: the layer is the whole
+// frame, scaled so the crop covers the view.
+- (void)layoutBackgroundVideo {
+  if (!video_layer_) {
+    return;
+  }
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  const CGRect bounds = video_view_.bounds;
+  const CGRect crop = video_crop_;
+  if (video_fit_) {
+    video_layer_.videoGravity = AVLayerVideoGravityResizeAspect;
+    video_layer_.frame = bounds;
+  } else if (!CGRectIsNull(crop) && crop.size.width > 0.001 && crop.size.height > 0.001) {
+    video_layer_.videoGravity = AVLayerVideoGravityResize;
+    const CGFloat w = bounds.size.width / crop.size.width;
+    const CGFloat h = bounds.size.height / crop.size.height;
+    video_layer_.frame = CGRectMake(-crop.origin.x * w, -crop.origin.y * h, w, h);
+  } else {
+    video_layer_.videoGravity = AVLayerVideoGravityResizeAspectFill;
+    video_layer_.frame = bounds;
+  }
+  [CATransaction commit];
+}
+
+- (void)stopBackgroundVideo {
+  [video_player_ pause];
+  [video_looper_ disableLooping];
+  [video_layer_ removeFromSuperlayer];
+  [video_layer_ release];
+  video_layer_ = nil;
+  [video_looper_ release];
+  video_looper_ = nil;
+  [video_player_ release];
+  video_player_ = nil;
+  [video_url_ release];
+  video_url_ = nil;
+  video_view_.hidden = YES;
+}
+
+- (void)didMoveToWindow {
+  [super didMoveToWindow];
+  [self updateBackgroundPlayback];
+}
+
+- (void)setHidden:(BOOL)hidden {
+  [super setHidden:hidden];
+  [self updateBackgroundPlayback];
 }
 
 - (void)rebuild {

@@ -2069,7 +2069,7 @@ static std::filesystem::path XeniaBackgroundsDirectory() {
 }
 
 static NSArray<NSString*>* XeniaBackgroundExtensions() {
-  return @[ @"png", @"jpg", @"jpeg", @"heic", @"webp" ];
+  return @[ @"png", @"jpg", @"jpeg", @"heic", @"webp", @"gif", @"mp4", @"mov", @"m4v" ];
 }
 
 // The user's file for the slot (and, with |bundled|, else the art bundled
@@ -2108,6 +2108,48 @@ static BOOL XeniaBackgroundFits(XeniaBackgroundSlot slot) {
   return [[NSUserDefaults standardUserDefaults] boolForKey:XeniaBackgroundFitKey(slot)];
 }
 
+// A video background (played muted, looping its trimmed part).
+static BOOL XeniaIsVideoBackground(NSString* path) {
+  return [@[ @"mp4", @"mov", @"m4v" ] containsObject:path.pathExtension.lowercaseString];
+}
+
+// The framing chosen in the editor: a crop per orientation ({vertical, wide},
+// in 0..1 of the picture) and a video's trim (@[start, end], seconds).
+static NSString* XeniaBackgroundCropKey(XeniaBackgroundSlot slot) {
+  return [NSString stringWithFormat:@"XeniaBackgroundCrop.%s", XeniaBackgroundSlotName(slot)];
+}
+
+static NSString* XeniaBackgroundTrimKey(XeniaBackgroundSlot slot) {
+  return [NSString stringWithFormat:@"XeniaBackgroundTrim.%s", XeniaBackgroundSlotName(slot)];
+}
+
+// CGRectNull: the largest centred crop.
+static CGRect XeniaBackgroundCrop(XeniaBackgroundSlot slot, BOOL vertical) {
+  NSDictionary* crops =
+      [[NSUserDefaults standardUserDefaults] dictionaryForKey:XeniaBackgroundCropKey(slot)];
+  id value = crops[vertical ? @"vertical" : @"wide"];
+  return [value isKindOfClass:[NSString class]] ? XeniaCropFromString(value) : CGRectNull;
+}
+
+// End 0: the video's end.
+static void XeniaBackgroundTrim(XeniaBackgroundSlot slot, double* start, double* end) {
+  NSArray* trim =
+      [[NSUserDefaults standardUserDefaults] arrayForKey:XeniaBackgroundTrimKey(slot)];
+  *start = 0;
+  *end = 0;
+  if (trim.count == 2 && [trim[0] isKindOfClass:[NSNumber class]] &&
+      [trim[1] isKindOfClass:[NSNumber class]]) {
+    *start = std::max(0.0, [trim[0] doubleValue]);
+    *end = std::max(0.0, [trim[1] doubleValue]);
+  }
+}
+
+static void XeniaClearBackgroundFraming(XeniaBackgroundSlot slot) {
+  NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+  [defaults removeObjectForKey:XeniaBackgroundCropKey(slot)];
+  [defaults removeObjectForKey:XeniaBackgroundTrimKey(slot)];
+}
+
 // Bumped whenever a background changes, so the library loads it again.
 static NSUInteger g_xenia_background_generation = 1;
 
@@ -2118,9 +2160,12 @@ static NSString* XeniaBackgroundDescription(XeniaBackgroundSlot slot) {
   }
   NSString* folder = [NSString stringWithUTF8String:XeniaBackgroundsDirectory().c_str()];
   const BOOL bundled = ![path hasPrefix:folder];
+  const BOOL framed = !CGRectIsNull(XeniaBackgroundCrop(slot, YES)) ||
+                      !CGRectIsNull(XeniaBackgroundCrop(slot, NO));
   return [NSString stringWithFormat:@"%@%@ · %@", path.lastPathComponent,
                                     bundled ? @" (built in)" : @"",
                                     XeniaBackgroundFits(slot) ? @"Scaled to fit"
+                                    : framed                  ? @"Framed"
                                                               : @"Cropped to fill"];
 }
 
@@ -2135,6 +2180,7 @@ static bool XeniaInstallBackground(XeniaBackgroundSlot slot, const std::filesyst
   for (NSString* other in XeniaBackgroundExtensions()) {
     std::filesystem::remove(folder / (name + "." + std::string([other UTF8String])), ec);
   }
+  XeniaClearBackgroundFraming(slot);
   NSString* ext = extension.length ? extension.lowercaseString : @"png";
   if (![XeniaBackgroundExtensions() containsObject:ext]) {
     ext = @"png";
@@ -2160,6 +2206,7 @@ static void XeniaRemoveBackgrounds() {
   for (int i = 0; i < int(XeniaBackgroundSlot::kCount); ++i) {
     [[NSUserDefaults standardUserDefaults]
         removeObjectForKey:XeniaBackgroundFitKey(XeniaBackgroundSlot(i))];
+    XeniaClearBackgroundFraming(XeniaBackgroundSlot(i));
   }
   ++g_xenia_background_generation;
 }
@@ -2197,12 +2244,62 @@ static UIImage* XeniaLoadBackground(NSString* path) {
   }
   UIImage* image = cache[path];
   if (!image) {
-    image = [UIImage imageWithContentsOfFile:path];
+    // A GIF plays (a single-frame one is a still).
+    image = [path.pathExtension.lowercaseString isEqualToString:@"gif"]
+                ? XeniaImageFromData([NSData dataWithContentsOfFile:path])
+                : [UIImage imageWithContentsOfFile:path];
     if (image) {
       cache[path] = image;
     }
   }
   return image;
+}
+
+// The art cropped to |crop| (CGRectNull: as it is), kept like the art.
+static UIImage* XeniaLoadFramedBackground(NSString* path, CGRect crop) {
+  UIImage* image = XeniaLoadBackground(path);
+  if (!image || CGRectIsNull(crop)) {
+    return image;
+  }
+  static NSMutableDictionary<NSString*, UIImage*>* cache = nil;
+  static NSUInteger cache_generation = 0;
+  if (!cache) {
+    cache = [[NSMutableDictionary alloc] init];
+  }
+  if (cache_generation != g_xenia_background_generation) {
+    [cache removeAllObjects];
+    cache_generation = g_xenia_background_generation;
+  }
+  NSString* key = [path stringByAppendingFormat:@"|%@", XeniaStringFromCrop(crop)];
+  UIImage* framed = cache[key];
+  if (!framed) {
+    framed = XeniaCropImage(image, crop);
+    if (framed) {
+      cache[key] = framed;
+    }
+  }
+  return framed;
+}
+
+// The background file for a layout and orientation: the user's art for the
+// most specific slot, else the art bundled with the app (bg_cards and
+// bg_shelf, by AutisticDirtVeggie), the layout's own when only one background
+// is used. |slot_out| gets the slot whose framing applies.
+static NSString* XeniaResolveBackground(BOOL shelf, BOOL vertical, XeniaBackgroundSlot* slot_out) {
+  std::vector<XeniaBackgroundSlot> slots = XeniaBackgroundSlotsFor(shelf, vertical);
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass == 1 && !slots.empty()) {
+      slots.push_back(shelf ? XeniaBackgroundSlot::kShelf : XeniaBackgroundSlot::kCards);
+    }
+    for (XeniaBackgroundSlot slot : slots) {
+      NSString* path = XeniaBackgroundPath(slot, pass == 1);
+      if (path) {
+        *slot_out = slot;
+        return path;
+      }
+    }
+  }
+  return nil;
 }
 
 
@@ -10166,7 +10263,14 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
                                             PHPickerConfiguration* configuration =
                                                 [[[PHPickerConfiguration alloc] init]
                                                     autorelease];
-                                            configuration.filter = [PHPickerFilter imagesFilter];
+                                            configuration.filter = [PHPickerFilter
+                                                anyFilterMatchingSubfilters:@[
+                                                  [PHPickerFilter imagesFilter],
+                                                  [PHPickerFilter videosFilter]
+                                                ]];
+                                            // GIFs and videos as they are.
+                                            configuration.preferredAssetRepresentationMode =
+                                                PHPickerConfigurationAssetRepresentationModeCurrent;
                                             configuration.selectionLimit = 1;
                                             PHPickerViewController* picker =
                                                 [[[PHPickerViewController alloc]
@@ -10183,8 +10287,17 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
                                             picker_action_arg_ = slot;
                                             [self presentPickerForAction:IOSConfigAction::
                                                                              kChooseBackground
-                                                                   types:@[ UTTypeImage ]];
+                                                                   types:@[
+                                                                     UTTypeImage, UTTypeMovie
+                                                                   ]];
                                           }]];
+  if (XeniaBackgroundPath(XeniaBackgroundSlot(slot))) {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Frame Current"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction* action) {
+                                              [self frameBackgroundForSlot:slot source:nil];
+                                            }]];
+  }
   [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
                                             style:UIAlertActionStyleCancel
                                           handler:nil]];
@@ -10194,45 +10307,115 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   [self presentViewController:sheet animated:YES completion:nil];
 }
 
-// Asks how the art fits the screen, then copies it into the slot.
-- (void)installBackgroundFrom:(const std::filesystem::path&)source
-                    extension:(NSString*)extension
-                         slot:(int)slot {
-  const std::filesystem::path held_source = source;
-  NSString* held_extension = [[extension copy] autorelease];
-  void (^install)(BOOL) = ^(BOOL fit) {
-    std::string error;
-    const bool ok = XeniaInstallBackground(XeniaBackgroundSlot(slot), held_source,
-                                           held_extension, fit, &error);
-    std::error_code ec;
-    // The picker's copy, in the app's temporary folder.
-    if (held_source.string().find("/tmp/") != std::string::npos) {
-      std::filesystem::remove(held_source, ec);
+// Frames a background in the editor: a crop for each orientation the slot is
+// used in (or the whole image, scaled to fit) and, for a video, the part that
+// loops. |source| is a newly picked file, copied into the slot on Done (and
+// removed if it's a temporary copy); nil reframes the slot's current art.
+- (void)frameBackgroundForSlot:(int)slot source:(NSString*)source {
+  if (self.presentedViewController) {
+    return;
+  }
+  const XeniaBackgroundSlot background_slot = XeniaBackgroundSlot(slot);
+  NSString* path = source ?: XeniaBackgroundPath(background_slot);
+  if (!path) {
+    return;
+  }
+  const BOOL video = XeniaIsVideoBackground(path);
+  UIImage* image = nil;
+  if (!video) {
+    image = [path.pathExtension.lowercaseString isEqualToString:@"gif"]
+                ? XeniaImageFromData([NSData dataWithContentsOfFile:path])
+                : [UIImage imageWithContentsOfFile:path];
+    if (!image) {
+      xe_present_ok_alert(self, @"Library Background", @"The image could not be read.");
+      return;
     }
+  }
+  // The screen's shape, upright and wide.
+  CGSize screen = self.view.window ? self.view.window.bounds.size : self.view.bounds.size;
+  const CGFloat long_side = std::max(screen.width, screen.height);
+  const CGFloat short_side = std::max<CGFloat>(std::min(screen.width, screen.height), 1);
+  const BOOL keep = source == nil;
+  XeniaCropTarget* upright = [XeniaCropTarget
+      targetWithTitle:@"Upright"
+               aspect:short_side / long_side
+                 rect:keep ? XeniaBackgroundCrop(background_slot, YES) : CGRectNull];
+  XeniaCropTarget* wide = [XeniaCropTarget
+      targetWithTitle:@"Wide"
+               aspect:long_side / short_side
+                 rect:keep ? XeniaBackgroundCrop(background_slot, NO) : CGRectNull];
+  NSArray<XeniaCropTarget*>* targets;
+  switch (background_slot) {
+    case XeniaBackgroundSlot::kCardsVertical:
+    case XeniaBackgroundSlot::kShelfVertical:
+      targets = @[ upright ];
+      break;
+    case XeniaBackgroundSlot::kCardsHorizontal:
+    case XeniaBackgroundSlot::kShelfHorizontal:
+      targets = @[ wide ];
+      break;
+    default:
+      targets = @[ upright, wide ];
+      break;
+  }
+  XeniaMediaEditorViewController* editor = [[[XeniaMediaEditorViewController alloc]
+      initWithImage:image
+           videoURL:video ? [NSURL fileURLWithPath:path] : nil
+            targets:targets
+              title:[NSString stringWithFormat:@"%@ Background",
+                                               XeniaBackgroundSlotTitle(background_slot)]]
+      autorelease];
+  editor.offersFit = YES;
+  editor.maxDuration = 30;
+  if (video && keep) {
+    double start = 0, end = 0;
+    XeniaBackgroundTrim(background_slot, &start, &end);
+    editor.trimStart = start;
+    editor.trimEnd = end;
+  }
+  editor.message = video ? @"Frame it: drag and pinch. The trimmed part loops, muted."
+                         : @"Frame it: drag and pinch. Whole Image shows all of it, with the "
+                           @"theme's colour around it.";
+  NSString* held_source = [[source copy] autorelease];
+  editor.completion = ^(BOOL fit, NSArray<XeniaCropTarget*>* framed, double start, double end) {
+    if (held_source) {
+      std::string error;
+      const bool ok = XeniaInstallBackground(background_slot,
+                                             std::filesystem::path([held_source UTF8String]),
+                                             held_source.pathExtension, fit, &error);
+      // The picker's copy, in the app's temporary folder.
+      if ([held_source rangeOfString:@"/tmp/"].location != NSNotFound) {
+        [[NSFileManager defaultManager] removeItemAtPath:held_source error:nil];
+      }
+      if (!ok) {
+        [self refreshBackgroundRows];
+        xe_present_ok_alert(self, @"Library Background",
+                            ToNSString("The file could not be copied: " + error));
+        return;
+      }
+    }
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setBool:fit forKey:XeniaBackgroundFitKey(background_slot)];
+    NSMutableDictionary* crops = [NSMutableDictionary dictionary];
+    for (XeniaCropTarget* target in framed) {
+      if (!CGRectIsNull(target.rect)) {
+        crops[target.aspect < 1 ? @"vertical" : @"wide"] = XeniaStringFromCrop(target.rect);
+      }
+    }
+    if (fit || !crops.count) {
+      [defaults removeObjectForKey:XeniaBackgroundCropKey(background_slot)];
+    } else {
+      [defaults setObject:crops forKey:XeniaBackgroundCropKey(background_slot)];
+    }
+    if (video && end > start) {
+      [defaults setObject:@[ @(start), @(end) ] forKey:XeniaBackgroundTrimKey(background_slot)];
+    } else {
+      [defaults removeObjectForKey:XeniaBackgroundTrimKey(background_slot)];
+    }
+    ++g_xenia_background_generation;
     [self refreshBackgroundRows];
-    if (!ok) {
-      xe_present_ok_alert(self, @"Library Background",
-                          ToNSString("The image could not be copied: " + error));
-    }
   };
-  void (^held_install)(BOOL) = [[install copy] autorelease];
-  UIAlertController* fit = [UIAlertController
-      alertControllerWithTitle:@"Fit the Background"
-                       message:@"Crop to Fill covers the whole screen, cutting the edges that "
-                               @"don't fit. Scale to Fit shows the whole image, with the theme's "
-                               @"colour around it."
-                preferredStyle:UIAlertControllerStyleAlert];
-  [fit addAction:[UIAlertAction actionWithTitle:@"Crop to Fill"
-                                          style:UIAlertActionStyleDefault
-                                        handler:^(__unused UIAlertAction* action) {
-                                          held_install(NO);
-                                        }]];
-  [fit addAction:[UIAlertAction actionWithTitle:@"Scale to Fit"
-                                          style:UIAlertActionStyleDefault
-                                        handler:^(__unused UIAlertAction* action) {
-                                          held_install(YES);
-                                        }]];
-  [self presentViewController:fit animated:YES completion:nil];
+  [self presentViewController:editor animated:YES completion:nil];
 }
 
 - (void)picker:(PHPickerViewController*)picker didFinishPicking:(NSArray<PHPickerResult*>*)results {
@@ -10240,44 +10423,33 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   picker_action_ = IOSConfigAction::kNone;
   [picker dismissViewControllerAnimated:YES completion:nil];
   NSItemProvider* provider = results.firstObject.itemProvider;
-  if (!provider || ![provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
+  if (!provider) {
     return;
   }
-  [provider
-      loadFileRepresentationForTypeIdentifier:UTTypeImage.identifier
-                            completionHandler:^(NSURL* url, NSError* error) {
-                              // The file is gone once this returns: copy it now.
-                              NSString* copy = nil;
-                              NSString* extension = url.pathExtension.lowercaseString;
-                              if (url && !error) {
-                                copy = [NSTemporaryDirectory()
-                                    stringByAppendingPathComponent:
-                                        [NSString stringWithFormat:@"background-%@.%@",
-                                                                   [NSUUID UUID].UUIDString,
-                                                                   extension.length ? extension
-                                                                                    : @"png"]];
-                                if (![[NSFileManager defaultManager] copyItemAtPath:url.path
-                                                                             toPath:copy
-                                                                              error:nil]) {
-                                  copy = nil;
-                                }
-                              }
-                              NSString* held_copy = [copy retain];
-                              NSString* held_extension = [extension retain];
-                              dispatch_async(dispatch_get_main_queue(), ^{
-                                if (held_copy) {
-                                  [self installBackgroundFrom:std::filesystem::path(
-                                                                  [held_copy UTF8String])
-                                                    extension:held_extension
-                                                         slot:slot];
-                                } else {
-                                  xe_present_ok_alert(self, @"Library Background",
-                                                      @"The photo could not be read.");
-                                }
-                                [held_copy release];
-                                [held_extension release];
-                              });
-                            }];
+  // A temporary file for the editor: the GIF's data, the video's copy, or
+  // the still as a JPEG.
+  XeniaLoadPickedMedia(provider, ^(UIImage* image, NSData* gif, NSURL* video) {
+    NSString* path = video.path;
+    if (!path && (gif || image)) {
+      NSData* data = gif ?: UIImageJPEGRepresentation(image, 0.95);
+      path = [NSTemporaryDirectory()
+          stringByAppendingPathComponent:[NSString stringWithFormat:@"background-%@.%@",
+                                                                    [NSUUID UUID].UUIDString,
+                                                                    gif ? @"gif" : @"jpg"]];
+      if (!data || ![data writeToFile:path atomically:YES]) {
+        path = nil;
+      }
+    }
+    if (!path) {
+      xe_present_ok_alert(self, @"Library Background", @"The photo or video could not be read.");
+      return;
+    }
+    // The picker may still be going away.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                     [self frameBackgroundForSlot:slot source:path];
+                   });
+  });
 }
 
 - (void)presentPickerForAction:(IOSConfigAction)action types:(NSArray<UTType*>*)types {
@@ -10344,9 +10516,8 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
   if (picker_action == IOSConfigAction::kChooseBackground) {
     // The picker's copy (asCopy) is in the app's inbox; it's copied again
     // into the slot.
-    [self installBackgroundFrom:std::filesystem::path([url.path UTF8String])
-                      extension:url.pathExtension
-                           slot:picker_action_arg_];
+    // The picker's copy (asCopy) is in the app's inbox or temporary folder.
+    [self frameBackgroundForSlot:picker_action_arg_ source:url.path];
     return;
   }
   if (picker_action == IOSConfigAction::kImportUISoundPack ||
@@ -16451,27 +16622,31 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
     };
     console_library_view_.backgroundProvider =
         ^UIImage*(XeniaConsoleLibraryLayout layout, BOOL vertical, BOOL* fit) {
-      // The user's art for the most specific slot, else the art bundled
-      // with the app (bg_cards and bg_shelf, by AutisticDirtVeggie), the
-      // layout's own when only one background is used.
-      const BOOL shelf = layout == XeniaConsoleLibraryLayoutShelf;
-      std::vector<XeniaBackgroundSlot> slots = XeniaBackgroundSlotsFor(shelf, vertical);
-      for (int pass = 0; pass < 2; ++pass) {
-        if (pass == 1 && !slots.empty()) {
-          slots.push_back(shelf ? XeniaBackgroundSlot::kShelf : XeniaBackgroundSlot::kCards);
-        }
-        for (XeniaBackgroundSlot slot : slots) {
-          NSString* path = XeniaBackgroundPath(slot, pass == 1);
-          UIImage* image = path ? XeniaLoadBackground(path) : nil;
-          if (image) {
-            if (fit) {
-              *fit = XeniaBackgroundFits(slot);
-            }
-            return image;
-          }
-        }
+      XeniaBackgroundSlot slot = XeniaBackgroundSlot::kLibrary;
+      NSString* path =
+          XeniaResolveBackground(layout == XeniaConsoleLibraryLayoutShelf, vertical, &slot);
+      if (!path || XeniaIsVideoBackground(path)) {
+        return nil;
       }
-      return nil;
+      const BOOL fits = XeniaBackgroundFits(slot);
+      if (fit) {
+        *fit = fits;
+      }
+      return XeniaLoadFramedBackground(path, fits ? CGRectNull : XeniaBackgroundCrop(slot, vertical));
+    };
+    console_library_view_.backgroundVideoProvider =
+        ^NSURL*(XeniaConsoleLibraryLayout layout, BOOL vertical, CGRect* crop, double* start,
+                double* end, BOOL* fit) {
+      XeniaBackgroundSlot slot = XeniaBackgroundSlot::kLibrary;
+      NSString* path =
+          XeniaResolveBackground(layout == XeniaConsoleLibraryLayoutShelf, vertical, &slot);
+      if (!path || !XeniaIsVideoBackground(path)) {
+        return nil;
+      }
+      *fit = XeniaBackgroundFits(slot);
+      *crop = XeniaBackgroundCrop(slot, vertical);
+      XeniaBackgroundTrim(slot, start, end);
+      return [NSURL fileURLWithPath:path];
     };
     console_library_view_.onPlay = ^(NSInteger index) {
       [self consoleLaunchGameAtIndex:index];
@@ -17724,6 +17899,7 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
       }
       completion:^(__unused BOOL finished) {
         self.launcherOverlay.hidden = YES;
+        console_library_view_.backgroundPaused = YES;
       }];
 
   if (self.appContext) {
@@ -18351,6 +18527,7 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
     [console_prompt_view_ cancelPrompt];
   }
   self.launcherOverlay.hidden = NO;
+  console_library_view_.backgroundPaused = NO;
   self.statusLabel.text = @"";
   // Console theme: the library comes up out of the black the game faded to.
   const BOOL console_exit = XeniaConsoleThemeOn() && console_library_view_ != nil;

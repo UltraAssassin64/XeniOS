@@ -3742,3 +3742,26 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `ui_backgrounds/`; `XeniaBackgroundPath(slot, bundled)`;
   `creditsFooterView` (UI & Theme page credit); `ios_library_background`
   default now `layout`.
+- Media editor, game names and art, animated pictures and backgrounds
+  (owner's request, 2026-12-03): `xenia/ui/media_editor_ios.{h,mm}`
+  (`XeniaCropTarget`, `XeniaMediaEditorViewController` with `trimStart`,
+  `trimEnd`, `maxDuration`, `offersFit`, `message`, `completion`;
+  `XeniaDefaultCrop`, `XeniaCropImage`, `XeniaImageFromData`,
+  `XeniaDataIsAnimatedGIF`, `XeniaVideoFrame`, `XeniaVideoDuration`,
+  `XeniaMakeAnimatedGIF`, `XeniaStringFromCrop`, `XeniaCropFromString`);
+  library `artCropVertical`, `artCropWide`, `shelfArtAspectVertical:`,
+  `backgroundVideoProvider`, `backgroundPaused`, `video_view_`,
+  `video_layer_`, `video_player_`, `video_looper_`, `showBackgroundVideo`,
+  `layoutBackgroundVideo`, `stopBackgroundVideo`, `updateBackgroundPlayback`;
+  `XeniaGameKey`, `XeniaGameNameOverride`, `XeniaSetGameNameOverride`,
+  `XeniaGameArtCrop`, `XeniaSetGameArtCrops` (NSUserDefaults `XeniaGameNames`,
+  `XeniaGameArtCrops`); `renameConsoleGameWithKey:name:renamed:`,
+  `frameShelfArtForTitleID:name:`; `XeniaLoadPickedMedia`,
+  `XeniaAnimatedGamerPicturePath` (`XeniOS_gamer_picture.gif`),
+  `XeniaGamerPicture`, `XeniaPickerRelay.onMedia`,
+  `editGamerPictureForXUID:image:gif:video:`; backgrounds
+  `XeniaIsVideoBackground`, `XeniaBackgroundCropKey`, `XeniaBackgroundTrimKey`,
+  `XeniaBackgroundCrop`, `XeniaBackgroundTrim`, `XeniaClearBackgroundFraming`,
+  `XeniaLoadFramedBackground`, `XeniaResolveBackground`,
+  `frameBackgroundForSlot:source:` (replaces `installBackgroundFrom`),
+  NSUserDefaults `XeniaBackgroundCrop.<slot>`, `XeniaBackgroundTrim.<slot>`.

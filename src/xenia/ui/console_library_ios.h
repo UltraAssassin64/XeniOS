@@ -66,6 +66,14 @@ typedef NS_ENUM(NSInteger, XeniaConsoleLibraryLayout) {
 // rebuild and by reloadBackground.
 @property(nonatomic, copy) UIImage* (^backgroundProvider)(XeniaConsoleLibraryLayout layout,
                                                           BOOL vertical, BOOL* fit);
+// A video background, asked before backgroundProvider: the file, its crop
+// (0..1 of the frame; CGRectNull fills), the part that loops (seconds; an end
+// of 0 is the video's end), and whether it's scaled to fit. Muted. nil: none.
+@property(nonatomic, copy) NSURL* (^backgroundVideoProvider)(XeniaConsoleLibraryLayout layout,
+                                                             BOOL vertical, CGRect* crop,
+                                                             double* start, double* end, BOOL* fit);
+// Holds a video background still (while a game runs over the library).
+@property(nonatomic, assign) BOOL backgroundPaused;
 // 0..1 of black over the background, so the games stay readable.
 @property(nonatomic, assign) CGFloat backgroundDim;
 // At the footer's end (the JIT and loading status).
