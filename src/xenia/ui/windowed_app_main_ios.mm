@@ -2407,9 +2407,20 @@ static void xe_log_achievement_sound_state(NSString* name, uint32_t gamerscore) 
          uint64_t(session.categoryOptions), double(session.outputVolume));
 }
 
-// Shows a test achievement pop-up with its sound (defined with the console
-// theme helpers, below).
-static void xe_show_test_achievement(UIView* host, NSString* name, uint32_t gamerscore);
+// Shows a test achievement pop-up with its sound, in the prompts' theme.
+static void xe_show_test_achievement(UIView* host, NSString* name, uint32_t gamerscore) {
+  xe_log_achievement_sound_state(name, gamerscore);
+  xe_play_achievement_sound();
+  [XeniaAchievementToastView
+      showInView:host
+            name:name
+      gamerscore:gamerscore
+            icon:nil
+           theme:ToLowerAsciiCopy(cvars::ios_prompt_theme) == "light" ? XeniaPromptThemeLight
+                                                                       : XeniaPromptThemeDark
+        atBottom:YES
+      completion:nil];
+}
 
 // Asks for a test achievement's name and gamerscore (the last ones used
 // filled in), then calls |done| with them.
@@ -11743,18 +11754,6 @@ static BOOL XeniaConsoleThemeOn() {
 static XeniaPromptTheme XeniaPromptThemeSetting() {
   return ToLowerAsciiCopy(cvars::ios_prompt_theme) == "light" ? XeniaPromptThemeLight
                                                               : XeniaPromptThemeDark;
-}
-
-static void xe_show_test_achievement(UIView* host, NSString* name, uint32_t gamerscore) {
-  xe_log_achievement_sound_state(name, gamerscore);
-  xe_play_achievement_sound();
-  [XeniaAchievementToastView showInView:host
-                                   name:name
-                             gamerscore:gamerscore
-                                   icon:nil
-                                  theme:XeniaPromptThemeSetting()
-                               atBottom:YES
-                             completion:nil];
 }
 
 // The UI sound (Settings > UI Sounds) for a prompt's or a screen's sound.
