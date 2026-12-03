@@ -4187,6 +4187,48 @@ The fix (one PR, two settings, default on, Settings > Performance):
   clear rules (b1af182eb, efdafb9a6, 89f45b9a8, fab185b54, cfc731fca,
   8b5dacc83) on top of this.
 
+## Strip merge and DontCare loads (owner asked for all three steps in one build, 2026-12-03)
+
+Three commits, each revertible on its own (`git revert <sha>`):
+- Step 1, "Strip merge step 1: watch and verify predicated tiling, no
+  merging": upstream's StripMerge (strip_merge.h/.cc, verbatim from
+  xenios-jp but clang-formatted, `strip_merge` default changed to false) and
+  its PM4 hooks in pm4_command_processor_implement.h and CommandProcessor
+  (type 0/1/3 packets, bin select, BeforeDraw, OnSwap), Shader
+  `float_constants_with_effect` (from upstream 9f46abb35).
+  MetalCommandProcessor is the StripMerge::Backend: CheckDraw in IssueDraw,
+  NoteResolve in IssueCopy; StripMergeSeedCarry always returns false, so no
+  session ever plans to merge, and it logs "Strip merge: tiling verified,
+  would merge: ..." once per layout and a count every 600 verified sessions.
+  RenderTargetCache::Update has upstream's learning checks (a draw past the
+  strip's rows, NoteDrawTiles); the window offset stays in the host viewport,
+  so there is no window_offset_tiles. StripMergeMemoryUnfinished returns
+  false (no per-range tracking of in-flight GPU writes here; only learning
+  could be affected). Settings: "Check Tiled Strips" (`strip_merge`) and
+  "Log Every Tiled Strip Check" (`strip_merge_log`), both off. GTA IV is
+  expected to show 3 strips of 256 rows at 2x MSAA.
+- Step 3, "Don't load render targets a clear rectangle beginning a pass
+  overwrites": `clear_quad_dontcare_loads` ("Skip Loads Under Clears",
+  default on, needs `clear_quad_skip_transfers`). GetClearQuadOverwrite also
+  returns the pixel rows; Update keeps last_update_clear_quad_overwrites/rows.
+  IssueDraw doesn't begin the render pass for such a draw (SPIR-V path,
+  no open encoder or one for another descriptor): IssueDrawMsl begins it
+  just before the viewport setup, after the compile-pending skips and the
+  resolve-output split, with `clear_quad_pass_begin_` set, and
+  BeginCommandBuffer asks MetalRenderTargetCache::SetClearQuadLoadActions
+  for DontCare on the overwritten attachments (same texture as the current
+  target's draw_texture, load action Load, depth only with its stencil,
+  rectangle covering the render area, area ending on 32-pixel edges or the
+  attachments' edges); Load is restored right after the encoder is
+  created. Counted in the "Metal clear rectangles" perf line.
+- Step 2 (strip-merged render targets, banded transfers, replicated band
+  draws, merged resolves): not in this build. Upstream's version
+  (b1af182eb and ~20 follow-ups, render_target_cache_strip_merge.cc) sits on
+  its EDRAM transfer shader (source_unwrapped key bits), alternating
+  strip-merged twins and per-attachment cutouts, none of which this fork's
+  Metal render target cache has. Do it after a log shows GTA IV's sessions
+  verify with step 1.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.
