@@ -3711,3 +3711,11 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `draw_pass_transfer_count_`, `own_pass_transfer_count_`; transfer shader
   define `XE_TRANSFER_DEST_COLOR_INDEX`; MetalCommandProcessor local
   `PendingDrawPassTransfersFlush`.
+- Constant fills in the draw's pass (2026-12-03): MetalRenderTargetCache
+  `CanDrawFillsInDrawPass`, `DrawPassFill`, `draw_pass_fills_`,
+  `TakeDrawPassFillCounts`, `draw_pass_fill_count_`, `own_pass_fill_count_`,
+  `DrawPassRefusal`, `CountDrawPassRefusal`, `GetDrawPassRefusalName`,
+  `TakeDrawPassRefusals`, `draw_pass_refusals_`, `DrawPassClearPipelineKey`,
+  `draw_pass_clear_pipelines_`; MSL `transfer_clear_color_float_ps_1`..`_3`,
+  `TransferClearColorOut1`..`3`; MetalCommandProcessor
+  `strip_merge_swaps_since_merge_`.

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -215,6 +216,17 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
     draw_pass_transfer_count_ = 0;
     own_pass_transfer_count_ = 0;
   }
+  // Constant fills (clear_quad_constant_fills) drawn in draw passes and in
+  // passes of their own since the last call.
+  void TakeDrawPassFillCounts(uint64_t& in_draw_pass, uint64_t& own_pass) {
+    in_draw_pass = draw_pass_fill_count_;
+    own_pass = own_pass_fill_count_;
+    draw_pass_fill_count_ = 0;
+    own_pass_fill_count_ = 0;
+  }
+  // Why transfers and fills went to passes of their own, since the last call:
+  // "reason count, ..." for the reasons counted.
+  std::string TakeDrawPassRefusals();
 
   bool IsRenderPassDescriptorDirty() const {
     return render_pass_descriptor_dirty_;
@@ -639,9 +651,60 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
       draw_pass_transfers_;
   uint64_t draw_pass_transfer_count_ = 0;
   uint64_t own_pass_transfer_count_ = 0;
+  // Constant fills of the render targets (indexed as accumulated targets) a
+  // draw's pass will draw, kept with its transfers.
+  struct DrawPassFill {
+    uint32_t index;
+    uint64_t value;
+    Transfer::Rectangle rectangle;
+  };
+  std::vector<DrawPassFill> draw_pass_fills_;
+  uint64_t draw_pass_fill_count_ = 0;
+  uint64_t own_pass_fill_count_ = 0;
+  // Whether the constant fills can be drawn in the draw's pass, extending the
+  // right and bottom edges of what it draws before the draw.
+  bool CanDrawFillsInDrawPass(RenderTarget* const* render_targets,
+                              const std::vector<ConstantFill>* fills,
+                              uint32_t& right_inout,
+                              uint32_t& bottom_inout) const;
+  enum class DrawPassRefusal : uint32_t {
+    kNotAllowed,
+    kTargetTexture,
+    kDepthStencilOutput,
+    kDepthView,
+    kColorUintFormat,
+    kColorView,
+    kSourceAttached,
+    kExtent,
+    kFillFormat,
+    kEncodeVisibility,
+    kEncodeSamples,
+    kEncodeAttachment,
+    kEncodeExtent,
+    kCount,
+  };
+  mutable std::array<uint64_t, size_t(DrawPassRefusal::kCount)>
+      draw_pass_refusals_ = {};
+  // Counted for TakeDrawPassRefusals, and logged in frame detail.
+  void CountDrawPassRefusal(DrawPassRefusal refusal) const;
+  static const char* GetDrawPassRefusalName(DrawPassRefusal refusal);
+  // With draw_pass, a pipeline for that pass writing color attachment
+  // dest_color_slot (or depth and stencil) and no other.
   MTL::RenderPipelineState* GetOrCreateTransferClearPipeline(
       MTL::PixelFormat dest_format, bool dest_is_uint, bool is_depth,
-      uint32_t sample_count);
+      uint32_t sample_count, const DrawPassTransferTarget* draw_pass = nullptr,
+      uint32_t dest_color_slot = 0);
+  struct DrawPassClearPipelineKey {
+    uint32_t is_depth;
+    uint32_t dest_color_slot;
+    uint32_t sample_count;
+    uint32_t formats[6];
+    bool operator<(const DrawPassClearPipelineKey& other) const {
+      return std::memcmp(this, &other, sizeof(*this)) < 0;
+    }
+  };
+  std::map<DrawPassClearPipelineKey, MTL::RenderPipelineState*>
+      draw_pass_clear_pipelines_;
   MTL::Library* GetOrCreateTransferLibrary();
   MTL::Texture* GetTransferDummyTexture(MTL::PixelFormat format,
                                         uint32_t sample_count);

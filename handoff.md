@@ -4275,6 +4275,20 @@ strip-merge copy, is drawn in its own pass (FlushPendingDrawPassTransfers).
 The render area grows to the transfers' extent. The perf line "Metal render
 target transfer passes" counts both kinds.
 
+### PR 17 speed log (owner, 2026-12-03 20-34-30) and the next step
+
+Gameplay: ~15 transfers a frame drawn in draw passes, 9-11 still in passes
+of their own; "rt transfer" passes 36 -> 22 a frame (~22 ms), GPU ~37.5 ms a
+frame, 33 ms frames at thermal 0, 38-44 at thermal 1. Any Update with a
+constant fill (3 a frame in merged frames) kept its transfers out of the
+draw pass, and the fills were passes of their own (the top "rt transfer
+1280x736 x2 RGBA8" entry, ~9 ms for 3 passes). Now fills are drawn in the
+draw's pass too (CanDrawFillsInDrawPass, draw_pass_fills_, draw-pass
+variants of the transfer clear pipelines: transfer_clear_color_float_ps_N
+for color slot N, draw_pass_clear_pipelines_), float color formats and depth
+only. The perf line now also counts fills and the reasons transfers and
+fills were kept out (DrawPassRefusal; frame detail logs each).
+
 ## GPU traces: how to read them (2026-12-03)
 
 tools/gpu_trace/xtr_parse.py walks an .xtr (header, commands, snappy register

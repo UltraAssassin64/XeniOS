@@ -3437,11 +3437,17 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         uint64_t draw_pass_transfers, own_pass_transfers;
         render_target_cache_->TakeDrawPassTransferCounts(draw_pass_transfers,
                                                          own_pass_transfers);
+        uint64_t draw_pass_fills, own_pass_fills;
+        render_target_cache_->TakeDrawPassFillCounts(draw_pass_fills,
+                                                     own_pass_fills);
         XELOGI(
             "Metal render target transfer passes over {} frames: {} drawn in "
-            "the next draw's pass, {} in passes of their own "
-            "(metal_transfer_in_draw_pass {})",
+            "the next draw's pass, {} in passes of their own; constant fills "
+            "{} in the draw's pass, {} in their own; kept out of the draw's "
+            "pass: {} (metal_transfer_in_draw_pass {})",
             draw_stats_.frames, draw_pass_transfers, own_pass_transfers,
+            draw_pass_fills, own_pass_fills,
+            render_target_cache_->TakeDrawPassRefusals(),
             cvars::metal_transfer_in_draw_pass ? "on" : "off");
       }
       if (cvars::occlusion_query_enable) {
