@@ -646,6 +646,12 @@ void LogGuestThreadHotspots() {
   static std::map<uint32_t, uint32_t> hotspot_totals;
   static std::map<uint64_t, uint32_t> hotspot_total_lines;
   static std::unordered_set<uint32_t> hotspot_dumped;
+  // Each sampled function's guest end and host code size, for dumping it.
+  struct HotspotFunctionInfo {
+    uint32_t end_address = 0;
+    size_t machine_code_length = 0;
+  };
+  static std::map<uint32_t, HotspotFunctionInfo> hotspot_function_info;
   // Each round stops every thread just long enough to read its program
   // counter; the lookups run after it has resumed.
   constexpr uint32_t kHotspotRounds = 16;
@@ -667,6 +673,9 @@ void LogGuestThreadHotspots() {
         hotspot_place = fmt::format("{:08X}", hotspot_function->address());
         ++hotspot_thread.guest_samples;
         ++hotspot_totals[hotspot_function->address()];
+        hotspot_function_info[hotspot_function->address()] = {
+            hotspot_function->end_address(),
+            hotspot_function->machine_code_length()};
         ++hotspot_total_lines[uint64_t(hotspot_function->address()) << 32 |
                               hotspot_function->MapMachineCodeToGuestAddress(
                                   uintptr_t(hotspot_pc))];
@@ -746,22 +755,68 @@ void LogGuestThreadHotspots() {
                                 i ? "," : "", hotspot_address,
                                 100.0 * hotspot_sorted[i].first / hotspot_total,
                                 hotspot_line, hotspot_line_count);
-    if (i < 8 && hotspot_sorted[i].first >= 32 &&
+    if (i < 12 && hotspot_sorted[i].first >= 12 &&
         hotspot_dumped.insert(hotspot_address).second) {
-      // 64 words: from 32 before the hot instruction (not before the
-      // function), eight a line.
-      const uint32_t hotspot_start =
-          std::max(hotspot_address, hotspot_line - 32 * 4);
-      for (uint32_t row = 0; row < 8; ++row) {
+      // The whole function (a game's audio or physics code spreads its time
+      // over all of it), eight words a line, up to 768 words from the hot
+      // instruction's side; with its host code size, as the JIT's expansion
+      // shows which functions translate badly. The four most sampled
+      // instructions are listed for a start.
+      const HotspotFunctionInfo& hotspot_info =
+          hotspot_function_info[hotspot_address];
+      constexpr uint32_t kHotspotDumpWords = 768;
+      // end_address is the last instruction's.
+      const uint32_t hotspot_instructions =
+          hotspot_info.end_address >= hotspot_address
+              ? (hotspot_info.end_address - hotspot_address) / 4 + 1
+              : 0;
+      uint32_t hotspot_start = hotspot_address;
+      uint32_t hotspot_end = hotspot_instructions ? hotspot_info.end_address + 4
+                                                  : hotspot_line + 32 * 4;
+      if ((hotspot_end - hotspot_start) / 4 > kHotspotDumpWords) {
+        if (hotspot_line - hotspot_address > kHotspotDumpWords * 2) {
+          hotspot_start =
+              (hotspot_line - kHotspotDumpWords * 2) & ~uint32_t(31);
+        }
+        hotspot_end =
+            std::min(hotspot_end, hotspot_start + kHotspotDumpWords * 4);
+      }
+      std::vector<std::pair<uint32_t, uint32_t>> hotspot_function_lines;
+      for (auto it =
+               hotspot_total_lines.lower_bound(uint64_t(hotspot_address) << 32);
+           it != hotspot_total_lines.end() &&
+           (it->first >> 32) == hotspot_address;
+           ++it) {
+        hotspot_function_lines.emplace_back(it->second, uint32_t(it->first));
+      }
+      std::sort(hotspot_function_lines.rbegin(), hotspot_function_lines.rend());
+      std::string hotspot_lines_text;
+      for (size_t j = 0; j < std::min<size_t>(hotspot_function_lines.size(), 4);
+           ++j) {
+        hotspot_lines_text += fmt::format("{} {:08X} x{}", j ? "," : "",
+                                          hotspot_function_lines[j].second,
+                                          hotspot_function_lines[j].first);
+      }
+      XELOGI(
+          "Guest hotspot function {:08X}-{:08X}: {} guest instructions, {} "
+          "bytes of host code ({:.1f} per instruction), {} samples; hot "
+          "instructions:{}",
+          hotspot_address, hotspot_info.end_address, hotspot_instructions,
+          hotspot_info.machine_code_length,
+          hotspot_instructions
+              ? double(hotspot_info.machine_code_length) / hotspot_instructions
+              : 0.0,
+          hotspot_sorted[i].first, hotspot_lines_text);
+      for (uint32_t row_address = hotspot_start; row_address < hotspot_end;
+           row_address += 32) {
         std::string hotspot_words;
         for (uint32_t word = 0; word < 8; ++word) {
           hotspot_words += fmt::format(
               " {:08X}",
-              xe::load_and_swap<uint32_t>(hotspot_memory->TranslateVirtual(
-                  hotspot_start + (row * 8 + word) * 4)));
+              xe::load_and_swap<uint32_t>(
+                  hotspot_memory->TranslateVirtual(row_address + word * 4)));
         }
-        XELOGI("Guest hotspot code {:08X}:{}", hotspot_start + row * 32,
-               hotspot_words);
+        XELOGI("Guest hotspot code {:08X}:{}", row_address, hotspot_words);
       }
     }
   }

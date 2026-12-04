@@ -231,6 +231,11 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   bool IsRenderPassDescriptorDirty() const {
     return render_pass_descriptor_dirty_;
   }
+  // The descriptor GetRenderPassDescriptor last built, without building one
+  // (which has side effects: render targets' first-use clears).
+  MTL::RenderPassDescriptor* cached_render_pass_descriptor() const {
+    return cached_render_pass_descriptor_;
+  }
 
   // With xenos_sample_positions, a pass with 2x or 4x MSAA attachments
   // rasterizes at the Xenos sample positions (draw_util::

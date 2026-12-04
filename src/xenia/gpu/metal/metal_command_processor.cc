@@ -4006,11 +4006,15 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   if (UseSpirvCrossPath() && render_target_cache_ &&
       cvars::clear_quad_dontcare_loads &&
       render_target_cache_->last_update_clear_quad_overwrites()) {
-    MTL::RenderPassDescriptor* deferred_pass_descriptor =
-        render_target_cache_->GetRenderPassDescriptor(1);
-    if (current_render_encoder_ && deferred_pass_descriptor &&
-        current_render_pass_descriptor_ != deferred_pass_descriptor) {
-      // BeginCommandBuffer would restart it for the new descriptor anyway.
+    // BeginCommandBuffer would restart the pass for a new descriptor anyway.
+    // The descriptor isn't built here to check: building it takes the render
+    // targets' first-use clears into its load actions and marks them done, so
+    // the descriptor BeginCommandBuffer builds next would load them uncleared
+    // (garbage, GTA IV's purple loading screen).
+    if (current_render_encoder_ &&
+        (render_target_cache_->IsRenderPassDescriptorDirty() ||
+         current_render_pass_descriptor_ !=
+             render_target_cache_->cached_render_pass_descriptor())) {
       EndRenderEncoder();
     }
     defer_pass_begin = !current_render_encoder_;

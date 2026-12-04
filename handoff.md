@@ -4328,6 +4328,27 @@ pending compile, 59 in that log) left the pass unbegun, so render targets'
 initial clears (load actions) never ran and they could be read uncleared.
 Now a deferred pass the draw didn't begin is begun right after IssueDrawMsl.
 
+Build 9744 (owner, 2026-12-04): still purple, unmerged too. Real cause: the
+defer block in IssueDraw called GetRenderPassDescriptor(1) to compare
+descriptors. Building the descriptor turns render targets' needs_initial_clear
+into Clear load actions and clears the flag (needs_descriptor_refresh leaves it
+dirty), so BeginCommandBuffer rebuilt it with Load actions and the new render
+targets were never cleared. The block now checks IsRenderPassDescriptorDirty()
+and cached_render_pass_descriptor() instead. Never call GetRenderPassDescriptor
+other than to begin a pass. The strip-merge DontCare gate (f49f9ef87) is kept
+for now; it can likely be lifted once the owner confirms the fix.
+
+## GTA IV CPU: the game's audio thread (2026-12-04)
+
+The late-session 7-14 fps dips (all of PR 12/16/17/9744's logs) are CPU-bound
+with the GPU idle half the time: guest thread F8000CD0 (the game's audio
+thread; name differs per run) at 64-83% of a core. With use_dedicated_xma_thread
+the XMA decoder thread takes only 5-13% of a core, so the cost is the game's
+own audio code in the JIT: 828C2D78, 828C6790, 8216DBB0, 8216D7E0, 828C7898,
+828C5AA8, 82188C28 (flat profile, 2-4% each). LogGuestThreadHotspots now dumps
+whole hot functions (>= 12 samples, top 12, up to 768 words) with host code
+bytes per guest instruction, for finding badly translated instructions.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.
