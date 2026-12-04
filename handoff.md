@@ -4307,6 +4307,13 @@ session, or while strip-merged render targets are bound
 (strip_merge_swaps_since_merge_). GTA IV loses nothing (it had none
 unmerged).
 
+PR 17 build (owner, 2026-12-03 20-34-30): 0 DontCare passes, loading screen
+still garbled, so DontCare loads weren't it. The cvar also defers the draw
+pass's begin into IssueDrawMsl (defer_pass_begin); a draw skipped there (a
+pending compile, 59 in that log) left the pass unbegun, so render targets'
+initial clears (load actions) never ran and they could be read uncleared.
+Now a deferred pass the draw didn't begin is begun right after IssueDrawMsl.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

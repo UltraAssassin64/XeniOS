@@ -4049,10 +4049,20 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // SPIRV-Cross (MSL) draw path — bypasses the entire MSC / IRRuntime flow.
   // =========================================================================
   if (UseSpirvCrossPath()) {
-    return IssueDrawMsl(vertex_shader, pixel_shader,
-                        primitive_processing_result, primitive_polygonal,
-                        is_rasterization_done, memexport_used,
-                        normalized_color_mask, regs);
+    bool msl_result =
+        IssueDrawMsl(vertex_shader, pixel_shader, primitive_processing_result,
+                     primitive_polygonal, is_rasterization_done, memexport_used,
+                     normalized_color_mask, regs);
+    // A deferred pass the draw didn't begin (skipped for a pending compile,
+    // or failed) is begun now, as without clear_quad_dontcare_loads: its
+    // render targets' initial clears are its load actions, and a render
+    // target left uncleared is garbage when it's later read (a transfer
+    // source or a resolve; GTA IV's loading screen).
+    if (defer_pass_begin && !current_render_encoder_ &&
+        current_command_buffer_) {
+      BeginCommandBuffer();
+    }
+    return msl_result;
   }
 
 #if METAL_SHADER_CONVERTER_AVAILABLE
