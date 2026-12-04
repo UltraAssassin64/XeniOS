@@ -170,6 +170,11 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
                                    uint32_t area_width, uint32_t area_height);
   void RestoreClearQuadLoadActions(MTL::RenderPassDescriptor* pass_descriptor,
                                    uint32_t attachment_mask);
+  // Whether the last Update's rectangle covers the whole texture of a render
+  // target it overwrites, one that is loaded rather than cleared on its first
+  // bind: only then can SetClearQuadLoadActions give the pass a DontCare load,
+  // so only then is the pass begin deferred to the draw (IssueDraw).
+  bool ClearQuadDontCareCandidate();
   // Passes begun with DontCare loads (SetClearQuadLoadActions) since the
   // last call.
   uint64_t TakeClearQuadDontCarePasses() {

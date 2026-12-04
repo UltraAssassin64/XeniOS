@@ -196,6 +196,12 @@ class MetalCommandProcessor : public CommandProcessor,
   // gave GTA IV's loading screen garbage with Merge Tiled Strips on; GTA IV
   // has no such passes unmerged).
   uint32_t strip_merge_swaps_since_merge_ = UINT32_MAX;
+  // Merging, within 2 swaps of a merged session, or with strip-merged render
+  // targets bound: no DontCare loads then (clear_quad_dontcare_loads).
+  bool StripMergeRecent() const {
+    return strip_merge_.merging() || strip_merge_swaps_since_merge_ <= 2 ||
+           (render_target_cache_ && render_target_cache_->strip_merge_active());
+  }
   // The render target height the last IssueDrawMsl clamped the scissor to
   // (with msl_viewport_ and msl_scissor_, what it set).
   uint32_t msl_render_height_ = 0;

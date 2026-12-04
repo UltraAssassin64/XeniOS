@@ -4338,6 +4338,17 @@ and cached_render_pass_descriptor() instead. Never call GetRenderPassDescriptor
 other than to begin a pass. The strip-merge DontCare gate (f49f9ef87) is kept
 for now; it can likely be lifted once the owner confirms the fix.
 
+Build 9746 captures (owner, 18-00-31 on / 18-07-30 off, per-game override,
+so the config dump says "true" in both; "Settings at launch" is right): the
+same 220 draws and passes, 0 DontCare passes in both, but only "off" right
+(resolve: black, alpha 0.33-1, against red garbage with g = 0). The only path
+that differs is the deferred pass begin. Exact mechanism still unknown; fix:
+defer only when the pass can actually get a DontCare load
+(ClearQuadDontCareCandidate: the rectangle covers an overwritten target's
+whole texture, not cleared on first bind; and not StripMergeRecent()). GTA's
+loading-screen clear (4x 640-pitch view, 1280x720 of 1280x2048 textures)
+never qualifies, so it now runs exactly as with the cvar off.
+
 ## GTA IV CPU: the game's audio thread (2026-12-04)
 
 The late-session 7-14 fps dips (all of PR 12/16/17/9744's logs) are CPU-bound

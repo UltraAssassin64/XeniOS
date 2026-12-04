@@ -4002,10 +4002,16 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // begun in IssueDrawMsl once nothing is left that may skip the draw (a
   // shader still compiling), as the pass may then not load what the
   // rectangle overwrites.
+  //
+  // Only a pass that will get a DontCare load is deferred. Deferring the
+  // others gains nothing and garbled GTA IV's loading screen: its clear
+  // rectangle (a 4x 640-pitch view over 1280x2048 render targets) never
+  // qualified for a DontCare load, yet the loading screen was right only with
+  // the deferral off (owner's 9746 captures, same draws in both).
   bool defer_pass_begin = false;
   if (UseSpirvCrossPath() && render_target_cache_ &&
-      cvars::clear_quad_dontcare_loads &&
-      render_target_cache_->last_update_clear_quad_overwrites()) {
+      cvars::clear_quad_dontcare_loads && !StripMergeRecent() &&
+      render_target_cache_->ClearQuadDontCareCandidate()) {
     // BeginCommandBuffer would restart the pass for a new descriptor anyway.
     // The descriptor isn't built here to check: building it takes the render
     // targets' first-use clears into its load actions and marks them done, so
@@ -8935,9 +8941,7 @@ void MetalCommandProcessor::BeginCommandBuffer() {
     }
     // clear_quad_dontcare_loads: a rectangle beginning the pass may
     // overwrite all it would load.
-    const bool strip_merge_recent =
-        strip_merge_.merging() || strip_merge_swaps_since_merge_ <= 2 ||
-        (render_target_cache_ && render_target_cache_->strip_merge_active());
+    const bool strip_merge_recent = StripMergeRecent();
     const uint32_t clear_quad_dontcare_mask =
         clear_quad_pass_begin_ && !strip_merge_recent && render_target_cache_
             ? render_target_cache_->SetClearQuadLoadActions(

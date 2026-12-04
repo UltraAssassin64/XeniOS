@@ -3951,6 +3951,36 @@ uint32_t MetalRenderTargetCache::SetClearQuadLoadActions(
   return mask;
 }
 
+bool MetalRenderTargetCache::ClearQuadDontCareCandidate() {
+  const uint32_t overwrites = last_update_clear_quad_overwrites();
+  if (!::cvars::clear_quad_dontcare_loads || !overwrites) {
+    return false;
+  }
+  const RegisterFile& regs = register_file();
+  auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  const uint64_t covered_width =
+      uint64_t(rb_surface_info.surface_pitch) * draw_resolution_scale_x()
+      << last_update_samples_as_pixels_x_log2();
+  const uint64_t covered_height =
+      uint64_t(last_update_clear_quad_rows()) * draw_resolution_scale_y()
+      << last_update_samples_as_pixels_y_log2();
+  for (uint32_t i = 0; i <= xenos::kMaxColorRenderTargets; ++i) {
+    if (!(overwrites & (uint32_t(1) << i))) {
+      continue;
+    }
+    MetalRenderTarget* render_target =
+        i ? current_color_targets_[i - 1] : current_depth_target_;
+    MTL::Texture* texture =
+        render_target ? render_target->draw_texture() : nullptr;
+    if (texture && !render_target->needs_initial_clear() &&
+        covered_width >= texture->width() &&
+        covered_height >= texture->height()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void MetalRenderTargetCache::RestoreClearQuadLoadActions(
     MTL::RenderPassDescriptor* pass_descriptor, uint32_t attachment_mask) {
   if (attachment_mask && pass_descriptor) {
