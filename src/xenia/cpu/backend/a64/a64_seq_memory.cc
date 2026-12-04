@@ -29,6 +29,7 @@
 
 DECLARE_bool(emit_mmio_aware_stores_for_recorded_exception_addresses);
 DECLARE_bool(emit_inline_mmio_checks);
+DECLARE_bool(a64_mmio_call_in_tail);
 DECLARE_bool(release_core_in_spin_waits);
 
 DEFINE_bool(inline_loadclock, false,
@@ -397,6 +398,56 @@ static void* MmioAwareStore32(const hir::Instr* instr) {
              : (void*)&MMIOAwareStore<uint32_t, false>;
 }
 
+// a64_mmio_call_in_tail: the MMIO range test branches to the tail, which
+// calls fn with the address in w17 (and, for a store, the value: a constant or
+// a register), puts the result of a load in load_dest, restores the FPCR mode
+// the access was emitted in and comes back. The hot path keeps its tracked
+// FPCR mode, which the inline call would merge with Fpu (Unknown in VMX code,
+// so the next vector op reloaded the FPCR). Not in a promoted loop, whose
+// caller-saved slots the call path saves and reloads inline.
+struct MmioTailCall {
+  void* fn = nullptr;
+  int load_dest = -1;        // W register index for a load's result.
+  bool store = false;
+  bool value_constant = false;
+  uint32_t value = 0;        // A store's constant value, or its W register.
+};
+template <typename AccessFn>
+static bool EmitMmioCheckWithTailCall(A64Emitter& e, const MmioTailCall& call,
+                                      AccessFn&& emit_access) {
+  if (!cvars::a64_mmio_call_in_tail || e.active_loop()) {
+    return false;
+  }
+  auto& done = e.NewCachedLabel();
+  const FPCRMode entry_mode = e.fpcr_mode();
+  auto& mmio = e.AddToTail([call, entry_mode, &done](A64Emitter& e,
+                                                      Xbyak_aarch64::Label&) {
+    if (call.store) {
+      // The value goes to w2 before w1 in case it lives in w1.
+      if (call.value_constant) {
+        e.mov(e.w2, static_cast<uint64_t>(call.value));
+      } else {
+        e.mov(e.w2, WReg(call.value));
+      }
+    }
+    e.mov(e.w1, e.w17);
+    e.CallNativeSafe(call.fn);
+    if (call.load_dest >= 0) {
+      e.mov(WReg(call.load_dest), e.w0);
+    }
+    if (entry_mode != FPCRMode::Unknown) {
+      e.ChangeFpcrMode(entry_mode);
+    }
+    e.b(done);
+  });
+  e.lsr(e.w0, e.w17, 22);
+  e.cmp(e.w0, 0x1FFu);
+  e.b(Xbyak_aarch64::EQ, mmio);
+  emit_access();
+  e.L(done);
+  return true;
+}
+
 template <typename MmioFn, typename AccessFn>
 static void EmitInlineMmioCheck(A64Emitter& e, MmioFn&& emit_mmio,
                                 AccessFn&& emit_access) {
@@ -474,6 +525,12 @@ static void EmitLoadI32(A64Emitter& e, const hir::Instr* instr,
   };
   if (cvars::emit_inline_mmio_checks && !IsTracingData()) {
     MoveGuestAddressToW(e, e.w17, addr);
+    MmioTailCall tail_call;
+    tail_call.fn = mmio_fn;
+    tail_call.load_dest = dest.getIdx();
+    if (EmitMmioCheckWithTailCall(e, tail_call, load)) {
+      return;
+    }
     EmitInlineMmioCheck(
         e,
         [&] {
@@ -562,6 +619,16 @@ static void EmitStoreI32(A64Emitter& e, const hir::Instr* instr,
   };
   if (cvars::emit_inline_mmio_checks && !IsTracingData()) {
     MoveGuestAddressToW(e, e.w17, addr);
+    MmioTailCall tail_call;
+    tail_call.fn = mmio_fn;
+    tail_call.store = true;
+    tail_call.value_constant = value.is_constant;
+    tail_call.value = value.is_constant
+                          ? static_cast<uint32_t>(value.constant())
+                          : static_cast<uint32_t>(value.reg().getIdx());
+    if (EmitMmioCheckWithTailCall(e, tail_call, store)) {
+      return;
+    }
     EmitInlineMmioCheck(
         e,
         [&] {

@@ -4369,6 +4369,17 @@ ldr + msr FPCR). The hotspot log now also dumps each hot function's host code
 and source map ("Guest hotspot host/map" lines) so the cost per guest
 instruction can be read with an ARM64 disassembler before changing the JIT.
 
+Host code of 9746 (18-00-31, tools: capstone on "Guest hotspot host/map"
+lines): float arithmetic is already lean (fmul + NaN test + round to single,
+no range tests); the cost is memory access. Each lfs/stfs/lwz/stw runs an
+MMIO range test (lsr, cmp, b), the 0xE0000000 remap (cmp, add, csel), the
+load, rev, and for lfs fmov + fcvt + NaN test, with the MMIO call path (~9
+instructions) inline. a64_mmio_call_in_tail (on) moves that call to the
+tail and keeps the FPCR mode across it (inline, it left VMX code Unknown so
+the next vector op reloaded FPCR). Next candidate: skip the MMIO and remap
+tests for accesses off a base value already tested in the block (GTA's audio
+code loads 10-20 floats off one pointer).
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

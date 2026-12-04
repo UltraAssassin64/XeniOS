@@ -467,6 +467,10 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   // Stores the slots kept outside the callee-saved registers to their homes,
   // or loads them back.
   void MoveCallerSavedSlots(const PromotedLoop& loop, bool store);
+  // The promoted loop being emitted, if any (not in the tail).
+  const PromotedLoop* active_loop() const {
+    return emitting_tail_ ? nullptr : active_loop_;
+  }
 
   // Get or create a pool slot for a v128 constant with no immediate form.
   Xbyak_aarch64::Label& GetV128ConstLabel(const vec128_t& value);
