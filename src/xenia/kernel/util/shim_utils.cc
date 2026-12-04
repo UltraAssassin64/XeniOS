@@ -650,6 +650,8 @@ void LogGuestThreadHotspots() {
   struct HotspotFunctionInfo {
     uint32_t end_address = 0;
     size_t machine_code_length = 0;
+    // A host address in its code, to look it up again for the dump.
+    uint64_t host_pc = 0;
   };
   static std::map<uint32_t, HotspotFunctionInfo> hotspot_function_info;
   // Each round stops every thread just long enough to read its program
@@ -675,7 +677,7 @@ void LogGuestThreadHotspots() {
         ++hotspot_totals[hotspot_function->address()];
         hotspot_function_info[hotspot_function->address()] = {
             hotspot_function->end_address(),
-            hotspot_function->machine_code_length()};
+            hotspot_function->machine_code_length(), hotspot_pc};
         ++hotspot_total_lines[uint64_t(hotspot_function->address()) << 32 |
                               hotspot_function->MapMachineCodeToGuestAddress(
                                   uintptr_t(hotspot_pc))];
@@ -817,6 +819,45 @@ void LogGuestThreadHotspots() {
                   hotspot_memory->TranslateVirtual(row_address + word * 4)));
         }
         XELOGI("Guest hotspot code {:08X}:{}", row_address, hotspot_words);
+      }
+      // Its host code, as the JIT emitted it, and where each guest
+      // instruction's starts in it, for disassembling offline: what each
+      // guest instruction costs, not only how much code it became.
+      cpu::GuestFunction* hotspot_host_function =
+          hotspot_code_cache->LookupFunction(hotspot_info.host_pc);
+      if (hotspot_host_function &&
+          hotspot_host_function->address() == hotspot_address &&
+          hotspot_host_function->machine_code()) {
+        const uint8_t* hotspot_host_code =
+            hotspot_host_function->machine_code();
+        const size_t hotspot_host_length =
+            std::min<size_t>(hotspot_host_function->machine_code_length(),
+                             size_t(128) * 1024) &
+            ~size_t(3);
+        for (size_t row = 0; row < hotspot_host_length; row += 64) {
+          std::string hotspot_host_words;
+          for (size_t word = row;
+               word < std::min(row + 64, hotspot_host_length); word += 4) {
+            uint32_t hotspot_host_word;
+            std::memcpy(&hotspot_host_word, hotspot_host_code + word, 4);
+            hotspot_host_words += fmt::format(" {:08X}", hotspot_host_word);
+          }
+          XELOGI("Guest hotspot host {:08X} +{:X}:{}", hotspot_address, row,
+                 hotspot_host_words);
+        }
+        const auto& hotspot_source_map = hotspot_host_function->source_map();
+        for (size_t entry = 0; entry < hotspot_source_map.size();
+             entry += 16) {
+          std::string hotspot_map_text;
+          for (size_t k = entry;
+               k < std::min(entry + 16, hotspot_source_map.size()); ++k) {
+            hotspot_map_text +=
+                fmt::format(" {:08X}={:X}", hotspot_source_map[k].guest_address,
+                            hotspot_source_map[k].code_offset);
+          }
+          XELOGI("Guest hotspot map {:08X}:{}", hotspot_address,
+                 hotspot_map_text);
+        }
       }
     }
   }

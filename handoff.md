@@ -4349,6 +4349,15 @@ own audio code in the JIT: 828C2D78, 828C6790, 8216DBB0, 8216D7E0, 828C7898,
 whole hot functions (>= 12 samples, top 12, up to 768 words) with host code
 bytes per guest instruction, for finding badly translated instructions.
 
+Build 9745 (owner, 2026-12-04 11-45-48): the dumps worked (14 functions). The
+audio thread's hot code is scalar single-precision float (lfs/stfs/fmuls/
+fmadds/fsubs/fsel; 828C2D78 is 176 lfs, 99 stfs of 656 instructions) at 29-71
+host bytes per guest instruction; only 8216DBB0 is VMX (a vmaddfp loop, whose
+loop header starts with the FPCR mode untracked, so each iteration pays an
+ldr + msr FPCR). The hotspot log now also dumps each hot function's host code
+and source map ("Guest hotspot host/map" lines) so the cost per guest
+instruction can be read with an ARM64 disassembler before changing the JIT.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.
