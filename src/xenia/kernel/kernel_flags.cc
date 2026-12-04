@@ -41,12 +41,8 @@ DEFINE_string(
     "after launch (\"Guest code dump at\" lines), to disassemble a stuck "
     "game offline. Empty: off.",
     "Logging");
-DEFINE_bool(
-    guest_scheduler, false,
-    "Run guest threads as cooperative fibers driven by an in-kernel scheduler "
-    "instead of mapping each to its own host OS thread. Experimental; off by "
-    "default. Requires a restart to take effect.",
-    "Kernel");
+// guest_scheduler is defined in xenia-cpu (cpu_flags.cc): the CPU's preempt
+// check pass reads it, and the CPU tests don't pull this file in.
 DEFINE_uint32(
     guest_scheduler_cpus, 6,
     "Number of host dispatch threads the cooperative scheduler spreads the "
