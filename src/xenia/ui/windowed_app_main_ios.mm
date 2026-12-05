@@ -4220,6 +4220,15 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "whole buffer. Turn off if edges, reflections or the sky show "
                  "wrong or old contents. Applies at once.",
                  true);
+  AddBoolSetting(performance.items, "frame_thread_high_priority",
+                 "Prioritize the Game's Frame Thread",
+                 "Runs the game thread that hands finished frames to the screen "
+                 "(usually its main thread) at the same high priority as the "
+                 "emulator's GPU thread, so iOS keeps it on a fast core when "
+                 "other game threads, such as audio, get busy. Turn off if sound "
+                 "crackles or stutters. Applies at the next frame. Off by default "
+                 "while it is being tested.",
+                 false);
   AddBoolSetting(performance.items, "strip_merge", "Merge Tiled Strips",
                  "Games that draw a frame too big for the Xbox 360's video memory "
                  "(GTA IV, Halo 3) draw it as two to four strips, running every "

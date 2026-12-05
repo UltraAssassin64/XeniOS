@@ -442,6 +442,11 @@ class XThread : public XObject, public cpu::Thread {
   uint32_t last_error();
   void set_last_error(uint32_t error_code);
   void set_name(const std::string_view name);
+  // The host thread's name, "<name> (<handle>)", as perf logs show it.
+  std::string thread_name() {
+    std::lock_guard<std::mutex> lock(thread_lock_);
+    return thread_name_;
+  }
 
   X_STATUS Create();
   X_STATUS Exit(int exit_code);
@@ -464,6 +469,11 @@ class XThread : public XObject, public cpu::Thread {
 
   int32_t priority() const { return priority_; }
   int32_t QueryPriority();
+  // Called by VdSwap on the thread that presents frames: while
+  // frame_thread_high_priority is on, its host thread runs at the highest host
+  // priority, kept through later guest priority changes; turning the option
+  // off restores the guest's priority at the next VdSwap.
+  void UpdateFrameThreadPriority();
   // KeQueryBasePriorityThread: the base priority as a signed increment relative
   // to the priority-class base, NOT the absolute priority.
   int32_t QueryBasePriority();
@@ -590,6 +600,13 @@ class XThread : public XObject, public cpu::Thread {
   bool guest_thread_ = false;
   bool main_thread_ = false;  // Entry-point thread
   bool running_ = false;
+
+  // frame_thread_high_priority: the host thread keeps the highest host
+  // priority whatever the guest sets (see UpdateFrameThreadPriority).
+  // Written by the thread itself in VdSwap, read by threads that change its
+  // priority.
+  std::atomic<bool> frame_thread_{false};
+  int32_t HostPriorityFor(int32_t guest_priority) const;
 
   int32_t priority_ = 0;       // current effective priority (may be decayed)
   int32_t base_priority_ = 0;  // priority floor — decay never goes below this

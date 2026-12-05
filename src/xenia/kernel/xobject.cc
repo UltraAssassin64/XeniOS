@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -34,6 +35,12 @@
 #include "xenia/kernel/xsymboliclink.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/xbox.h"
+
+#if XE_PLATFORM_APPLE
+#include <dlfcn.h>
+#include <mach/mach_time.h>
+#include <sys/sysctl.h>
+#endif  // XE_PLATFORM_APPLE
 
 namespace xe {
 namespace kernel {
@@ -337,18 +344,106 @@ namespace {
 // Time each guest thread spends blocked in object waits, for
 // shim::LogGuestThreadWaits: with a thread's CPU time it tells waiting on
 // another thread apart from being ready to run without a core.
+//
+// Apple: the thread also reads its own CPU time and cycles per CPU perf level
+// (thread_selfcounts, THSC_TIME_CPI_PER_PERF_LEVEL; level 0 is the
+// performance cores) every 250 ms at a wait, so the log can tell a thread
+// that got slower because it ran on the efficiency cores, or at a lower
+// clock, from one that got more work.
+constexpr uint32_t kGuestCoreLevels = 2;
+struct GuestCoreCounts {
+  uint64_t instructions = 0;
+  uint64_t cycles = 0;
+  uint64_t user_time_mach = 0;
+  uint64_t system_time_mach = 0;
+};
 struct GuestWaitStats {
   uint32_t thread_id = 0;
-  std::string name;
+  std::string name;  // guest_wait_stats_mutex
   std::atomic<uint64_t> us{0};
   std::atomic<uint64_t> count{0};
   std::atomic<uint64_t> max_us{0};
+  // Per perf level since the last report (guest_wait_stats_mutex).
+  GuestCoreCounts core_delta[kGuestCoreLevels] = {};
+  // The thread's own last reading (only it touches these).
+  GuestCoreCounts core_last[kGuestCoreLevels] = {};
+  bool core_last_valid = false;
+  std::chrono::steady_clock::time_point core_last_time;
 };
 std::mutex guest_wait_stats_mutex;
 std::vector<GuestWaitStats*> guest_wait_stats;
 thread_local GuestWaitStats* guest_wait_self = nullptr;
 thread_local std::chrono::steady_clock::time_point guest_wait_start;
 thread_local bool guest_wait_timing = false;
+
+#if XE_PLATFORM_APPLE
+using ThreadSelfCountsFn = int (*)(uint32_t kind, void* dst, size_t size);
+constexpr uint32_t kThscTimeCpiPerPerfLevel = 4;
+// The function, and hw.nperflevels, or nullptr when the OS lacks it.
+ThreadSelfCountsFn GuestCoreCountsFn(uint32_t* levels_out) {
+  static uint32_t levels = 0;
+  static ThreadSelfCountsFn fn = []() -> ThreadSelfCountsFn {
+    int nperflevels = 0;
+    size_t size = sizeof(nperflevels);
+    if (sysctlbyname("hw.nperflevels", &nperflevels, &size, nullptr, 0) ||
+        nperflevels < 1 || nperflevels > 8) {
+      return nullptr;
+    }
+    levels = uint32_t(nperflevels);
+    return reinterpret_cast<ThreadSelfCountsFn>(
+        dlsym(RTLD_DEFAULT, "thread_selfcounts"));
+  }();
+  *levels_out = levels;
+  return fn;
+}
+#endif  // XE_PLATFORM_APPLE
+
+void SampleGuestCoreCounts(GuestWaitStats* stats, XThread* self) {
+#if XE_PLATFORM_APPLE
+  const auto now = std::chrono::steady_clock::now();
+  if (stats->core_last_valid &&
+      now - stats->core_last_time < std::chrono::milliseconds(250)) {
+    return;
+  }
+  uint32_t levels = 0;
+  ThreadSelfCountsFn fn = GuestCoreCountsFn(&levels);
+  if (!fn) {
+    return;
+  }
+  GuestCoreCounts counts[8] = {};
+  if (fn(kThscTimeCpiPerPerfLevel, counts, sizeof(GuestCoreCounts) * levels)) {
+    return;
+  }
+  // Fold every level past the first into the second (efficiency).
+  GuestCoreCounts folded[kGuestCoreLevels] = {counts[0], {}};
+  for (uint32_t i = 1; i < levels; ++i) {
+    folded[1].instructions += counts[i].instructions;
+    folded[1].cycles += counts[i].cycles;
+    folded[1].user_time_mach += counts[i].user_time_mach;
+    folded[1].system_time_mach += counts[i].system_time_mach;
+  }
+  std::lock_guard<std::mutex> lock(guest_wait_stats_mutex);
+  if (stats->core_last_valid) {
+    for (uint32_t i = 0; i < kGuestCoreLevels; ++i) {
+      stats->core_delta[i].instructions +=
+          folded[i].instructions - stats->core_last[i].instructions;
+      stats->core_delta[i].cycles +=
+          folded[i].cycles - stats->core_last[i].cycles;
+      stats->core_delta[i].user_time_mach +=
+          folded[i].user_time_mach - stats->core_last[i].user_time_mach;
+      stats->core_delta[i].system_time_mach +=
+          folded[i].system_time_mach - stats->core_last[i].system_time_mach;
+    }
+  }
+  std::memcpy(stats->core_last, folded, sizeof(folded));
+  stats->core_last_valid = true;
+  stats->core_last_time = now;
+  stats->name = self->thread_name();
+#else
+  (void)stats;
+  (void)self;
+#endif  // XE_PLATFORM_APPLE
+}
 
 X_KTHREAD* WaitEnter(uint32_t wait_reason, uint32_t processor_mode,
                      uint32_t alertable) {
@@ -369,11 +464,12 @@ X_KTHREAD* WaitEnter(uint32_t wait_reason, uint32_t processor_mode,
   if (!guest_wait_self) {
     auto* stats = new GuestWaitStats();
     stats->thread_id = self->thread_id();
-    stats->name = self->name();
+    stats->name = self->thread_name();
     std::lock_guard<std::mutex> lock(guest_wait_stats_mutex);
     guest_wait_stats.push_back(stats);
     guest_wait_self = stats;
   }
+  SampleGuestCoreCounts(guest_wait_self, self);
   guest_wait_start = std::chrono::steady_clock::now();
   guest_wait_timing = true;
   return kthread;
@@ -1010,18 +1106,32 @@ void LogGuestThreadWaits() {
   struct Row {
     uint64_t us, count, max_us;
     const GuestWaitStats* stats;
+    std::string name;
+    GuestCoreCounts core[kGuestCoreLevels];
   };
   std::vector<Row> rows;
   {
     std::lock_guard<std::mutex> lock(guest_wait_stats_mutex);
     for (GuestWaitStats* stats : guest_wait_stats) {
       Row row{stats->us.exchange(0), stats->count.exchange(0),
-              stats->max_us.exchange(0), stats};
+              stats->max_us.exchange(0), stats, stats->name, {}};
+      std::memcpy(row.core, stats->core_delta, sizeof(row.core));
+      std::memset(stats->core_delta, 0, sizeof(stats->core_delta));
       if (row.count) {
         rows.push_back(row);
       }
     }
   }
+#if XE_PLATFORM_APPLE
+  static const double mach_to_us = []() {
+    mach_timebase_info_data_t timebase = {};
+    mach_timebase_info(&timebase);
+    return timebase.denom ? double(timebase.numer) / timebase.denom / 1000.0
+                          : 1.0 / 1000.0;
+  }();
+#else
+  const double mach_to_us = 1.0 / 1000.0;
+#endif
   if (rows.empty()) {
     return;
   }
@@ -1031,13 +1141,29 @@ void LogGuestThreadWaits() {
   for (size_t i = 0; i < std::min<size_t>(rows.size(), 12); ++i) {
     const Row& row = rows[i];
     text += fmt::format("; {:08X} {} {}% in {} waits, longest {:.1f} ms",
-                        row.stats->thread_id, row.stats->name,
+                        row.stats->thread_id, row.name,
                         row.us * 100 / window_us, row.count,
                         row.max_us / 1000.0);
+    // CPU time on each kind of core as a share of the window, and its clock.
+    static const char* const kLevelNames[kGuestCoreLevels] = {"P", "E"};
+    for (uint32_t level = 0; level < kGuestCoreLevels; ++level) {
+      const GuestCoreCounts& core = row.core[level];
+      const double cpu_us =
+          (core.user_time_mach + core.system_time_mach) * mach_to_us;
+      if (cpu_us < 1000.0) {
+        continue;
+      }
+      text += fmt::format(", {} {:.0f}% at {:.2f} GHz IPC {:.2f}",
+                          kLevelNames[level], cpu_us * 100.0 / window_us,
+                          core.cycles / (cpu_us * 1000.0),
+                          core.cycles ? double(core.instructions) / core.cycles
+                                      : 0.0);
+    }
   }
   XELOGI(
       "Guest thread waits over {:.1f} s (time blocked in object waits, busiest "
-      "waiters first){}",
+      "waiters first; then CPU time on performance (P) and efficiency (E) "
+      "cores, with clock and instructions per cycle){}",
       window_us / 1e6, text);
 }
 }  // namespace shim

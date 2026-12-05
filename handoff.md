@@ -4400,7 +4400,7 @@ hotspot 8216DBB0 is a VMX loop that reloaded the FPCR every iteration) and
 loads/stores in the hot audio functions are off r1). File reads are timed:
 "Slow guest file read" (20 ms+) and "Guest file reads since the last report".
 
-## GTA IV slowdown is heat; render target copies as blits (9751 logs, 2026-12-05)
+## GTA IV slowdown at ~60 s; render target copies as blits (9751 logs, 2026-12-05)
 
 No-menu runs still slow at ~60 s (~30 s warm): same GPU work goes 37 ->
 45-54 ms/frame at thermal state 0. Present waits 0, main thread ~30% blocked,
@@ -4414,6 +4414,36 @@ color and differently sized textures, checks every copy against both textures
 before encoding any, and scales tile sizes by the resolution scale. Log: "blits
 instead of passes: N ..., not blitted: reasons" in the transfer passes line.
 Next candidate: fewer command buffers than one per resolve.
+(The "heat" reading here was wrong: see the 9753 section below.)
+
+## GTA IV slowdown is CPU-side, not the copies (build 9753 log, 2026-12-05)
+
+`metal_transfer_blit_msaa` made 0 blits in GTA IV: its own-pass copies have
+no source texture (host depth source), change format or MSAA, or differ in
+pitch. So 9753 ran the same GPU work as 9751, and its slightly better late
+windows (55-60 ms, then 38-48) are run-to-run differences.
+
+The step from 33 to 62 ms happens within one 120-frame window (~4 s), and every thread's CPU
+time rises together: audio XThreadDF0F (F8000CD0) 45 -> 68-75%, XThread1510F
+(F8000FE0) 16 -> 35-48%, main thread CPU per frame ~13 -> ~26 ms, process
+total 240 -> 310-335%, while GPU pass times grow ~1.3x for the same passes.
+Later windows sit at 55-60 ms with GPU 31 ms/frame (GPU ~55% busy), so the
+frame is bound by the CPU side. iOS thermal state stays 0. Either the
+threads moved to efficiency cores or the SoC lowered clocks (or the game got
+more work, e.g. radio/engine audio): the log could not tell which.
+
+Commit after this section's build: "Guest thread waits" rows now name the
+thread like the perf thread line ("XThreadDF0F (F8000CD0)"; rows had empty
+names before) and add, per thread, CPU share on P and E cores with average
+clock and IPC (thread_selfcounts kind 4, THSC_TIME_CPI_PER_PERF_LEVEL, read
+by each guest thread for itself at most every 250 ms when it enters a wait;
+dlsym'd, skipped when missing). `frame_thread_high_priority` (default off,
+iOS Settings "Prioritize the Game's Frame Thread", applies at the next
+VdSwap either way) keeps the thread that calls VdSwap at host priority
+kHighest through guest priority changes; it helps only if the P/E columns
+show the main thread moving to E cores. If instead the clock column drops on
+every thread at once, the lever is less CPU and GPU work (audio JIT code,
+fewer passes and command buffers), not priorities.
 
 ## Owed from the original request
 

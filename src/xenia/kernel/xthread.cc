@@ -42,6 +42,13 @@ DEFINE_bool(accurate_base_priority, true,
             "increment is used as the absolute priority (older behaviour, "
             "which put threads like audio mixers in the lowest host band).",
             "Kernel");
+DEFINE_bool(frame_thread_high_priority, false,
+            "Run the guest thread that presents frames (the one calling "
+            "VdSwap, usually the game's main thread) at the highest host "
+            "priority, the band of the GPU command thread, so the scheduler "
+            "keeps it on a performance core when other guest threads such as "
+            "audio get busy.",
+            "Kernel");
 DEFINE_bool(ignore_thread_affinities, true,
             "Ignores game-specified thread affinities.", "Kernel");
 #if XE_PLATFORM_IOS
@@ -900,6 +907,33 @@ static int32_t GuestPriorityToHost(int32_t guest_priority) {
   }
 }
 
+int32_t XThread::HostPriorityFor(int32_t guest_priority) const {
+  if (frame_thread_.load(std::memory_order_relaxed)) {
+    return xe::threading::ThreadPriority::kHighest;
+  }
+  return GuestPriorityToHost(guest_priority);
+}
+
+void XThread::UpdateFrameThreadPriority() {
+  // Once per presented frame: only a bool compare unless the option changed.
+  bool want = cvars::frame_thread_high_priority;
+  if (frame_thread_.load(std::memory_order_relaxed) == want || !thread_) {
+    return;
+  }
+  frame_thread_.store(want, std::memory_order_relaxed);
+  if (want) {
+    thread_->set_priority(xe::threading::ThreadPriority::kHighest);
+  } else if (!cvars::ignore_thread_priorities) {
+    thread_->set_priority(GuestPriorityToHost(priority_));
+  } else {
+    thread_->set_priority(xe::threading::ThreadPriority::kNormal);
+  }
+  XELOGI("Frame thread {:08X} ({}) {} (frame_thread_high_priority)", handle(),
+         thread_name_,
+         want ? "moved to the highest host priority"
+              : "back at its guest priority");
+}
+
 void XThread::SetPriority(int32_t increment) {
   // Clamp to valid Xenon priority range.  Negative values can arrive via
   // KeSetBasePriorityThread (signed offset from process base).
@@ -913,7 +947,7 @@ void XThread::SetPriority(int32_t increment) {
   // No host thread under the cooperative scheduler, which orders by the guest
   // priority_ we just set.
   if (!cvars::ignore_thread_priorities && thread_) {
-    thread_->set_priority(GuestPriorityToHost(clamped));
+    thread_->set_priority(HostPriorityFor(clamped));
   }
 }
 
@@ -978,7 +1012,7 @@ int32_t XThread::SetBasePriority(int32_t increment) {
     kt->priority = static_cast<uint8_t>(new_cur);
     quantum_start_ms_ = Clock::QueryHostUptimeMillis();
     if (!cvars::ignore_thread_priorities && thread_) {
-      thread_->set_priority(GuestPriorityToHost(new_cur));
+      thread_->set_priority(HostPriorityFor(new_cur));
     }
   }
   return result;
@@ -1023,7 +1057,7 @@ void XThread::CheckQuantumAndDecay() {
       guest_object<X_KTHREAD>()->priority = static_cast<uint8_t>(new_priority);
     }
     if (thread_) {
-      thread_->set_priority(GuestPriorityToHost(new_priority));
+      thread_->set_priority(HostPriorityFor(new_priority));
     }
   }
   quantum_start_ms_ = now;
@@ -1079,7 +1113,7 @@ void XThread::BoostOnWake(int32_t increment) {
         guest_object<X_KTHREAD>()->priority = static_cast<uint8_t>(priority_);
       }
       if (thread_) {
-        thread_->set_priority(GuestPriorityToHost(priority_));
+        thread_->set_priority(HostPriorityFor(priority_));
       }
     }
   }
