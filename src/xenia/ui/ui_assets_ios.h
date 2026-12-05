@@ -18,6 +18,7 @@
 //      bg_cards_horizontal, bg_shelf_vertical, bg_shelf_horizontal
 //   ui/sounds/achievement_sounds, open_sound, navigate_sound, input_sound,
 //             close_sound, keyboard_sound
+//   ui/boot_light, boot_dark       boot animations (videos) per theme
 //   ui/packs/<name>.toml           the choices of each imported pack
 //
 // Each folder can hold any number of files; ui.toml lists the chosen ones,
@@ -50,10 +51,15 @@ enum class UIAssetFolder : int {
   kInputSound,
   kCloseSound,
   kKeyboardSound,
+  kBootLight,
+  kBootDark,
   kCount,
 };
 
 bool IsBackgroundFolder(UIAssetFolder folder);
+// The boot animations' folders (videos).
+bool IsBootFolder(UIAssetFolder folder);
+bool IsSoundFolder(UIAssetFolder folder);
 // The key in ui.toml: "bg_cards", "open_sound".
 const char* UIAssetFolderKey(UIAssetFolder folder);
 // Under ui/: "bg_cards", "sounds/open_sound".

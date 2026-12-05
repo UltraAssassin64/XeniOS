@@ -4317,6 +4317,24 @@ Changes:
   `RemoveAllUISounds`, `DescribeUISound`, `UISoundsDirectory`,
   `frameBackgroundForSlot:source:`, the settings VC's pickers.
 
+## Boot animation (owner's request, 2026-12-05)
+
+- M's videos: assets/boot/boot_light.mp4 (1080p60, 7.1 s, with audio);
+  boot_dark.mp4 to come (until then dark falls back to light). Bundled in
+  ui_boot/ by the postbuild and CI. `boot_video_ios.{h,mm}` plays one full
+  screen once per launch (fit, on black, fades out), muted with `mute`;
+  tap or controller A/B/Start skips; controller navigation waits until the
+  skip button is let go. Cvar `ios_boot_animation` (default on).
+- Commit 0a3b32d97 on branch boot-animation-without-ui (the base branch plus
+  only the boot animation, bundled videos, Settings > UI > Boot Animation).
+  The UI branch has it cherry-picked plus its own commit: ui folders
+  boot_light / boot_dark ([boot] in ui.toml, "builtin:boot_*.mp4" named by
+  default even before boot_dark ships), rows in UI & Theme > Game Launch,
+  the library's entrance after the animation. Branch ui-revamp-without-boot
+  = 60ebf3ff1, the UI work before the boot animation.
+- Planned, not built: theme following the system appearance; the
+  360-style sign-in screen after boot (Always / Until first sign-in / Never).
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

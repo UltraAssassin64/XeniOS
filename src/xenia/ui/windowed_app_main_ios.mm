@@ -4970,6 +4970,16 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                          "the game's art, which stays for the delay below.",
                          "xbox360",
                          {{"Xbox 360", "xbox360"}, {"Game Art", "art"}, {"Off", "off"}});
+  AddBoolSetting(launch.items, "ios_boot_animation", "Boot Animation",
+                 "Plays when XeniOS starts: the Light or Dark one, by the prompts' theme. A "
+                 "tap or a controller's A, B or Start skips it.",
+                 true);
+  for (xe::ui::ios::UIAssetFolder folder :
+       {xe::ui::ios::UIAssetFolder::kBootLight, xe::ui::ios::UIAssetFolder::kBootDark}) {
+    AddActionSetting(launch.items, IOSConfigAction::kChooseBackground,
+                     std::string(xe::ui::ios::UIAssetFolderTitle(folder)) + " Boot Animations…",
+                     xe::ui::ios::DescribeUIAssets(folder), int(folder));
+  }
   AddSliderSetting(launch.items, "ios_game_art_delay_ms", "Game Art Delay",
                    "How long the game's art stays on screen at startup, when not using the "
                    "Xbox 360-style launch.",
@@ -4986,10 +4996,6 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "as console-style menus drawn in the app, navigable with a controller "
                  "or by touch. Off: iOS alerts. Applies to the next prompt.",
                  false);
-  AddBoolSetting(ui.items, "ios_boot_animation", "Boot Animation",
-                 "Plays when XeniOS starts, in the theme's colours (light or dark). A tap or "
-                 "a controller's A, B or Start skips it.",
-                 true);
   const std::vector<std::pair<std::string, std::string>> prompt_buttons = {
       {"LT", "LT"}, {"RT", "RT"}, {"L3", "L3"}, {"R3", "R3"}};
   AddStringChoiceSetting(ui.items, "ios_prompt_shift_button", "Keyboard Shift Button",
@@ -12095,15 +12101,33 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
   }
   boot_video_active_ = YES;
   __block XeniaViewController* weak_self = self;
+  console_library_view_.backgroundPaused = YES;
   XeniaPlayBootVideo(self.view, url, cvars::mute ? YES : NO, ^{
     weak_self->boot_video_active_ = NO;
     weak_self->boot_video_wait_release_ = YES;
+    // The library comes in once the animation is done.
+    if (weak_self->console_library_view_) {
+      weak_self->console_library_view_.backgroundPaused = weak_self.launcherOverlay.hidden;
+      [weak_self->console_library_view_ playEntrance];
+    }
   });
 }
 
-// The theme's boot video.
+// The theme's boot video: one of those chosen in ui/boot_light or
+// ui/boot_dark, at random, else the other theme's.
 - (NSURL*)bootAnimationURL {
-  return XeniaBundledBootVideo(ToLowerAsciiCopy(cvars::ios_prompt_theme) == "light");
+  xe::ui::ios::ReloadUIAssets();
+  const bool light = ToLowerAsciiCopy(cvars::ios_prompt_theme) == "light";
+  const UIAssetFolder folders[] = {light ? UIAssetFolder::kBootLight : UIAssetFolder::kBootDark,
+                                   light ? UIAssetFolder::kBootDark : UIAssetFolder::kBootLight};
+  for (UIAssetFolder folder : folders) {
+    const std::vector<UIAsset> chosen = xe::ui::ios::SelectedUIAssets(folder);
+    if (!chosen.empty()) {
+      const UIAsset& asset = chosen[arc4random_uniform(uint32_t(chosen.size()))];
+      return [NSURL fileURLWithPath:ToNSString(asset.path.string())];
+    }
+  }
+  return nil;
 }
 
 // While the boot animation plays (and until a button that skipped it is let
@@ -16379,7 +16403,10 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
     [self.launcherOverlay addSubview:console_library_view_];
     [self refreshConsoleLibrary];
     [self refreshConsoleLibraryProfile];
-    [console_library_view_ playEntrance];
+    // Behind the boot animation, the entrance waits for its end.
+    if (!boot_video_active_) {
+      [console_library_view_ playEntrance];
+    }
   }
   console_library_view_.theme = XeniaPromptThemeSetting();
   console_library_view_.layout = XeniaLibraryLayoutSetting();

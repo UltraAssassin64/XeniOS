@@ -3796,3 +3796,6 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   (assets/boot/boot_light.mp4, boot_dark.mp4 later), VC `playBootAnimation`,
   `bootAnimationURL`, `bootAnimationHoldsController`, `boot_video_active_`,
   `boot_video_wait_release_`.
+- Boot animation in the ui folders: `UIAssetFolder::kBootLight`, `kBootDark`
+  (folders `ui/boot_light`, `ui/boot_dark`, [boot] in ui.toml),
+  `IsBootFolder`, `IsSoundFolder`; page `isBoot`.

@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "xenia/ui/boot_video_ios.h"
 #include "xenia/ui/media_editor_ios.h"
 #include "xenia/ui/ui_assets_ios.h"
 #include "xenia/ui/ui_sounds_ios.h"
@@ -143,6 +144,7 @@ NSString* KeptName(NSString* path, NSString* suggested) {
     self.title = [NSString
         stringWithFormat:@"%@ %@", ToNS(xe::ui::ios::UIAssetFolderTitle(folder_)),
                          background ? @"Backgrounds"
+                         : xe::ui::ios::IsBootFolder(folder_) ? @"Boot Animations"
                          : folder_ == UIAssetFolder::kAchievementSounds ? @"Sounds"
                                                                        : @"Sound"];
   }
@@ -154,6 +156,10 @@ NSString* KeptName(NSString* path, NSString* suggested) {
   [preview_player_ release];
   [_onChange release];
   [super dealloc];
+}
+
+- (BOOL)isBoot {
+  return xe::ui::ios::IsBootFolder(folder_);
 }
 
 - (BOOL)isBackground {
@@ -185,7 +191,7 @@ NSString* KeptName(NSString* path, NSString* suggested) {
 
 - (NSInteger)tableView:(UITableView* __unused)tableView numberOfRowsInSection:(NSInteger)section {
   if (section == 0) {
-    return [self isBackground] ? 2 : 1;
+    return ([self isBackground] || [self isBoot]) ? 2 : 1;
   }
   return NSInteger(assets_.size());
 }
@@ -205,6 +211,11 @@ NSString* KeptName(NSString* path, NSString* suggested) {
                        [ToNS(xe::ui::ios::UIAssetFolderPathName(folder_))
                            stringByReplacingOccurrencesOfString:@"/"
                                                      withString:@" > "]];
+  if ([self isBoot]) {
+    return [where stringByAppendingString:
+                      @" Tap to tick a video; with several, one plays at random. ⓘ plays it. "
+                      @"Swipe to delete. None ticked: no boot animation."];
+  }
   if ([self isBackground]) {
     return [where stringByAppendingString:
                       @" Tap to tick a background; several make a slideshow, in the order "
@@ -234,8 +245,10 @@ NSString* KeptName(NSString* path, NSString* suggested) {
   }
   const UIAsset& asset = assets_[size_t(indexPath.row)];
   cell.textLabel.text =
-      asset.builtin ? @"Built-in Xbox-style art" : ToNS(asset.name);
-  NSString* detail = asset.builtin ? @"By AutisticDirtVeggie" : nil;
+      !asset.builtin ? ToNS(asset.name)
+      : [self isBoot] ? @"Built-in boot animation"
+                      : @"Built-in Xbox-style art";
+  NSString* detail = asset.builtin && [self isBackground] ? @"By AutisticDirtVeggie" : nil;
   if ([self isBackground]) {
     const xe::ui::ios::UIAssetFraming framing =
         xe::ui::ios::GetUIAssetFraming(folder_, asset.name);
@@ -336,6 +349,11 @@ NSString* KeptName(NSString* path, NSString* suggested) {
     [self frameAsset:asset];
     return;
   }
+  if ([self isBoot]) {
+    UIView* host = self.navigationController.view ?: self.view;
+    XeniaPlayBootVideo(host, [NSURL fileURLWithPath:ToNS(asset.path.string())], NO, nil);
+    return;
+  }
   [preview_player_ stop];
   [preview_player_ release];
   preview_player_ = [[AVAudioPlayer alloc]
@@ -427,9 +445,9 @@ NSString* KeptName(NSString* path, NSString* suggested) {
 // ---- Import.
 
 - (void)importFromFiles {
-  NSArray<UTType*>* types = [self isBackground]
-                                ? @[ UTTypeImage, UTTypeMovie ]
-                                : @[ UTTypeAudio ];
+  NSArray<UTType*>* types = [self isBackground] ? @[ UTTypeImage, UTTypeMovie ]
+                            : [self isBoot]       ? @[ UTTypeMovie ]
+                                                  : @[ UTTypeAudio ];
   UIDocumentPickerViewController* picker =
       [[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types
                                                                    asCopy:YES] autorelease];
@@ -442,7 +460,9 @@ NSString* KeptName(NSString* path, NSString* suggested) {
 - (void)importFromPhotos {
   PHPickerConfiguration* configuration = [[[PHPickerConfiguration alloc] init] autorelease];
   configuration.filter = [PHPickerFilter
-      anyFilterMatchingSubfilters:@[ [PHPickerFilter imagesFilter], [PHPickerFilter videosFilter] ]];
+      anyFilterMatchingSubfilters:[self isBoot] ? @[ [PHPickerFilter videosFilter] ]
+                                                : @[ [PHPickerFilter imagesFilter],
+                                                     [PHPickerFilter videosFilter] ]];
   // GIFs and videos as they are.
   configuration.preferredAssetRepresentationMode =
       PHPickerConfigurationAssetRepresentationModeCurrent;
@@ -583,7 +603,7 @@ NSString* KeptName(NSString* path, NSString* suggested) {
     titleForFooterInSection:(NSInteger)section {
   if (section == 0) {
     return @"A pack is a .zip (or a folder) laid out like Files > XeniOS > ui: any of the "
-           @"bg_ folders and sounds/…_sound folders, and a .toml of its choices. Importing "
+           @"bg_ folders, sounds/…_sound folders and boot_ folders, and a .toml of its choices. Importing "
            @"adds its files to the folders without changing what's chosen.";
   }
   return packs_.empty() ? @"No packs imported yet."
@@ -701,7 +721,7 @@ NSString* KeptName(NSString* path, NSString* suggested) {
     NSString* text = weak_ask.textFields.firstObject.text;
     [self exportPackNamed:text.length ? text : @"My Pack" parts:parts];
   };
-  [ask addAction:[UIAlertAction actionWithTitle:@"Backgrounds and Sounds"
+  [ask addAction:[UIAlertAction actionWithTitle:@"Everything"
                                           style:UIAlertActionStyleDefault
                                         handler:^(__unused UIAlertAction* action) {
                                           choose(0);
@@ -727,7 +747,8 @@ NSString* KeptName(NSString* path, NSString* suggested) {
   std::vector<UIAssetFolder> folders;
   for (int i = 0; i < int(UIAssetFolder::kCount); ++i) {
     const bool background = xe::ui::ios::IsBackgroundFolder(UIAssetFolder(i));
-    if (parts == 0 || (parts == 1) == background) {
+    const bool boot = xe::ui::ios::IsBootFolder(UIAssetFolder(i));
+    if (parts == 0 || (!boot && (parts == 1) == background)) {
       folders.push_back(UIAssetFolder(i));
     }
   }

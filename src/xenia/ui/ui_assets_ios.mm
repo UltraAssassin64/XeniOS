@@ -47,7 +47,8 @@ struct FolderInfo {
   const char* key;
   const char* path;
   const char* title;
-  // Art bundled with the app (ui_backgrounds/<file>), chosen by default.
+  // Art bundled with the app (ui_backgrounds/ or ui_boot/<file>), chosen by
+  // default.
   const char* builtin;
   // The sound's name before the ui folders (open.wav, keyboard_2.wav).
   const char* legacy_sound;
@@ -67,6 +68,8 @@ constexpr FolderInfo kFolders[] = {
     {"input_sound", "sounds/input_sound", "Input", nullptr, "input"},
     {"close_sound", "sounds/close_sound", "Close", nullptr, "close"},
     {"keyboard_sound", "sounds/keyboard_sound", "Keyboard", nullptr, "keyboard"},
+    {"boot_light", "boot_light", "Light", "boot_light.mp4", nullptr},
+    {"boot_dark", "boot_dark", "Dark", "boot_dark.mp4", nullptr},
 };
 static_assert(sizeof(kFolders) / sizeof(kFolders[0]) == kFolderCount);
 
@@ -107,6 +110,9 @@ bool Fits(UIAssetFolder folder, const fs::path& path) {
   if (name.empty() || name.front() == '.') {
     return false;
   }
+  if (IsBootFolder(folder)) {
+    return IsVideo(path);
+  }
   return IsBackgroundFolder(folder) ? (IsImage(path) || IsVideo(path)) : IsAudio(path);
 }
 
@@ -115,10 +121,15 @@ bool IsBuiltin(const std::string& name) { return name.rfind(kBuiltinPrefix, 0) =
 fs::path BuiltinPath(const std::string& file) {
   @autoreleasepool {
     NSString* name = [NSString stringWithUTF8String:file.c_str()];
-    NSString* path = [[NSBundle mainBundle] pathForResource:name.stringByDeletingPathExtension
-                                                     ofType:name.pathExtension
-                                                inDirectory:@"ui_backgrounds"];
-    return path ? fs::path([path UTF8String]) : fs::path();
+    for (NSString* directory in @[ @"ui_backgrounds", @"ui_boot" ]) {
+      NSString* path = [[NSBundle mainBundle] pathForResource:name.stringByDeletingPathExtension
+                                                       ofType:name.pathExtension
+                                                  inDirectory:directory];
+      if (path) {
+        return fs::path([path UTF8String]);
+      }
+    }
+    return fs::path();
   }
 }
 
@@ -219,9 +230,12 @@ std::optional<Config> ParseConfig(const fs::path& file) {
   Config config;
   const toml::table* backgrounds = table["backgrounds"].as_table();
   const toml::table* sounds = table["sounds"].as_table();
+  const toml::table* boot = table["boot"].as_table();
   for (int i = 0; i < kFolderCount; ++i) {
     const UIAssetFolder folder = UIAssetFolder(i);
-    const toml::table* section = IsBackgroundFolder(folder) ? backgrounds : sounds;
+    const toml::table* section = IsBackgroundFolder(folder) ? backgrounds
+                                 : IsBootFolder(folder)       ? boot
+                                                              : sounds;
     const toml::node* node = section ? section->get(kFolders[i].key) : nullptr;
     if (!node) {
       continue;
@@ -345,9 +359,13 @@ std::string WriteConfig(const Config& config, bool pack) {
   }
   bool any_background = config.mode || config.slideshow;
   bool any_sound = config.sounds_shuffle.has_value();
+  bool any_boot = false;
   for (int i = 0; i < kFolderCount; ++i) {
     if (config.selected[i]) {
-      (IsBackgroundFolder(UIAssetFolder(i)) ? any_background : any_sound) = true;
+      const UIAssetFolder folder = UIAssetFolder(i);
+      (IsBackgroundFolder(folder) ? any_background
+       : IsBootFolder(folder)     ? any_boot
+                                  : any_sound) = true;
     }
   }
   if (any_background) {
@@ -381,7 +399,16 @@ std::string WriteConfig(const Config& config, bool pack) {
       out += "order = " + Quote(*config.sounds_shuffle ? "shuffle" : "in_order") + "\n";
     }
     for (int i = 0; i < kFolderCount; ++i) {
-      if (!IsBackgroundFolder(UIAssetFolder(i)) && config.selected[i]) {
+      if (IsSoundFolder(UIAssetFolder(i)) && config.selected[i]) {
+        out += std::string(kFolders[i].key) + " = " + List(*config.selected[i]) + "\n";
+      }
+    }
+  }
+  if (any_boot) {
+    out += "\n[boot]\n";
+    out += "# The boot animation for each theme; one of several plays at random.\n";
+    for (int i = 0; i < kFolderCount; ++i) {
+      if (IsBootFolder(UIAssetFolder(i)) && config.selected[i]) {
         out += std::string(kFolders[i].key) + " = " + List(*config.selected[i]) + "\n";
       }
     }
@@ -461,7 +488,9 @@ std::vector<std::string> FolderFiles(UIAssetFolder folder) {
 // Without a choice: the built-in art, else the folder's first file.
 std::vector<std::string> DefaultSelection(UIAssetFolder folder) {
   const FolderInfo& info = Info(folder);
-  if (info.builtin && !BuiltinPath(info.builtin).empty()) {
+  // Named even when the app doesn't have it yet (boot_dark.mp4), so it's
+  // chosen once an update brings it.
+  if (info.builtin) {
     return {std::string(kBuiltinPrefix) + info.builtin};
   }
   std::vector<std::string> files = FolderFiles(folder);
@@ -941,6 +970,15 @@ fs::path StripRoot(const fs::path& file, const fs::path& root) {
 
 }  // namespace
 
+bool IsBootFolder(UIAssetFolder folder) {
+  return folder == UIAssetFolder::kBootLight || folder == UIAssetFolder::kBootDark;
+}
+
+bool IsSoundFolder(UIAssetFolder folder) {
+  return !IsBackgroundFolder(folder) && !IsBootFolder(folder) &&
+         int(folder) >= 0 && int(folder) < kFolderCount;
+}
+
 bool IsBackgroundFolder(UIAssetFolder folder) {
   return int(folder) >= int(UIAssetFolder::kBgLibrary) &&
          int(folder) <= int(UIAssetFolder::kBgShelfHorizontal);
@@ -1024,7 +1062,9 @@ bool ImportUIAsset(UIAssetFolder folder, const fs::path& source, bool only, std:
   State& state = Loaded();
   if (!Fits(folder, source)) {
     if (error) {
-      *error = IsBackgroundFolder(folder) ? "Not an image, GIF or video." : "Not an audio file.";
+      *error = IsBackgroundFolder(folder) ? "Not an image, GIF or video."
+               : IsBootFolder(folder)       ? "Not a video."
+                                            : "Not an audio file.";
     }
     return false;
   }
@@ -1071,13 +1111,18 @@ bool IsUIVideoFile(const fs::path& file) { return IsVideo(file); }
 std::string DescribeUIAssets(UIAssetFolder folder) {
   const std::vector<UIAsset> chosen = SelectedUIAssets(folder);
   if (chosen.empty()) {
-    return IsBackgroundFolder(folder) ? "None" : "None (silent)";
+    return IsBackgroundFolder(folder) ? "None"
+           : IsBootFolder(folder)     ? "None (no animation)"
+                                      : "None (silent)";
   }
-  std::string text = chosen.front().builtin ? std::string("Built-in art")
-                                            : chosen.front().name;
+  std::string text = !chosen.front().builtin ? chosen.front().name
+                     : IsBootFolder(folder)  ? std::string("Built-in animation")
+                                             : std::string("Built-in art");
   if (chosen.size() > 1) {
     text += " and " + std::to_string(chosen.size() - 1) + " more";
-    text += IsBackgroundFolder(folder) ? " (slideshow)" : " (at random)";
+    text += IsBackgroundFolder(folder) ? " (slideshow)"
+            : IsBootFolder(folder)     ? " (one at random)"
+                                       : " (at random)";
   }
   return text;
 }
@@ -1184,7 +1229,7 @@ bool ExportUIPack(const std::string& pack_name, const std::vector<UIAssetFolder>
     }
     pack.selected[int(folder)] = std::move(names);
     any_background |= IsBackgroundFolder(folder);
-    any_sound |= !IsBackgroundFolder(folder);
+    any_sound |= IsSoundFolder(folder);
   }
   if (any_sound) {
     pack.sounds_shuffle = state.config.sounds_shuffle;
@@ -1407,10 +1452,11 @@ std::string DescribeUIPack(const std::string& pack_name) {
   if (!config) {
     return "Can't be read";
   }
-  int backgrounds = 0, sounds = 0;
+  int backgrounds = 0, sounds = 0, boot = 0;
   for (int i = 0; i < kFolderCount; ++i) {
     if (config->selected[i] && !config->selected[i]->empty()) {
-      ++(IsBackgroundFolder(UIAssetFolder(i)) ? backgrounds : sounds);
+      const UIAssetFolder folder = UIAssetFolder(i);
+      ++(IsBackgroundFolder(folder) ? backgrounds : IsBootFolder(folder) ? boot : sounds);
     }
   }
   std::string text;
@@ -1420,6 +1466,10 @@ std::string DescribeUIPack(const std::string& pack_name) {
   if (sounds) {
     text += (text.empty() ? "" : ", ") + std::to_string(sounds) +
             (sounds == 1 ? " sound" : " sounds");
+  }
+  if (boot) {
+    text += (text.empty() ? "" : ", ") + std::to_string(boot) +
+            (boot == 1 ? " boot animation" : " boot animations");
   }
   return text.empty() ? std::string("Chooses nothing") : text;
 }
