@@ -4439,3 +4439,45 @@ fix. Compare against both upstreams (standing rule 10).
 The owner uploads logs as zip files. They are large (30 to 50 MB); search them
 with `grep -a` rather than reading them whole. Log line prefixes: `i>` info,
 `w>` warning, `G>` GPU debug, `A>` audio debug, `d>` kernel debug.
+
+## Xbox 360 profile export and Saved Games (owner's request, 2026-12-05)
+
+- `kernel/xam/stfs_writer.{h,cc}` builds CON packages (STFS, two hash-table
+  copies per level like a console writes, copy 0 active, file table first then
+  each file) and signs them: PKCS #1 v1.5 SHA-1 over header 0x22C..0x344,
+  stored byte-reversed at 0x1AC; the header hash at 0x32C covers
+  0x344..0xA000. XeCrypt numbers are big-endian qwords, least significant
+  first. Checked on the owner's profile: its own signature verifies, and a
+  rebuild from its files (with a test key) verifies and reads back file for
+  file with an independent reader. `FindConsoleKey` finds the certificate
+  (0x1A8 bytes, as at header 0x004) and the private key with the same modulus
+  in a decrypted keyvault; an encrypted one is decrypted with the CPU key
+  (HMAC-SHA1 of the first 0x10 bytes keys RC4).
+- `kernel/xam/xbox360_transfer.{h,cc}`: files XeniOS keeps in a profile folder
+  start with `XeniOS_` and never go into a console package:
+  XeniOS_package_header.bin (the imported package's header: names,
+  thumbnails, device ID), XeniOS_original_tile_64/32.png and
+  XeniOS_original_Account (as imported), XeniOS_custom_picture (XeniOS set
+  the picture), XeniOS_gamer_picture.gif. An STFS import, or an unpacked
+  folder import, keeps them; SetGamerPicture first copies the picture there
+  now when it isn't XeniOS's. Export puts back the original picture (or
+  none, when the only picture is XeniOS's), and the original Account with the
+  current gamertag (a profile made here goes without its offline Live).
+- Saves are the emulator's content/<XUID>/<TitleID>/00000001/<name>/ with
+  Headers/00000001/<name>.header; an imported save also keeps
+  <name>.xcontent (its package header) and gets __thumbnail.png. Import uses
+  the content installer with the install path set to the chosen profile.
+  Export: one zip laid out as a drive's Content folder
+  (Content/<XUID>/<TitleID>/<type>/<name>), each save signed to the profile
+  the user picks (header profile ID 0x371, console ID 0x36C from the key).
+  A game that writes the XUID inside its save data can still refuse it.
+- Console key: Profiles > Xbox 360 Console Key (Console theme), Profiles >
+  Actions (Native). Stored decrypted in Library/Application Support/XeniOS/
+  console_key/KV.bin, excluded from backups. Without one, exports can go
+  unsigned (modified consoles, emulators).
+- UI: `ui/xbox360_transfer_ios.{h,mm}` (`XeniaXbox360Transfer`). Console
+  theme profile manager: Saved Games, Restore Original Gamer Picture (when
+  changed), Export for Xbox 360 (profile only or with its saves). Native
+  profile sheet: swipe right for Saves and Xbox 360. Not yet built on a Mac
+  when written: Objective-C checked by reading; the C++ was compiled and
+  tested on Linux.

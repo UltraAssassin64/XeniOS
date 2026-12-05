@@ -74,6 +74,7 @@ project("xenia-app")
       "../ui/media_editor_ios.mm",
       "../ui/ui_assets_ios.mm",
       "../ui/ui_assets_page_ios.mm",
+      "../ui/xbox360_transfer_ios.mm",
       "../ui/boot_video_ios.mm",
       "../ui/ui_sounds_ios.mm",
       "../ui/windowed_app_main_ios.mm",

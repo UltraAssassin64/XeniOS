@@ -19,6 +19,7 @@
 #include <ctime>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -64,6 +65,7 @@
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/profile_package.h"
 #include "xenia/kernel/xam/user_profile.h"
+#include "xenia/kernel/xam/xbox360_transfer.h"
 #include "xenia/kernel/xam/xam.h"
 #include "xenia/kernel/xam/xdbf/xdbf_io.h"
 #include "xenia/kernel/xam/xam_module.h"
@@ -177,8 +179,34 @@ class EmulatorAppIOS final : public xe::ui::WindowedApp {
     // Every profile package and unpacked profile in a folder; the count.
     size_t ImportProfileFolder(const std::filesystem::path& folder, std::string* message);
 
+    bool ExportForXbox360(uint64_t xuid, bool include_saves, bool sign,
+                          const std::string& zip_path, std::string* message) override;
+    bool HasOriginalGamerPicture(uint64_t xuid) override;
+    bool RestoreOriginalGamerPicture(uint64_t xuid) override;
+    std::vector<ui::IOSSaveGame> ListSaves(uint64_t xuid) override;
+    std::vector<ui::IOSSavePackage> InspectSavePackages(const std::string& path,
+                                                        std::string* message) override;
+    bool ImportSavePackages(const std::vector<ui::IOSSavePackage>& packages, uint64_t xuid,
+                            bool replace_existing, std::string* message) override;
+    bool ExportSaves(uint64_t xuid, const std::vector<ui::IOSSaveGame>& saves, uint64_t sign_as,
+                     bool sign, const std::string& zip_path, std::string* message) override;
+    bool CopySave(uint64_t from_xuid, const ui::IOSSaveGame& save, uint64_t to_xuid, bool move,
+                  std::string* message) override;
+    bool DeleteSave(uint64_t xuid, const ui::IOSSaveGame& save) override;
+    std::string ConsoleKeyDescription() override;
+    ui::IOSConsoleKeyResult InstallConsoleKey(const std::string& path, const std::string& cpu_key,
+                                              std::string* message) override;
+    bool RemoveConsoleKey() override;
+
    private:
     kernel::xam::ProfileManager* manager() const;
+    std::filesystem::path ProfileFolder(uint64_t xuid) const;
+    // The game names and icons in a profile's dashboard GPD.
+    std::map<uint32_t, std::pair<std::u16string, std::vector<uint8_t>>> TitleInfo(uint64_t xuid);
+    // The console key, when one is installed.
+    bool LoadKey(kernel::xam::stfs::ConsoleKey* key) const;
+    // Where InspectSavePackages unzipped the last import.
+    std::filesystem::path save_import_folder_;
     // Runs |use| on the profile: the signed-in one, or one loaded from disk
     // for the call. False when it can't be loaded.
     bool WithProfile(uint64_t xuid,
@@ -413,9 +441,11 @@ bool EmulatorAppIOS::ProfileService::Rename(uint64_t xuid, const std::string& ga
 bool EmulatorAppIOS::ProfileService::SetGamerPicture(
     uint64_t xuid, const std::vector<uint8_t>& picture,
     const std::vector<uint8_t>& picture_small) {
-  if (picture.empty() || picture_small.empty()) {
+  if (picture.empty() || picture_small.empty() || !manager()) {
     return false;
   }
+  // The console's picture is kept for exports to an Xbox 360.
+  kernel::xam::xbox360::BeforeGamerPictureChange(ProfileFolder(xuid));
   return WithProfile(xuid, [&](kernel::xam::UserProfile& profile) {
     profile.SetGamerPicture(picture, picture_small);
   });
@@ -669,6 +699,12 @@ bool EmulatorAppIOS::ProfileService::ImportStfsProfile(const std::filesystem::pa
                                                          : entry.installation_error_message_;
     return false;
   }
+  // Kept so the profile can go back to a console as it came: its header,
+  // gamer picture and Account.
+  if (manager()) {
+    kernel::xam::xbox360::KeepOriginalProfileFiles(
+        ProfileFolder(xuid), kernel::xam::xbox360::ReadPackageHeader(path));
+  }
   *message = "Imported the Xbox 360 profile.";
   return true;
 }
@@ -729,6 +765,12 @@ size_t EmulatorAppIOS::ProfileService::ImportProfileFolder(const std::filesystem
       ++failed;
     } else {
       ++imported;
+      // Its picture and Account as they came, unless XeniOS already keeps
+      // them in the folder.
+      if (!kernel::xam::xbox360::HasOriginalGamerPicture(target) &&
+          !kernel::xam::xbox360::IsGamerPictureCustom(target)) {
+        kernel::xam::xbox360::KeepOriginalProfileFiles(target, {});
+      }
     }
   }
   if (imported) {
@@ -744,6 +786,469 @@ size_t EmulatorAppIOS::ProfileService::ImportProfileFolder(const std::filesystem
                            failed ? fmt::format(" ({} couldn't be)", failed) : "");
   }
   return imported;
+}
+
+// ---- Xbox 360 transfer: console packages of profiles and saved games.
+
+namespace xbox360 = kernel::xam::xbox360;
+
+std::filesystem::path EmulatorAppIOS::ProfileService::ProfileFolder(uint64_t xuid) const {
+  const std::string name = fmt::format("{:016X}", xuid);
+  return app_->emulator_->content_root() / name / "FFFE07D1" / "00010000" / name;
+}
+
+// Outside Documents, so Files never shows it: KV.bin, decrypted.
+static std::filesystem::path ConsoleKeyPath() {
+  NSURL* support = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory
+                                                          inDomains:NSUserDomainMask]
+                       .firstObject;
+  return std::filesystem::path(support.path.UTF8String) / "XeniOS" / "console_key" / "KV.bin";
+}
+
+bool EmulatorAppIOS::ProfileService::LoadKey(kernel::xam::stfs::ConsoleKey* key) const {
+  return xbox360::LoadConsoleKey(ConsoleKeyPath(), key);
+}
+
+std::map<uint32_t, std::pair<std::u16string, std::vector<uint8_t>>>
+EmulatorAppIOS::ProfileService::TitleInfo(uint64_t xuid) {
+  std::map<uint32_t, std::pair<std::u16string, std::vector<uint8_t>>> titles;
+  WithProfile(xuid, [&titles](kernel::xam::UserProfile& profile) {
+    for (const auto* title : profile.dashboard_gpd().GetTitlesInfo()) {
+      if (title->title_id == kernel::kDashboardID) {
+        continue;
+      }
+      titles[title->title_id] = {profile.dashboard_gpd().GetTitleName(title->title_id),
+                                 profile.GetTitleIcon(title->title_id)};
+    }
+  });
+  return titles;
+}
+
+static std::string SignatureNote(const kernel::xam::stfs::ConsoleKey* key) {
+  return key ? fmt::format("Signed with {}.", xbox360::DescribeConsoleKey(*key))
+             : std::string("Not signed: for a modified console or an emulator.");
+}
+
+bool EmulatorAppIOS::ProfileService::ExportForXbox360(uint64_t xuid, bool include_saves,
+                                                      bool sign, const std::string& zip_path,
+                                                      std::string* message) {
+  auto* profiles = manager();
+  const auto* account = profiles ? profiles->GetAccount(xuid) : nullptr;
+  if (!account) {
+    *message = "Profiles are still loading. Try again in a moment.";
+    return false;
+  }
+  kernel::xam::stfs::ConsoleKey key;
+  if (sign && !LoadKey(&key)) {
+    *message = "No console key is installed.";
+    return false;
+  }
+  const kernel::xam::stfs::ConsoleKey* key_used = sign ? &key : nullptr;
+  std::vector<uint8_t> package;
+  std::string note, error;
+  if (!xbox360::BuildProfilePackage(ProfileFolder(xuid), xuid, key_used, &package, &note,
+                                    &error)) {
+    *message = "The profile couldn't be packaged. " + error;
+    return false;
+  }
+  const std::string xuid_name = fmt::format("{:016X}", xuid);
+  xbox360::ZipWriter zip(xe::to_path(zip_path));
+  if (!zip.ok() ||
+      !zip.Add(xbox360::ContentPath(xuid, kernel::kDashboardID, xbox360::kProfileContentType,
+                                    xuid_name),
+               package)) {
+    *message = "The export couldn't be written.";
+    return false;
+  }
+  size_t saves_added = 0, saves_failed = 0;
+  if (include_saves) {
+    const auto titles = TitleInfo(xuid);
+    for (const auto& save : xbox360::ListSaveGames(app_->emulator_->content_root(), xuid)) {
+      const auto it = titles.find(save.title_id);
+      std::vector<uint8_t> save_package;
+      if (xbox360::BuildSavePackage(app_->emulator_->content_root(), xuid, save, xuid,
+                                    it != titles.end() ? it->second.first : std::u16string(),
+                                    it != titles.end() ? it->second.second
+                                                       : std::vector<uint8_t>(),
+                                    key_used, &save_package, &error) &&
+          zip.Add(xbox360::ContentPath(xuid, save.title_id, xbox360::kSavedGameContentType,
+                                       save.file_name),
+                  save_package)) {
+        ++saves_added;
+      } else {
+        ++saves_failed;
+      }
+    }
+  }
+  if (!zip.Finish()) {
+    *message = "The export couldn't be written.";
+    return false;
+  }
+  *message = fmt::format("Exported {}", account->GetGamertagString());
+  if (include_saves) {
+    *message += fmt::format(" and {} saved game{}", saves_added, saves_added == 1 ? "" : "s");
+    if (saves_failed) {
+      *message += fmt::format(" ({} couldn't be)", saves_failed);
+    }
+  }
+  *message += ". " + SignatureNote(key_used);
+  if (!note.empty()) {
+    *message += " " + note;
+  }
+  return true;
+}
+
+bool EmulatorAppIOS::ProfileService::HasOriginalGamerPicture(uint64_t xuid) {
+  return manager() && xbox360::HasOriginalGamerPicture(ProfileFolder(xuid)) &&
+         xbox360::IsGamerPictureCustom(ProfileFolder(xuid));
+}
+
+bool EmulatorAppIOS::ProfileService::RestoreOriginalGamerPicture(uint64_t xuid) {
+  if (!manager()) {
+    return false;
+  }
+  const std::filesystem::path folder = ProfileFolder(xuid);
+  std::vector<uint8_t> picture, picture_small;
+  if (!xbox360::ReadOriginalGamerPicture(folder, &picture, &picture_small)) {
+    return false;
+  }
+  const bool ok = WithProfile(xuid, [&](kernel::xam::UserProfile& profile) {
+    profile.SetGamerPicture(picture, picture_small);
+  });
+  if (ok) {
+    xbox360::AfterGamerPictureRestored(folder);
+  }
+  return ok;
+}
+
+static ui::IOSSaveGame ToIOSSave(const xbox360::SaveGame& save) {
+  ui::IOSSaveGame out;
+  out.title_id = save.title_id;
+  out.file_name = save.file_name;
+  out.display_name = xe::to_utf8(save.display_name);
+  out.size = save.size;
+  out.modified = save.modified;
+  out.thumbnail = save.thumbnail;
+  return out;
+}
+
+// The save on disk that |save| names, with its display name as stored.
+static bool FindSave(const std::filesystem::path& content_root, uint64_t xuid,
+                     const ui::IOSSaveGame& save, xbox360::SaveGame* out) {
+  for (auto& found : xbox360::ListSaveGames(content_root, xuid)) {
+    if (found.title_id == save.title_id && found.file_name == save.file_name) {
+      *out = std::move(found);
+      return true;
+    }
+  }
+  return false;
+}
+
+std::vector<ui::IOSSaveGame> EmulatorAppIOS::ProfileService::ListSaves(uint64_t xuid) {
+  std::vector<ui::IOSSaveGame> saves;
+  if (!manager()) {
+    return saves;
+  }
+  const auto titles = TitleInfo(xuid);
+  for (const auto& save : xbox360::ListSaveGames(app_->emulator_->content_root(), xuid)) {
+    ui::IOSSaveGame out = ToIOSSave(save);
+    const auto it = titles.find(save.title_id);
+    if (it != titles.end() && !it->second.first.empty()) {
+      out.game_name = xe::to_utf8(it->second.first);
+    } else {
+      out.game_name = xe::to_utf8(save.title_name);
+    }
+    saves.push_back(std::move(out));
+  }
+  return saves;
+}
+
+std::vector<ui::IOSSavePackage> EmulatorAppIOS::ProfileService::InspectSavePackages(
+    const std::string& path, std::string* message) {
+  std::vector<ui::IOSSavePackage> packages;
+  std::error_code ec;
+  if (!save_import_folder_.empty()) {
+    std::filesystem::remove_all(save_import_folder_, ec);
+    save_import_folder_.clear();
+  }
+  std::filesystem::path root = xe::to_path(path);
+  const bool is_zip = [&]() {
+    std::ifstream file(root, std::ios::binary);
+    char magic[4] = {};
+    return file.read(magic, 4) && magic[0] == 'P' && magic[1] == 'K' && magic[2] == 3 &&
+           magic[3] == 4;
+  }();
+  // A copy of every file, so the picked one can go once this returns.
+  save_import_folder_ = std::filesystem::temp_directory_path(ec) /
+                        fmt::format("save-import-{:016X}", uint64_t(std::time(nullptr)));
+  std::filesystem::remove_all(save_import_folder_, ec);
+  std::filesystem::create_directories(save_import_folder_, ec);
+  if (is_zip) {
+    const std::vector<uint8_t> zip = xe::filesystem::ReadAllBytes(root);
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
+    if (zip.empty() ||
+        !ui::ios::ReadZipFiles(
+            zip, [](const std::string& name) { return !name.ends_with("/"); }, &files)) {
+      *message = "That zip couldn't be read.";
+      return packages;
+    }
+    for (const auto& [name, data] : files) {
+      if (name.find("..") != std::string::npos || name.starts_with("/") ||
+          name.starts_with("__MACOSX")) {
+        continue;
+      }
+      const std::filesystem::path out = save_import_folder_ / xe::to_path(name);
+      std::filesystem::create_directories(out.parent_path(), ec);
+      xe::filesystem::WriteAllBytes(out, data);
+    }
+  } else if (std::filesystem::is_directory(root, ec)) {
+    std::filesystem::copy(root, save_import_folder_ / root.filename(),
+                          std::filesystem::copy_options::recursive, ec);
+  } else {
+    std::filesystem::copy_file(root, save_import_folder_ / root.filename(), ec);
+  }
+
+  size_t profiles = 0, other = 0;
+  for (auto it = std::filesystem::recursive_directory_iterator(
+           save_import_folder_, std::filesystem::directory_options::skip_permission_denied, ec);
+       !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+    if (!it->is_regular_file(ec)) {
+      continue;
+    }
+    const std::vector<uint8_t> header = xbox360::ReadPackageHeader(it->path());
+    if (header.empty()) {
+      continue;
+    }
+    const uint32_t type = xbox360::PackageContentType(header);
+    if (type == xbox360::kSavedGameContentType) {
+      ui::IOSSavePackage package;
+      package.path = xe::path_to_utf8(it->path());
+      package.title_id = xbox360::PackageTitleId(header);
+      package.file_name = xe::path_to_utf8(it->path().filename());
+      package.display_name = xe::to_utf8(xbox360::PackageDisplayName(header));
+      if (package.display_name.empty()) {
+        package.display_name = package.file_name;
+      }
+      package.profile_id = xbox360::PackageProfileId(header);
+      packages.push_back(std::move(package));
+    } else if (type == xbox360::kProfileContentType) {
+      ++profiles;
+    } else {
+      ++other;
+    }
+  }
+  if (packages.empty()) {
+    *message = profiles ? "There are no saved games there, only a profile. Import it from "
+                          "Profiles > Import Profile."
+                        : "No Xbox 360 saved games were found there.";
+  } else if (profiles || other) {
+    *message = fmt::format("Left out: {}{}{}.", profiles ? fmt::format("{} profile{}", profiles,
+                                                                      profiles == 1 ? "" : "s")
+                                                         : "",
+                           profiles && other ? " and " : "",
+                           other ? fmt::format("{} other package{}", other, other == 1 ? "" : "s")
+                                 : "");
+  }
+  return packages;
+}
+
+bool EmulatorAppIOS::ProfileService::ImportSavePackages(
+    const std::vector<ui::IOSSavePackage>& packages, uint64_t xuid, bool replace_existing,
+    std::string* message) {
+  auto* profiles = manager();
+  if (!profiles || !profiles->GetAccount(xuid)) {
+    *message = "That profile wasn't found.";
+    return false;
+  }
+  Emulator* emulator = app_->emulator_.get();
+  const std::filesystem::path& content_root = emulator->content_root();
+  const bool game_running = app_->emulator_thread_running_.load(std::memory_order_acquire) &&
+                            emulator->is_title_open();
+  const uint32_t running_title = game_running ? emulator->kernel_state()->title_id() : 0;
+  size_t imported = 0, skipped = 0, failed = 0, busy = 0;
+  std::error_code ec;
+  for (const auto& package : packages) {
+    if (game_running && package.title_id == running_title) {
+      ++busy;
+      continue;
+    }
+    const std::filesystem::path folder =
+        xbox360::SaveGameFolder(content_root, xuid, package.title_id, package.file_name);
+    if (std::filesystem::exists(folder, ec)) {
+      if (!replace_existing) {
+        ++skipped;
+        continue;
+      }
+      xbox360::SaveGame existing;
+      existing.title_id = package.title_id;
+      existing.file_name = package.file_name;
+      xbox360::DeleteSaveGame(content_root, xuid, existing);
+    }
+    const std::filesystem::path path = xe::to_path(package.path);
+    Emulator::ContentInstallEntry entry{path};
+    if (XFAILED(emulator->ProcessContentPackageHeader(path, entry)) ||
+        entry.installation_state_ == Emulator::InstallState::failed) {
+      ++failed;
+      continue;
+    }
+    // Into the chosen profile, whichever profile the console saved it for.
+    entry.data_installation_path_ =
+        fmt::format("{:016X}/{:08X}/{:08X}/{}", xuid, package.title_id,
+                    xbox360::kSavedGameContentType, package.file_name);
+    entry.header_installation_path_ =
+        fmt::format("{:016X}/{:08X}/Headers/{:08X}/{}", xuid, package.title_id,
+                    xbox360::kSavedGameContentType, package.file_name);
+    if (XFAILED(emulator->InstallContentPackage(path, entry)) ||
+        entry.installation_state_ != Emulator::InstallState::installed) {
+      ++failed;
+      continue;
+    }
+    xbox360::KeepOriginalSaveHeader(content_root, xuid, package.title_id, package.file_name,
+                                    xbox360::ReadPackageHeader(path));
+    ++imported;
+  }
+  if (!save_import_folder_.empty()) {
+    std::filesystem::remove_all(save_import_folder_, ec);
+    save_import_folder_.clear();
+  }
+  *message = fmt::format("Imported {} saved game{}", imported, imported == 1 ? "" : "s");
+  if (skipped) {
+    *message += fmt::format(", kept {} already there", skipped);
+  }
+  if (busy) {
+    *message += fmt::format(", left {} for the game that's running (quit it first)", busy);
+  }
+  if (failed) {
+    *message += fmt::format(", {} couldn't be read", failed);
+  }
+  *message += ".";
+  return imported != 0;
+}
+
+bool EmulatorAppIOS::ProfileService::ExportSaves(uint64_t xuid,
+                                                 const std::vector<ui::IOSSaveGame>& saves,
+                                                 uint64_t sign_as, bool sign,
+                                                 const std::string& zip_path,
+                                                 std::string* message) {
+  auto* profiles = manager();
+  if (!profiles || !profiles->GetAccount(sign_as)) {
+    *message = "That profile wasn't found.";
+    return false;
+  }
+  kernel::xam::stfs::ConsoleKey key;
+  if (sign && !LoadKey(&key)) {
+    *message = "No console key is installed.";
+    return false;
+  }
+  const kernel::xam::stfs::ConsoleKey* key_used = sign ? &key : nullptr;
+  const std::filesystem::path& content_root = app_->emulator_->content_root();
+  const auto titles = TitleInfo(xuid);
+  xbox360::ZipWriter zip(xe::to_path(zip_path));
+  size_t added = 0, failed = 0;
+  std::string error;
+  for (const auto& wanted : saves) {
+    xbox360::SaveGame save;
+    std::vector<uint8_t> package;
+    const auto it = titles.find(wanted.title_id);
+    if (FindSave(content_root, xuid, wanted, &save) &&
+        xbox360::BuildSavePackage(
+            content_root, xuid, save, sign_as,
+            it != titles.end() ? it->second.first : xe::to_utf16(wanted.game_name),
+            it != titles.end() ? it->second.second : std::vector<uint8_t>(), key_used, &package,
+            &error) &&
+        zip.Add(xbox360::ContentPath(sign_as, save.title_id, xbox360::kSavedGameContentType,
+                                     save.file_name),
+                package)) {
+      ++added;
+    } else {
+      ++failed;
+    }
+  }
+  if (!zip.Finish() || !added) {
+    *message = error.empty() ? "The saves couldn't be exported." : error;
+    return false;
+  }
+  *message = fmt::format("Exported {} saved game{} for {}", added, added == 1 ? "" : "s",
+                         profiles->GetAccount(sign_as)->GetGamertagString());
+  if (failed) {
+    *message += fmt::format(" ({} couldn't be)", failed);
+  }
+  *message += ". " + SignatureNote(key_used);
+  return true;
+}
+
+bool EmulatorAppIOS::ProfileService::CopySave(uint64_t from_xuid, const ui::IOSSaveGame& save,
+                                              uint64_t to_xuid, bool move,
+                                              std::string* message) {
+  auto* profiles = manager();
+  if (!profiles || !profiles->GetAccount(to_xuid)) {
+    *message = "That profile wasn't found.";
+    return false;
+  }
+  xbox360::SaveGame found;
+  if (!FindSave(app_->emulator_->content_root(), from_xuid, save, &found)) {
+    *message = "The save wasn't found.";
+    return false;
+  }
+  if (!xbox360::CopySaveGame(app_->emulator_->content_root(), from_xuid, found, to_xuid, move,
+                             message)) {
+    return false;
+  }
+  *message = fmt::format("{} to {}.", move ? "Moved" : "Copied",
+                         profiles->GetAccount(to_xuid)->GetGamertagString());
+  return true;
+}
+
+bool EmulatorAppIOS::ProfileService::DeleteSave(uint64_t xuid, const ui::IOSSaveGame& save) {
+  if (!manager()) {
+    return false;
+  }
+  xbox360::SaveGame found;
+  return FindSave(app_->emulator_->content_root(), xuid, save, &found) &&
+         xbox360::DeleteSaveGame(app_->emulator_->content_root(), xuid, found);
+}
+
+std::string EmulatorAppIOS::ProfileService::ConsoleKeyDescription() {
+  kernel::xam::stfs::ConsoleKey key;
+  return LoadKey(&key) ? xbox360::DescribeConsoleKey(key) : std::string();
+}
+
+ui::IOSConsoleKeyResult EmulatorAppIOS::ProfileService::InstallConsoleKey(
+    const std::string& path, const std::string& cpu_key, std::string* message) {
+  const std::vector<uint8_t> keyvault = xe::filesystem::ReadAllBytes(xe::to_path(path));
+  kernel::xam::stfs::ConsoleKey key;
+  std::vector<uint8_t> decrypted;
+  switch (xbox360::ReadConsoleKey(keyvault, cpu_key, &key, &decrypted)) {
+    case xbox360::ConsoleKeyResult::kOk:
+      break;
+    case xbox360::ConsoleKeyResult::kNeedsCpuKey:
+      *message = cpu_key.empty()
+                     ? "That keyvault is encrypted. Type the console's CPU key to read it."
+                     : "That CPU key doesn't open this keyvault. Check its 32 digits.";
+      return ui::IOSConsoleKeyResult::kNeedsCpuKey;
+    case xbox360::ConsoleKeyResult::kFailed:
+      *message = cpu_key.empty() ? "That file isn't a console keyvault (KV.bin)."
+                                 : "That CPU key doesn't open this keyvault.";
+      return ui::IOSConsoleKeyResult::kFailed;
+  }
+  const std::filesystem::path target = ConsoleKeyPath();
+  std::error_code ec;
+  std::filesystem::create_directories(target.parent_path(), ec);
+  if (!xe::filesystem::WriteAllBytes(target, decrypted)) {
+    *message = "The key couldn't be saved.";
+    return ui::IOSConsoleKeyResult::kFailed;
+  }
+  // Kept out of device backups.
+  NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:target.c_str()]];
+  [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+  *message = "Exports are now signed with " + xbox360::DescribeConsoleKey(key) + ".";
+  return ui::IOSConsoleKeyResult::kInstalled;
+}
+
+bool EmulatorAppIOS::ProfileService::RemoveConsoleKey() {
+  std::error_code ec;
+  std::filesystem::remove(ConsoleKeyPath(), ec);
+  return !ec;
 }
 
 bool EmulatorAppIOS::EnsureProfileServicesReady() {

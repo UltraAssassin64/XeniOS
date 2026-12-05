@@ -104,6 +104,28 @@ class IOSPatchService {
   virtual std::string DatabaseDescription() = 0;
 };
 
+// A saved game in the content folder.
+struct IOSSaveGame {
+  uint32_t title_id = 0;
+  std::string game_name;  // From the profile's games, else empty.
+  std::string file_name;  // The package's name, as the game knows it.
+  std::string display_name;
+  uint64_t size = 0;
+  int64_t modified = 0;  // Unix time.
+  std::vector<uint8_t> thumbnail;  // PNG, may be empty.
+};
+
+// A saved game found in a package to import.
+struct IOSSavePackage {
+  std::string path;
+  uint32_t title_id = 0;
+  std::string file_name;
+  std::string display_name;
+  uint64_t profile_id = 0;  // The profile the console saved it for.
+};
+
+enum class IOSConsoleKeyResult { kInstalled, kNeedsCpuKey, kFailed };
+
 // What the app's profile screens do to profiles, carried out on the kernel's
 // ProfileManager. Called on the UI thread.
 class IOSProfileService {
@@ -134,6 +156,41 @@ class IOSProfileService {
   virtual bool Export(uint64_t xuid, const std::string& path, std::string* message) = 0;
   // A .xeniosprofile, or a profile package copied from an Xbox 360.
   virtual bool Import(const std::string& path, std::string* message) = 0;
+
+  // ---- Xbox 360 transfer (xbox360_transfer.h).
+  // A zip of a USB drive's Content folder with the profile as a console
+  // package (and its saved games when |include_saves|), signed with the
+  // console key when |sign| and one is installed.
+  virtual bool ExportForXbox360(uint64_t xuid, bool include_saves, bool sign,
+                                const std::string& zip_path, std::string* message) = 0;
+  // The gamer picture the profile came with from a console, kept when XeniOS
+  // changed it.
+  virtual bool HasOriginalGamerPicture(uint64_t xuid) = 0;
+  virtual bool RestoreOriginalGamerPicture(uint64_t xuid) = 0;
+  // Grouped by game, newest first in each.
+  virtual std::vector<IOSSaveGame> ListSaves(uint64_t xuid) = 0;
+  // The saved games in a package, a folder or a zip (a USB drive's Content
+  // folder, say). |message| says what else was found.
+  virtual std::vector<IOSSavePackage> InspectSavePackages(const std::string& path,
+                                                          std::string* message) = 0;
+  // Into |xuid|'s content; a save already there is replaced when
+  // |replace_existing|, else skipped.
+  virtual bool ImportSavePackages(const std::vector<IOSSavePackage>& packages, uint64_t xuid,
+                                  bool replace_existing, std::string* message) = 0;
+  // Each save as a console package for |sign_as|, in a zip of a USB drive's
+  // Content folder.
+  virtual bool ExportSaves(uint64_t xuid, const std::vector<IOSSaveGame>& saves, uint64_t sign_as,
+                           bool sign, const std::string& zip_path, std::string* message) = 0;
+  virtual bool CopySave(uint64_t from_xuid, const IOSSaveGame& save, uint64_t to_xuid, bool move,
+                        std::string* message) = 0;
+  virtual bool DeleteSave(uint64_t xuid, const IOSSaveGame& save) = 0;
+  // The installed console key ("Retail console 0123456789"), empty for none.
+  virtual std::string ConsoleKeyDescription() = 0;
+  // A KV.bin from the user's console; an encrypted one needs the CPU key.
+  virtual IOSConsoleKeyResult InstallConsoleKey(const std::string& path,
+                                                const std::string& cpu_key,
+                                                std::string* message) = 0;
+  virtual bool RemoveConsoleKey() = 0;
 };
 
 // A storage device offered by a game's device selector.

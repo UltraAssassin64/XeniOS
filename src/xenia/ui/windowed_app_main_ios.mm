@@ -65,6 +65,7 @@
 #include "xenia/ui/console_library_ios.h"
 #include "xenia/ui/console_screens_ios.h"
 #import "xenia/ui/media_editor_ios.h"
+#import "xenia/ui/xbox360_transfer_ios.h"
 #include "xenia/ui/ui_assets_ios.h"
 #include "xenia/ui/ui_assets_page_ios.h"
 #include "xenia/ui/boot_video_ios.h"
@@ -6216,6 +6217,15 @@ static XEHeroGlowPalette xe_extract_hero_glow_palette(UIImage* image) {
   xe::ui::IOSWindowedAppContext* app_context_;
   IOSProfileStatusHandler on_status_;
   std::vector<xe::ui::IOSProfileSummary> profiles_;
+  // Export for Xbox 360, Saved Games and the console key.
+  XeniaXbox360Transfer* transfer_;
+}
+
+- (XeniaXbox360Transfer*)transfer {
+  if (!transfer_) {
+    transfer_ = [[XeniaXbox360Transfer alloc] initWithAppContext:app_context_ presenter:self];
+  }
+  return transfer_;
 }
 
 - (instancetype)initWithAppContext:(xe::ui::IOSWindowedAppContext*)app_context
@@ -6271,7 +6281,7 @@ static XEHeroGlowPalette xe_extract_hero_glow_palette(UIImage* image) {
 - (NSInteger)tableView:(UITableView* __unused)tableView
  numberOfRowsInSection:(NSInteger)section {
   if (section == 0) {
-    return 1;
+    return 2;
   }
   return static_cast<NSInteger>(profiles_.size());
 }
@@ -6287,9 +6297,9 @@ titleForHeaderInSection:(NSInteger)section {
 - (NSString*)tableView:(UITableView* __unused)tableView
 titleForFooterInSection:(NSInteger)section {
   if (section == 0) {
-    return @"Create and sign in profiles used by Xbox Live emulation. Swipe a profile to "
+    return @"Create and sign in profiles used by Xbox Live emulation. Swipe a profile left to "
            @"turn its Xbox Live on or off (offline: nothing connects to a server) or to sign "
-           @"it out.";
+           @"it out, or right for its saved games and to export it for an Xbox 360.";
   }
   if (profiles_.empty()) {
     return @"No profiles created yet.";
@@ -6312,6 +6322,17 @@ titleForFooterInSection:(NSInteger)section {
   cell.accessoryView = nil;
   cell.selectionStyle = UITableViewCellSelectionStyleDefault;
 
+  if (indexPath.section == 0 && indexPath.row == 1) {
+    xe::ui::IOSProfileService* service = app_context_ ? app_context_->profile_service() : nullptr;
+    const std::string key = service ? service->ConsoleKeyDescription() : std::string();
+    cell.textLabel.text = @"Xbox 360 Console Key";
+    cell.textLabel.textColor = self.view.tintColor;
+    cell.detailTextLabel.text =
+        key.empty() ? @"None: exports for an Xbox 360 go unsigned." : ToNSString(key);
+    cell.detailTextLabel.textColor = [XeniaTheme textSecondary];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+  }
   if (indexPath.section == 0) {
     cell.textLabel.text = @"Create Profile";
     cell.textLabel.textColor = self.view.tintColor;
@@ -6401,6 +6422,10 @@ titleForFooterInSection:(NSInteger)section {
     return;
   }
 
+  if (indexPath.section == 0 && indexPath.row == 1) {
+    [[self transfer] openNativeConsoleKey];
+    return;
+  }
   if (indexPath.section == 0) {
     [self presentCreateProfileAlert];
     return;
@@ -6419,6 +6444,47 @@ titleForFooterInSection:(NSInteger)section {
   } else if (on_status_) {
     on_status_(@"Failed to sign in profile.");
   }
+}
+
+// Swipe right: Saved Games and Export for Xbox 360.
+- (UISwipeActionsConfiguration*)tableView:(UITableView* __unused)tableView
+    leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath*)indexPath {
+  if (!app_context_ || indexPath.section != 1 || indexPath.row < 0 ||
+      indexPath.row >= static_cast<NSInteger>(profiles_.size())) {
+    return nil;
+  }
+  const uint64_t xuid = profiles_[indexPath.row].xuid;
+  UIContextualAction* saves = [UIContextualAction
+      contextualActionWithStyle:UIContextualActionStyleNormal
+                          title:@"Saves"
+                        handler:^(UIContextualAction* __unused action,
+                                  UIView* __unused source_view, void (^completion)(BOOL)) {
+                          UIViewController* list = [[self transfer] nativeSavesControllerForXUID:xuid];
+                          if (self.navigationController) {
+                            [self.navigationController pushViewController:list animated:YES];
+                          } else {
+                            [self presentViewController:[[[UINavigationController alloc]
+                                                            initWithRootViewController:list]
+                                                            autorelease]
+                                               animated:YES
+                                             completion:nil];
+                          }
+                          completion(YES);
+                        }];
+  saves.backgroundColor = [UIColor systemBlueColor];
+  UIContextualAction* xbox = [UIContextualAction
+      contextualActionWithStyle:UIContextualActionStyleNormal
+                          title:@"Xbox 360"
+                        handler:^(UIContextualAction* __unused action,
+                                  UIView* __unused source_view, void (^completion)(BOOL)) {
+                          [[self transfer] exportProfileForXbox360:xuid];
+                          completion(YES);
+                        }];
+  xbox.backgroundColor = [UIColor systemGreenColor];
+  UISwipeActionsConfiguration* configuration =
+      [UISwipeActionsConfiguration configurationWithActions:@[ saves, xbox ]];
+  configuration.performsFirstActionWithFullSwipe = NO;
+  return configuration;
 }
 
 // Swipe: Xbox Live on or off, and Sign Out.
@@ -12043,6 +12109,8 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
 @end
 
 @implementation XeniaViewController {
+  // Export for Xbox 360, Saved Games and the console key (Console theme).
+  XeniaXbox360Transfer* xbox360_transfer_;
   // The boot animation is playing (controller navigation waits), or ended
   // with a skip button still held.
   BOOL boot_video_active_;
@@ -15294,6 +15362,38 @@ static NSString* XeniaByteCountString(uint64_t bytes) {
   return self.appContext ? self.appContext->profile_service() : nullptr;
 }
 
+// The Xbox 360 transfer screens on the Console theme's screen and prompts.
+- (XeniaXbox360Transfer*)xbox360Transfer {
+  if (!xbox360_transfer_) {
+    xbox360_transfer_ = [[XeniaXbox360Transfer alloc] initWithAppContext:self.appContext
+                                                               presenter:self];
+    xbox360_transfer_.messageBox = ^(NSString* title, NSString* text, NSArray<NSString*>* buttons,
+                                     uint32_t default_button, uint32_t icon,
+                                     void (^completion)(uint32_t selected)) {
+      [self presentConsoleMessageBoxWithTitle:title
+                                         text:text
+                                      buttons:buttons
+                                defaultButton:default_button
+                                         icon:icon
+                                   completion:completion];
+    };
+    xbox360_transfer_.keyboard = ^(NSString* title, NSString* description,
+                                   NSString* default_text, NSUInteger max_length,
+                                   void (^completion)(BOOL cancelled, NSString* text)) {
+      [self presentConsoleKeyboardWithTitle:title
+                                description:description
+                                defaultText:default_text
+                                  maxLength:max_length
+                                 completion:completion];
+    };
+    xbox360_transfer_.onProfilesChanged = ^{
+      [self refreshSignedInProfileUI];
+    };
+  }
+  xbox360_transfer_.consoleScreen = [self consoleScreenView];
+  return xbox360_transfer_;
+}
+
 // The running game's title ID; 0 in the library or when it isn't known.
 - (uint32_t)runningTitleID {
   return self.gameRunning ? self.touchPadView.layoutTitleID : 0;
@@ -15449,6 +15549,7 @@ static XeniaConsolePage* XeniaActionPage(NSArray<XeniaConsoleRow*>* rows,
     import.initials = @"↓";
     import.tileRGB = 0x3A3F47;
     [rows addObject:import];
+    [rows addObject:[[self xbox360Transfer] consoleKeyRow]];
   }
 
   XeniaConsolePage* page = [[[XeniaConsolePage alloc] init] autorelease];
@@ -15471,8 +15572,10 @@ static XeniaConsolePage* XeniaActionPage(NSArray<XeniaConsoleRow*>* rows,
       }
     } else if (index == profile_count) {
       [self consoleCreateProfile];
-    } else {
+    } else if (index == profile_count + 1) {
       [self consoleImportProfile];
+    } else {
+      [console_screen_view_ pushPage:[[self xbox360Transfer] consoleKeyPage]];
     }
   };
   page.onX = ^(NSInteger index) {
@@ -15613,6 +15716,17 @@ static XeniaConsolePage* XeniaActionPage(NSArray<XeniaConsoleRow*>* rows,
       ^{
         [console_screen_view_ pushPage:[self consoleGamesPageForXUID:xuid]];
       });
+  const size_t save_count = service->ListSaves(xuid).size();
+  add([XeniaConsoleRow
+          rowWithTitle:@"Saved Games"
+              subtitle:save_count ? [NSString stringWithFormat:@"%zu saved game%@: import, export "
+                                                               @"for an Xbox 360, copy or move",
+                                                               save_count,
+                                                               save_count == 1 ? @"" : @"s"]
+                                  : @"Import saves from an Xbox 360"],
+      ^{
+        [console_screen_view_ pushPage:[[self xbox360Transfer] consoleSavesPageForXUID:xuid]];
+      });
   XeniaConsoleRow* live = [XeniaConsoleRow
       rowWithTitle:@"Xbox Live"
           subtitle:@"Games see a Live profile. Offline: nothing connects to a server."];
@@ -15668,6 +15782,13 @@ static XeniaConsolePage* XeniaActionPage(NSArray<XeniaConsoleRow*>* rows,
       ^{
         [console_screen_view_ pushPage:[self consolePicturePageForXUID:xuid]];
       });
+  if (service->HasOriginalGamerPicture(xuid)) {
+    add([XeniaConsoleRow rowWithTitle:@"Restore Original Gamer Picture"
+                             subtitle:@"The one it came with from the Xbox 360"],
+        ^{
+          [[self xbox360Transfer] restoreOriginalGamerPicture:xuid];
+        });
+  }
   add([XeniaConsoleRow rowWithTitle:@"Achievement Manager"
                            subtitle:@"Debugging tool: unlock, lock or remove; changes gamerscore"],
       ^{
@@ -15677,6 +15798,11 @@ static XeniaConsolePage* XeniaActionPage(NSArray<XeniaConsoleRow*>* rows,
                            subtitle:@"A .xeniosprofile, to keep or use on another device"],
       ^{
         [self consoleExportProfile:xuid gamertag:gamertag];
+      });
+  add([XeniaConsoleRow rowWithTitle:@"Export for Xbox 360"
+                           subtitle:@"As a console keeps it, with its saves if you like"],
+      ^{
+        [[self xbox360Transfer] exportProfileForXbox360:xuid];
       });
   XeniaConsoleRow* remove = [XeniaConsoleRow rowWithTitle:@"Delete Profile"
                                                  subtitle:@"Its saves and achievements too"];
