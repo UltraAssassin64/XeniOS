@@ -3719,3 +3719,171 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `draw_pass_clear_pipelines_`; MSL `transfer_clear_color_float_ps_1`..`_3`,
   `TransferClearColorOut1`..`3`; MetalCommandProcessor
   `strip_merge_swaps_since_merge_`.
+- Build 1 overhaul (December 2026, profiles, achievements, patches, offline
+  Live and the Console theme). Copied from upstream with their names:
+  `profile_package.{h,cc}`, `patch_db`, `patcher`, `patch_file_editor`
+  (without `strip_pii`), `ReadAllBytes`, `WriteAllBytes`, `ReadAllText`,
+  `kFileWriteAttributes`, `to_utf8_lossy`, `GetOnlineXUID`, `GetLogonXUID`,
+  `X_USER_INFO_FLAG_LIVE_ENABLED`, `X_USER_XUID_OFFLINE`, `X_USER_XUID_ONLINE`,
+  `AnyUserSignedInToLive`, `GenerateOnlineXuid`, `SetLiveDefaults`. Own names:
+  cvar `ios_app_theme`; `SetBundledPatchDirectories`, `GetTitleGpd`,
+  `SetGamerPicture`, `UpdateAccount`, `WriteAccount`; `IOSProfileService`,
+  `IOSPatchService`, `IOSPlayedGame`, `IOSAchievement`, `IOSPatchFile`,
+  `profile_service`, `patch_service` and their setters, the
+  `IOSProfileSummary` fields `live_enabled`, `gamerscore`, `games_played`,
+  `picture`; `EmulatorAppIOS::ProfileService` (`WithProfile`, `manager`) and
+  `PatchService` (`UseDirectories`, `local_dir`, `database_dir`,
+  `builtin_dir`); `ReadZipFiles`; console_style_ios.h (`PromptPalette`,
+  `PaletteFor`, `kAccent`, `kAccentText`, `kAccentMuted`, `MakeLabel`,
+  `MakeGlyph`, `TextHeight`, `TextWidth`, `RoundedFont`); `XeniaConsoleRow`,
+  `XeniaConsoleCard`, `XeniaConsolePage` (`reload` and the rest),
+  `XeniaConsoleScreenView` (`reloadTopPage`, `swapInReloadedTop`),
+  `XeniaAchievementToastView`; in windowed_app_main_ios.mm
+  `XeniaConsoleThemeOn`, `XeniaPromptThemeSetting`, `XeniaPlayPromptSound`,
+  `XeniaImageFromBytes`, `XeniaFiletimeDateString`, `XeniaSquarePNG`,
+  `XeniaPickerRelay`, `XeniaActionPage`, `console_screen_view_`,
+  `picker_relay_`, and the `consoleScreenView`, `openConsoleProfiles`,
+  `consoleProfilesPageInGuide`, `consoleManagerPageForXUID`,
+  `consolePicturePageForXUID`, `consoleGamesPageForXUID`,
+  `consoleAchievementsPageForXUID`, `consolePatchesPageForTitleID`,
+  `consoleUpdatePatchDatabase`, `openConsoleGuide`, `consoleGuidePageForTab`
+  family of methods.
+- Build 1, second pass (owner's requests, 2026-12-02): own names
+  console_library_ios.{h,mm} (`XeniaConsoleLibraryGame`,
+  `XeniaConsoleLibraryView`, `XeniaConsoleLibraryLayout`, `MakeCover`,
+  `layoutCards`, `buildShelf`, `updateShelf`), `console_library_view_`,
+  `kXeniaConsoleLibraryLayoutKey`, `syncConsoleLibrary`,
+  `consoleLibraryActive`, `refreshConsoleLibrary`,
+  `refreshConsoleLibraryProfile`, `openConsoleGameOptionsForIndex`; the
+  Achievement Manager's `UserProfile::SetAchievementUnlocked`,
+  `UserProfile::RemoveTitle`, `AdjustSetting`,
+  `IOSProfileService::SetAchievementUnlocked`, `RemoveGame`,
+  `openConsoleAchievementManagerForXUID`, `consoleManagerGamesPageForXUID`,
+  `consoleManagerAchievementsPageForXUID`; profile import's
+  `ImportStfsProfile`, `ImportProfileFolder`, `ReadStfsProfileXuid`,
+  `InstallProfilePackage`.
+- Build 1, third pass (owner's requests, 2026-12-02): own names cvars
+  `ios_library_layout` (replaces `kXeniaConsoleLibraryLayoutKey`),
+  `ios_launch_animation`, `ios_game_art_delay_ms`, `ios_library_background`,
+  `ios_library_background_dim`; `XeniaGameLaunchCurtain`
+  (`fadeToBlackWithCompletion`, `revealArt`, `liftAfter`),
+  `XeniaConsoleLibraryView` additions (`backgroundProvider`, `backgroundDim`,
+  `vertical`, `setCover:art:forGameAtIndex:`, `reloadBackground`,
+  `playEntrance`, `pressFocusedGameWithCompletion`, `FillCover`, `MakePill`,
+  `WrapByWord`, `CaseRGB`), `XeniaConsoleLibraryGame` (`art`, `compatText`,
+  `compatColor`); `XeniaConsoleScreenView` (`stageContent`, `isChrome`,
+  `header_height_`, `pending_tab_step_`, `kTransitionTabNext/Prev`);
+  backgrounds (`XeniaBackgroundSlot`, `XeniaBackgroundPath`,
+  `XeniaInstallBackground`, `XeniaRemoveBackgrounds`,
+  `XeniaBackgroundSlotsFor`, `XeniaLoadBackground`,
+  `g_xenia_background_generation`, `XeniaUIDirectory`); settings
+  (`IOSConfigSection::page`, `IOSConfigItem::slider*`, `action_arg`,
+  `AddSliderSetting`, `SliderValueText`, `kOpenUIPage`, `kChooseBackground`,
+  `kRemoveBackgrounds`, `initWithPage`, `sectionsForPage`,
+  `leaveSettingsPage`, `sliderChanged`, `chooseBackgroundForSlot`,
+  `installBackgroundFrom`); `consoleLaunchGameAtIndex`,
+  `putConsoleLibraryCover`, `XeniaLibraryLayoutSetting`. UI sounds moved from
+  Documents/ui_sounds to Documents/ui/sounds (moved on first use).
+- Build 1, fourth pass (owner's review, 2026-12-03): own names
+  `styleGrid`, `focusedArtFrameInView`, `entrance_pending_`,
+  `entrance_started_`; `XeniaGameLaunchCurtain` (`fadeToBlackOver`,
+  `revealArt:title:from:baseRGB:completion:`, `restingArtFrame`,
+  `settleArt`, `layoutLoading`, `upright`); `console_exit_curtain_`,
+  `console_exit_black_`, `console_exit_reveal_`, `beginConsoleExitCurtain`,
+  `liftConsoleExitCurtain`, `revealFromConsoleExitCurtain`.
+- Developer mode and touch debug buttons (owner's request, 2026-12-03): own
+  names cvar `ios_developer_mode` (auto/on/off); Info.plist key
+  `XeniaDeveloperBuild` (added by the CI workflow); `xe::IsDeveloperMode`,
+  `xe::SetDeveloperMode`, `xe::developer_mode_enabled`
+  (`xenia/base/developer_mode.h`); `XeniaIsDeveloperBuild`,
+  `XeniaRefreshDeveloperMode`, `IsDeveloperOnlySetting`; capture requests
+  `metal_frame_detail_request`, `metal_gpu_trace_request`,
+  `RequestFrameDetailLog`, `RequestGpuTrace`
+  (`xenia/gpu/metal/metal_capture_requests.h`), `gpu_trace_start_frames`;
+  `xe::hid::touch::SetTouchExtraButtons`, `CombinedTouchState`,
+  `touch_extra_buttons_`, `touch_extra_left_trigger_`,
+  `touch_extra_right_trigger_`; test achievement
+  (`kTestAchievement`, `xe_log_achievement_sound_state`,
+  `xe_show_test_achievement`, `xe_prompt_test_achievement`, NSUserDefaults
+  `XeniaTestAchievementName`, `XeniaTestAchievementGamerscore`); debug
+  buttons (`XeniaDebugButtonsView`, `XeniaDebugXInputButton`,
+  `kXeniaDebugXInputButtons`, `XeniaDebugXInputButtonNamed`,
+  `XeniaDebugButtonTitle`, `XeniaDebugFramesText`, `XeniaDebugButtonIsXInput`,
+  `XeniaDebugButtonsEnabled`, `XeniaDebugFrameChoices`, NSUserDefaults
+  `XeniaDebugButtons`, `XeniaDebugButtonsEnabled`; VC `debugButtonsView`,
+  `touch_editor_debug_button_`, `touchEditorDebugTapped`, `anchorSheet`,
+  `setDebugButtonAtIndex`, `presentFramesSheetTitled`,
+  `editDebugButtonAtIndex`, `chooseXInputForDebugButton`,
+  `chooseMacroForDebugButton`, `fireDebugButton`, `debugButtonAtIndex:held:`).
+- Built-in backgrounds (owner's request, 2026-12-03): assets
+  `assets/ui_backgrounds/bg_cards.jpg` (NXE style) and `bg_shelf.jpg` (Metro
+  remake), both by AutisticDirtVeggie, copied into the bundle's
+  `ui_backgrounds/`; `XeniaBackgroundPath(slot, bundled)`;
+  `creditsFooterView` (UI & Theme page credit); `ios_library_background`
+  default now `layout`.
+- Media editor, game names and art, animated pictures and backgrounds
+  (owner's request, 2026-12-03): `xenia/ui/media_editor_ios.{h,mm}`
+  (`XeniaCropTarget`, `XeniaMediaEditorViewController` with `trimStart`,
+  `trimEnd`, `maxDuration`, `offersFit`, `message`, `completion`;
+  `XeniaDefaultCrop`, `XeniaCropImage`, `XeniaImageFromData`,
+  `XeniaDataIsAnimatedGIF`, `XeniaVideoFrame`, `XeniaVideoDuration`,
+  `XeniaMakeAnimatedGIF`, `XeniaStringFromCrop`, `XeniaCropFromString`);
+  library `artCropVertical`, `artCropWide`, `shelfArtAspectVertical:`,
+  `backgroundVideoProvider`, `backgroundPaused`, `video_view_`,
+  `video_layer_`, `video_player_`, `video_looper_`, `showBackgroundVideo`,
+  `layoutBackgroundVideo`, `stopBackgroundVideo`, `updateBackgroundPlayback`;
+  `XeniaGameKey`, `XeniaGameNameOverride`, `XeniaSetGameNameOverride`,
+  `XeniaGameArtCrop`, `XeniaSetGameArtCrops` (NSUserDefaults `XeniaGameNames`,
+  `XeniaGameArtCrops`); `renameConsoleGameWithKey:name:renamed:`,
+  `frameShelfArtForTitleID:name:`; `XeniaLoadPickedMedia`,
+  `XeniaAnimatedGamerPicturePath` (`XeniOS_gamer_picture.gif`),
+  `XeniaGamerPicture`, `XeniaPickerRelay.onMedia`,
+  `editGamerPictureForXUID:image:gif:video:`; backgrounds
+  `XeniaIsVideoBackground`, `XeniaBackgroundCropKey`, `XeniaBackgroundTrimKey`,
+  `XeniaBackgroundCrop`, `XeniaBackgroundTrim`, `XeniaClearBackgroundFraming`,
+  `XeniaLoadFramedBackground`, `XeniaResolveBackground`,
+  `frameBackgroundForSlot:source:` (replaces `installBackgroundFrom`),
+  NSUserDefaults `XeniaBackgroundCrop.<slot>`, `XeniaBackgroundTrim.<slot>`.
+- ui folders, ui.toml and packs (owner's request, 2026-12-03): own names
+  `xenia/ui/ui_assets_ios.{h,mm}` (`UIAssetFolder`, `IsBackgroundFolder`,
+  `UIAssetFolderKey`, `UIAssetFolderPathName`, `UIAssetFolderTitle`,
+  `UIDirectory`, `UIAssetFolderPath`, `UIAsset`, `ListUIAssets`,
+  `SelectedUIAssets`, `SetSelectedUIAssets`, `ImportUIAsset`, `DeleteUIAsset`,
+  `UIAssetFileFits`, `IsUIVideoFile`, `DescribeUIAssets`, `UIAssetFraming`,
+  `GetUIAssetFraming`, `SetUIAssetFraming`, `UIBackgroundMode`,
+  `SetUIBackgroundMode`, `UISlideshow`, `GetUISlideshow`, `SetUISlideshow`,
+  `UISoundsShuffle`, `SetUISoundsShuffle`, `UIAssetsGeneration`,
+  `ReloadUIAssets`, `ExportUIPack`, `ImportUIPack`, `ListUIPacks`,
+  `DescribeUIPack`, `ApplyUIPack`, `DeleteUIPack`);
+  `xenia/ui/ui_assets_page_ios.{h,mm}` (`XeniaUIAssetFolderViewController`,
+  `XeniaUIPacksViewController`); `UISoundFolder`, `PlayAchievementSound`;
+  cvars `ios_background_slideshow_seconds`, `ios_background_slideshow_order`,
+  `ios_background_crossfade_ms`, `ios_background_video_loop`,
+  `ios_ui_sounds_order`; `kOpenUIPacks`; `XeniaBackgroundFoldersFor`,
+  `XeniaBackgroundPositions`, `g_xenia_background_step`,
+  `XeniaCurrentBackground`, `XeniaAdvanceBackgrounds`, `XeniaFramingCrop`,
+  `XeniaSyncUIAssetSettings`, `XeniaMoveAchievementSound`,
+  `XeniaPrepareUIAssets`; VC `refreshAssetRows`, `openAssetFolder`,
+  `reloadSectionsAfterPack`, `background_timer_`, `consoleBackgroundKey`,
+  `scheduleBackgroundSlideshow`, `backgroundSlideshowTick`; library
+  `backgroundBoomerang`, `reloadBackgroundWithCrossfade:`,
+  `video_boomerang_`, `video_direction_`, `backgroundVideoReachedEnd:`.
+  Files `ui/ui.toml`, `ui/packs/<name>.toml`.
+- Boot animation (owner's request, 2026-12-05): own names
+  `xenia/ui/boot_video_ios.{h,mm}` (`XeniaBootVideoView`, `XeniaPlayBootVideo`,
+  `XeniaBundledBootVideo`), cvar `ios_boot_animation`, bundle folder `ui_boot`
+  (assets/boot/boot_light.mp4, boot_dark.mp4 later), VC `playBootAnimation`,
+  `bootAnimationURL`, `bootAnimationHoldsController`, `boot_video_active_`,
+  `boot_video_wait_release_`.
+- Boot animation in the ui folders: `UIAssetFolder::kBootLight`, `kBootDark`
+  (folders `ui/boot_light`, `ui/boot_dark`, [boot] in ui.toml),
+  `IsBootFolder`, `IsSoundFolder`; page `isBoot`.
+- UI feedback round (2026-12-05): `has_original`, `original_bool`,
+  `original_choice`, `original_string` (IOSConfigItem); `kRestoreUIUpdateBackup`,
+  `kXeniaUIDefaultsVersionKey`, `kXeniaUIUpdateBackupKey`,
+  `kXeniaUIUpdateNoticeKey`, `kXeniaUIDefaultsVersion`, `XeniaUIDefault`,
+  `kXeniaUIDefaults`, `XeniaHasUIUpdateBackup`, `XeniaSetUIDefault`,
+  `XeniaApplyUIUpdateDefaults`, `XeniaRestoreUIUpdateBackup`,
+  `showUIUpdateNoticeIfNeeded`; NSUserDefaults `XeniaUIDefaultsVersion`,
+  `XeniaUIUpdateBackup`, `XeniaUIUpdateNotice`; console screens
+  `message_beside_legend_`.

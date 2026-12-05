@@ -69,6 +69,13 @@ project("xenia-app")
   filter("system:ios")
     files({
       "../ui/console_prompts_ios.mm",
+      "../ui/console_library_ios.mm",
+      "../ui/console_screens_ios.mm",
+      "../ui/media_editor_ios.mm",
+      "../ui/ui_assets_ios.mm",
+      "../ui/ui_assets_page_ios.mm",
+      "../ui/xbox360_transfer_ios.mm",
+      "../ui/boot_video_ios.mm",
       "../ui/ui_sounds_ios.mm",
       "../ui/windowed_app_main_ios.mm",
       "xenia_main_ios.mm",
@@ -258,6 +265,8 @@ project("xenia-app")
       "CoreAudio.framework",
       "AudioToolbox.framework",
       "AVFoundation.framework",
+      "CoreMedia.framework",
+      "ImageIO.framework",
       -- SDL input (MFi/GameController backend).
       "GameController.framework",
       "CoreMotion.framework",
@@ -280,9 +289,19 @@ project("xenia-app")
     })
     local ios_lldbinit_installer =
         path.getabsolute(path.join(project_root, "tools", "ios", "install_lldbinit_xenios_jit.sh"))
+    -- The library's built-in backgrounds (by AutisticDirtVeggie), read from
+    -- the bundle's ui_backgrounds folder.
+    local ios_ui_backgrounds =
+        path.getabsolute(path.join(project_root, "assets", "ui_backgrounds"))
+    -- The boot animations (by M), read from the bundle's ui_boot folder.
+    local ios_ui_boot = path.getabsolute(path.join(project_root, "assets", "boot"))
     postbuildcommands({
       'if [ -z "${XENIA_SKIP_LLDBINIT_INSTALL}" ]; then /bin/bash "'
           .. ios_lldbinit_installer .. '"; fi',
+      'mkdir -p "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_backgrounds" && cp -f "'
+          .. ios_ui_backgrounds .. '"/*.jpg "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_backgrounds/"',
+      'mkdir -p "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_boot" && cp -f "'
+          .. ios_ui_boot .. '"/*.mp4 "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_boot/"',
     })
   filter({})
 

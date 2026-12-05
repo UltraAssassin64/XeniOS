@@ -4603,6 +4603,234 @@ waits ended by objects nobody marked are logged as "an unmarked <type>".
   pack with `XePackR16G16(B16A16)SNormRound` (stored int = round(v * 2^bias),
   clamped to +-32767). 8-bit signed integer destinations are not handled.
 
+## Build 1 overhaul: profiles, achievements, patches, Live, Console theme (owner's go, 2026-12-02)
+
+- Third pass (owner's review, 2026-12-02): the Guide opens like the 360's
+  (dim, an empty panel grows from the middle, title and legend fade in, the
+  page slides in), tabs turn like its blades, pages change while the panel is
+  empty, and it closes by clearing then shrinking. The library takes cues
+  from the Metro dashboard's My Games: game cases with box art (the native
+  library's covers), compatibility badges styled as on native at the end of
+  the title line, an entrance slide, gliding moves, a dip on A. Shelf: the
+  focused game's wide art (x360db background, else the cover) above the grid
+  when upright (three covers across) or beside it when wide, fading in from
+  the foot or the left, with title, details, Play and Game Options over its
+  foot; text wraps by word. Launch: `ios_launch_animation` xbox360 (fade to
+  black, default), art (the library sweeps away to the art, kept for
+  `ios_game_art_delay_ms`) or off. Backgrounds: `ios_library_background`
+  off/single/layout/orientation with bg_* files in Documents/ui/backgrounds
+  (crop or fit per file, dim slider); bundled defaults can go in the app
+  bundle's ui_backgrounds folder. Sounds moved to Documents/ui/sounds.
+  Settings: the UI and theme options moved to their own page, Settings > UI &
+  Theme (owner's pick), grouped Theme, Library, Library Background, Game
+  Launch, Prompts & Keyboard, Sounds, Pop-Ups & Menus.
+- Fourth pass (owner's review, 2026-12-03): the Shelf's art runs edge to
+  edge behind the header and fades into the library (to the foot upright,
+  towards the grid wide); the grid's covers fade out under it as they scroll,
+  and the focused cover grows like the focused case. Game Art launch: the art
+  grows out of its place while the library washes away, settling across the
+  width (upright, its top and bottom fading in, the bottom first) or filling
+  the screen dimmed (wide), drifting larger under the title, a spinner and
+  "Loading…". Leaving a game (Console theme): the game fades to black, the
+  library comes up out of it and the games pop up; the same pop-up plays at
+  start-up once the games are in.
+
+- Plan and mockups: plan doc "Profile overhaul and XeniOS Guide: design",
+  canvas page "Profiles & Guide". Owner's decisions: Live per profile, the
+  .xeniosprofile format, patch download from GitHub, import stays out of the
+  Guide, Native theme must stay reachable, `ios_console_prompts` stays its own
+  switch.
+- Offline Live: an account's Live flag makes `signin_state` SignedInToLive,
+  with online XUIDs, XnAddr/link/QoS/NAT answers and Live sessions allowed.
+  Nothing connects to a server. Follows upstream XeniOS's Live sign-in work
+  (dfded943e and neighbours), cut down.
+- Profile packages (`profile_package.{h,cc}`, from upstream, zstd) back the
+  .xeniosprofile export/import; Xbox 360 STFS profiles import through the
+  existing content install. `IOSProfileService` (windowed_app_context_ios.h)
+  is what the screens call; `ProfileService` in xenia_main_ios.mm implements
+  it and loads a profile that isn't signed in for the call.
+- Patches: `PatchDB` from upstream reads bundled directories (the app's
+  `patches` folder from CI, then `storage_root/game-patches` once downloaded)
+  merged by name with `storage_root/patches`, where switches are kept.
+  `IOSPatchService`; Update Patch Database downloads the game-patches
+  repository zip and swaps it in on the main thread.
+- UI: `ios_app_theme` (native/console). Console draws Profiles, the profile
+  manager, games/achievements, gamer picture, patches and the XeniOS Guide
+  (Game/Profiles/Library/Settings tabs, replacing the in-game menu) with
+  `XeniaConsoleScreenView` (console_screens_ios.{h,mm}, palette shared with
+  the prompts via console_style_ios.h). A page's `reload` rebuilds it when the
+  pages above close. The new achievement pop-up shows in both themes. The
+  library long-press menu opens Game Patches in either theme; the native
+  profile sheet has Live and Sign Out swipe actions.
+- Upstream compatibility batch: only 92e0483a9 (SDL button repeat) applied.
+  The exception dispatch commits (88aa73642, 605666476, 5bd87fd41) sit on
+  about ten earlier upstream kernel commits (our xboxkrnl_debug.cc is 198
+  lines, upstream's 2,000+); DPC queueing (fefed2fd5, 5ca0c0955), disc
+  packages (ea06ec84a, f0d1be636; fits build 2), GameSir rumble (d80df3857,
+  ARC file, SDL driver diverged) and Storage screen (e9d63e21b, iOS 26 UI)
+  need real ports. Frame rate counter (48f658dcb) and snap_vertices
+  (33d4718ac) skipped: Metal HUD covers the first, the second is an off-by-
+  default validation tool. Not yet built on a Mac: Objective-C was only
+  checked by reading.
+
+## Developer Mode and touch debug buttons (owner's request, 2026-12-03)
+
+- Settings > Developer > Developer Mode (`ios_developer_mode`: auto, on,
+  off). Auto follows the Info.plist key `XeniaDeveloperBuild`, which the CI
+  workflow adds (on); release builds lack it (off); Debug builds count as on.
+  Off hides the rows in `IsDeveloperOnlySetting` (frame captures, HUD, device
+  status, the XeniOS performance/accuracy experiments, pass timing,
+  hotspots, and the newer recompiler/Metal cvars in All Options) and forces
+  GPU pass timing, guest thread hotspots, the Metal HUD and device status
+  off at their use sites through `xe::IsDeveloperMode()`. Kept visible:
+  Xenia's own rows plus the per-game fixes Exact 24-bit Float Depth, Xbox 360
+  MSAA Sample Positions and Wait for the GPU at Game Fences. Real Occlusion
+  Queries stays developer-only until upstream's strict mode and per-game
+  checklist are ported.
+- Captures repeat: `RequestFrameDetailLog` / `RequestGpuTrace`
+  (metal_capture_requests.h) are taken by `IssueSwap` with exchange(0), so
+  every request starts a capture; a GPU trace asked for while one records is
+  logged and dropped. Trace folders get _2, _3 suffixes within a second.
+- Edit Touch Controls > "Debug: On/Off" (Developer Mode only): tap an empty
+  spot to add a button, tap a button to set it (Xbox 360 button, Open
+  Settings, Option Macro: Frame Detail Log / GPU Trace with N frames, Test
+  Achievement with name and gamerscore; or Remove), drag to move. In game a
+  tap fires the preset, a 0.5 s hold opens the choices and the pick fires at
+  once. Shown with a controller connected; Xbox 360 buttons on it reach the
+  game only while the on-screen controller is the active pad.
+- Test Achievement… in Settings > Diagnostics and UI & Theme > Pop-Ups:
+  pop-up plus sound, no profile change, and a "Test achievement" log line
+  with the sound file's state, mute, and the audio session category.
+
+## Built-in library backgrounds (owner's request, 2026-12-03)
+
+- assets/ui_backgrounds/bg_cards.jpg (NXE-style wallpaper) and bg_shelf.jpg
+  (Metro dashboard wallpaper remake), both by AutisticDirtVeggie, scaled to
+  2560x1440 JPEG. The iOS postbuild and the CI artifact step copy them into
+  the app's ui_backgrounds/. The user's own art wins over built-in art at
+  every slot; in "single" mode with no art of the user's, the layout's
+  built-in art shows. `ios_library_background` defaults to `layout` (configs
+  saved earlier keep their value).
+- Credit at the bottom of Settings > UI & Theme: "Thanks to
+  AutisticDirtVeggie for the Xbox-style backgrounds!", the name linking to
+  https://www.deviantart.com/autisticdirtveggie.
+
+## Media editor: Shelf art framing, game names, animated gamer pictures and backgrounds (owner's request, 2026-12-03)
+
+- `src/xenia/ui/media_editor_ios.{h,mm}`: a full-screen editor that frames a
+  still, an animated GIF or a video's frame under one frame per shape
+  (segmented when several), with Reset, an optional Whole Image (scale to
+  fit) and a Start/Length trimmer for videos. Crops are rects in 0..1 of the
+  picture; original files are never changed. Helpers decode and crop GIFs,
+  read video frames and make animated GIFs (ImageIO, AVAssetImageGenerator).
+- Game Options gains Rename (console keyboard; Use Original Name undoes it;
+  NSUserDefaults `XeniaGameNames`, keyed by title ID or path) and Frame
+  Shelf Art (only when the game has cached background art; Upright and Wide
+  crops in `XeniaGameArtCrops`).
+- Gamer picture: Photos takes photos, GIFs and videos; every pick (game art
+  too) is framed square. The still goes into the profile as before (a GIF's
+  first frame, a video's frame at the trim start, so trimming picks the
+  frame). A GIF or video (at most 6 s) also becomes a 128x128 15 fps GIF,
+  `XeniOS_gamer_picture.gif`, in the profile folder, which XeniOS shows
+  animated. The .xeniosprofile package exports every file in that folder, so
+  the animation travels with the profile; desktop Xenia ignores it and shows
+  the still. No export warning is needed.
+- Backgrounds: every slot takes photos, GIFs (play animated) and videos
+  (mp4/mov/m4v; muted loop of the trimmed part, at most 30 s, paused while a
+  game runs and in the background). Picking from Photos or Files opens the
+  editor (replacing the old Crop to Fill / Scale to Fit alert); Frame Current
+  reframes the slot's art, built-in art included. Orientation slots get one
+  frame (the screen's upright or wide shape), the others both. Stored per slot
+  in NSUserDefaults `XeniaBackgroundCrop.<slot>` ({vertical, wide}) and
+  `XeniaBackgroundTrim.<slot>` (@[start, end]); a new file or Remove clears
+  them.
+
+## ui folders, ui.toml and packs (owner's request, 2026-12-03)
+
+- Layout (Files > XeniOS > ui): bg_library, bg_cards, bg_shelf,
+  bg_cards_vertical, bg_cards_horizontal, bg_shelf_vertical,
+  bg_shelf_horizontal; sounds/achievement_sounds, open_sound, navigate_sound,
+  input_sound, close_sound, keyboard_sound; ui.toml; packs/<name>.toml.
+  `src/xenia/ui/ui_assets_ios.{h,mm}` owns it.
+- ui.toml (written with comments; arrays of file names per folder, in order):
+  [backgrounds] mode (off/single/layout/orientation) and the bg_* lists;
+  [backgrounds.slideshow] interval_seconds (0: each time the library opens),
+  order (shuffle/in_order), crossfade_seconds, video_loop (loop/boomerang);
+  [sounds] order and the *_sound(s) lists; [framing."<folder>/<file>"] fit,
+  vertical, wide, trim. "builtin:bg_cards.jpg" / "builtin:bg_shelf.jpg" are
+  the AutisticDirtVeggie art, listed but not copied. Without ui.toml: each
+  folder's first file (built-in art for bg_cards/bg_shelf), and the file is
+  written. Edits in Files are picked up when the file's time changes.
+- Migration (once, when there is no ui.toml): ui/backgrounds/bg_*.* and
+  their NSUserDefaults framing (XeniaBackgroundFit/Crop/Trim.<slot>), the
+  flat ui/sounds/<name>[_N].* (or sounds.toml's lists; renamed to
+  "sounds (before ui folders).toml"), and achievement_sound_path's file
+  (cvar cleared) move into the folders.
+- Settings rows stay config variables mirrored to ui.toml (read at launch and
+  whenever a settings page is built, written on save):
+  ios_library_background, ios_background_slideshow_seconds,
+  ios_background_slideshow_order, ios_background_crossfade_ms,
+  ios_background_video_loop, ios_ui_sounds_order.
+- Each folder has a page (`XeniaUIAssetFolderViewController`): tick files
+  (order ticked = slideshow order), ⓘ plays a sound or frames a background,
+  swipe to delete, Import from Files / Photos (the first import is ticked
+  alone). Packs page (`XeniaUIPacksViewController`): import a .zip or folder
+  (any part of the layout, an optional <name>.toml; legacy flat sound names
+  and backgrounds/bg_*.* are recognised; a same-named different file gets
+  " (2)"), use a pack (its choices replace those of the folders it covers),
+  forget it, export (name; everything, backgrounds or sounds; chosen files
+  plus <name>.toml, stored zip) to the share sheet.
+- Sounds: several chosen take turns at random (never the same twice) or in
+  order. Achievement sound plays from its folder (mute still silences it).
+- Library: a timer advances the slideshow (at least one play of a video's
+  trimmed part, twice for boomerang) and crossfades; interval 0 advances on
+  showLauncherOverlay. Boomerang uses forward/reverse end times and
+  AVPlayerItemDidPlayToEndTimeNotification; a video that can't play
+  backward starts over.
+- Removed: Import Sound Pack / Remove All UI Sounds / Remove All Backgrounds
+  / Remove Achievement Sound rows (enum values kept), `XeniaBackgroundSlot`
+  and the slot helpers, `InstallUISound`, `ImportUISoundPack`,
+  `RemoveAllUISounds`, `DescribeUISound`, `UISoundsDirectory`,
+  `frameBackgroundForSlot:source:`, the settings VC's pickers.
+
+## Boot animation (owner's request, 2026-12-05)
+
+- M's videos: assets/boot/boot_light.mp4 (1080p60, 7.1 s, with audio);
+  boot_dark.mp4 to come (until then dark falls back to light). Bundled in
+  ui_boot/ by the postbuild and CI. `boot_video_ios.{h,mm}` plays one full
+  screen once per launch (fit, on black, fades out), muted with `mute`;
+  tap or controller A/B/Start skips; controller navigation waits until the
+  skip button is let go. Cvar `ios_boot_animation` (default on).
+- Commit 0a3b32d97 on branch boot-animation-without-ui (the base branch plus
+  only the boot animation, bundled videos, Settings > UI > Boot Animation).
+  The UI branch has it cherry-picked plus its own commit: ui folders
+  boot_light / boot_dark ([boot] in ui.toml, "builtin:boot_*.mp4" named by
+  default even before boot_dark ships), rows in UI & Theme > Game Launch,
+  the library's entrance after the animation. Branch ui-revamp-without-boot
+  = 60ebf3ff1, the UI work before the boot animation.
+- Planned, not built: theme following the system appearance; the
+  360-style sign-in screen after boot (Always / Until first sign-in / Never).
+
+## M's UI feedback round (2026-12-05)
+
+- Boot video fills the screen (aspect fill, edges cropped), comes up out of
+  black and goes back to black; the library's entrance runs under the black
+  as it fades. Entrance is now a Metro-style left-to-right wave: header and
+  footer pieces, the art and the visible games pop in with a spring overshoot,
+  delayed by their x position.
+- Root cause of "Game Art reverts to native": GetConfigVarString returned
+  string cvars TOML-quoted ('console'), so every string choice row showed its
+  default and Save wrote the default back (ios_app_theme -> native). Now
+  unquoted; and saving writes only rows changed since the page was built
+  (IOSConfigItem has_original/original_*).
+- Update check: ios_app_theme default console, ios_console_prompts default
+  true. First launch of this build (NSUserDefaults XeniaUIDefaultsVersion < 1)
+  sets the new UI defaults (kXeniaUIDefaults), saves the config so it lists
+  every option, keeps earlier values in XeniaUIUpdateBackup, shows a notice
+  once; UI & Theme > Restore Settings From Before the Update puts them back.
+- Console screens' messages sit right of the button legend instead of
+  replacing it.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.
@@ -4693,3 +4921,45 @@ with `grep -a` rather than reading them whole. Log line prefixes: `i>` info,
 - Main F8000008 still waits ~50% after the throttle; "woken by" covers only ~20-25% of it, spread over many workers (F8001014/18/1C, "others"), so main is a fork/join hub waiting on E-core workers.
 - Hotspot sampler thread 0%. An unnamed host thread (#A87A, priority 47) uses 19-43% of a core in game.
 - Next build: the "Metal thread CPU" perf line samples up to 2 unnamed threads using 10%+ of a core (32 PCs, 0.25 ms apart, symbolized; marks the app's main thread). iOS Settings toggle "Wake Waiting Threads at Once" (multi_wait_event_driven) for on/off comparison.
+
+## Xbox 360 profile export and Saved Games (owner's request, 2026-12-05)
+
+- `kernel/xam/stfs_writer.{h,cc}` builds CON packages (STFS, two hash-table
+  copies per level like a console writes, copy 0 active, file table first then
+  each file) and signs them: PKCS #1 v1.5 SHA-1 over header 0x22C..0x344,
+  stored byte-reversed at 0x1AC; the header hash at 0x32C covers
+  0x344..0xA000. XeCrypt numbers are big-endian qwords, least significant
+  first. Checked on the owner's profile: its own signature verifies, and a
+  rebuild from its files (with a test key) verifies and reads back file for
+  file with an independent reader. `FindConsoleKey` finds the certificate
+  (0x1A8 bytes, as at header 0x004) and the private key with the same modulus
+  in a decrypted keyvault; an encrypted one is decrypted with the CPU key
+  (HMAC-SHA1 of the first 0x10 bytes keys RC4).
+- `kernel/xam/xbox360_transfer.{h,cc}`: files XeniOS keeps in a profile folder
+  start with `XeniOS_` and never go into a console package:
+  XeniOS_package_header.bin (the imported package's header: names,
+  thumbnails, device ID), XeniOS_original_tile_64/32.png and
+  XeniOS_original_Account (as imported), XeniOS_custom_picture (XeniOS set
+  the picture), XeniOS_gamer_picture.gif. An STFS import, or an unpacked
+  folder import, keeps them; SetGamerPicture first copies the picture there
+  now when it isn't XeniOS's. Export puts back the original picture (or
+  none, when the only picture is XeniOS's), and the original Account with the
+  current gamertag (a profile made here goes without its offline Live).
+- Saves are the emulator's content/<XUID>/<TitleID>/00000001/<name>/ with
+  Headers/00000001/<name>.header; an imported save also keeps
+  <name>.xcontent (its package header) and gets __thumbnail.png. Import uses
+  the content installer with the install path set to the chosen profile.
+  Export: one zip laid out as a drive's Content folder
+  (Content/<XUID>/<TitleID>/<type>/<name>), each save signed to the profile
+  the user picks (header profile ID 0x371, console ID 0x36C from the key).
+  A game that writes the XUID inside its save data can still refuse it.
+- Console key: Profiles > Xbox 360 Console Key (Console theme), Profiles >
+  Actions (Native). Stored decrypted in Library/Application Support/XeniOS/
+  console_key/KV.bin, excluded from backups. Without one, exports can go
+  unsigned (modified consoles, emulators).
+- UI: `ui/xbox360_transfer_ios.{h,mm}` (`XeniaXbox360Transfer`). Console
+  theme profile manager: Saved Games, Restore Original Gamer Picture (when
+  changed), Export for Xbox 360 (profile only or with its saves). Native
+  profile sheet: swipe right for Saves and Xbox 360. Not yet built on a Mac
+  when written: Objective-C checked by reading; the C++ was compiled and
+  tested on Linux.

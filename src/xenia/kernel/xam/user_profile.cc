@@ -13,6 +13,9 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xdbf/gpd_info.h"
+#include "xenia/base/clock.h"
+#include "xenia/kernel/xam/user_settings.h"
+#include "xenia/vfs/entry.h"
 
 namespace xe {
 namespace kernel {
@@ -207,6 +210,92 @@ bool UserProfile::WriteGpd(const uint32_t title_id) {
   file->WriteSync(std::span<uint8_t>(data.data(), data.size()), 0,
                   &written_bytes);
   file->Destroy();
+  return true;
+}
+
+namespace {
+
+// Adds |difference| to a numeric setting in |gpd|, not below 0.
+void AdjustSetting(GpdInfo* gpd, UserSettingId setting_id, int32_t difference) {
+  if (!gpd || !difference) {
+    return;
+  }
+  const auto* setting = gpd->GetSetting(static_cast<uint32_t>(setting_id));
+  const int32_t value =
+      std::max<int32_t>((setting ? int32_t(setting->base_data.s32) : 0) + difference, 0);
+  UserSetting new_setting(setting_id, value);
+  gpd->UpsertSetting(&new_setting);
+}
+
+}  // namespace
+
+bool UserProfile::SetAchievementUnlocked(uint32_t title_id,
+                                         uint32_t achievement_id,
+                                         bool unlocked) {
+  GpdInfoTitle* title_gpd = GetTitleGpd(title_id);
+  if (!title_gpd) {
+    return false;
+  }
+  auto* entry = title_gpd->GetAchievementEntry(achievement_id);
+  if (!entry) {
+    return false;
+  }
+  if (entry->is_achievement_unlocked() == unlocked) {
+    return true;
+  }
+  const uint32_t achieved =
+      static_cast<uint32_t>(AchievementFlags::kAchieved) |
+      static_cast<uint32_t>(AchievementFlags::kAchievedOnline);
+  if (unlocked) {
+    entry->flags = entry->flags | static_cast<uint32_t>(AchievementFlags::kAchieved);
+    entry->unlock_time = Clock::QueryGuestSystemTime();
+  } else {
+    entry->flags = entry->flags & ~achieved;
+    entry->unlock_time = 0;
+  }
+  const int32_t count = unlocked ? 1 : -1;
+  const int32_t score = int32_t(uint32_t(entry->gamerscore)) * count;
+  if (auto* info = dashboard_gpd_.GetTitleInfo(title_id)) {
+    info->achievements_unlocked =
+        uint32_t(std::max<int32_t>(int32_t(uint32_t(info->achievements_unlocked)) + count, 0));
+    info->gamerscore_earned =
+        uint32_t(std::max<int32_t>(int32_t(uint32_t(info->gamerscore_earned)) + score, 0));
+  }
+  AdjustSetting(&dashboard_gpd_, UserSettingId::XPROFILE_GAMERCARD_CRED, score);
+  AdjustSetting(&dashboard_gpd_, UserSettingId::XPROFILE_GAMERCARD_ACHIEVEMENTS_EARNED,
+                count);
+  AdjustSetting(title_gpd, UserSettingId::XPROFILE_GAMERCARD_TITLE_CRED_EARNED, score);
+  AdjustSetting(title_gpd, UserSettingId::XPROFILE_GAMERCARD_TITLE_ACHIEVEMENTS_EARNED,
+                count);
+  WriteGpd(kDashboardID);
+  WriteGpd(title_id);
+  return true;
+}
+
+bool UserProfile::RemoveTitle(uint32_t title_id) {
+  if (title_id == kDashboardID) {
+    return false;
+  }
+  int32_t earned = 0;
+  int32_t unlocked = 0;
+  if (const auto* info = dashboard_gpd_.GetTitleInfo(title_id)) {
+    earned = int32_t(uint32_t(info->gamerscore_earned));
+    unlocked = int32_t(uint32_t(info->achievements_unlocked));
+  }
+  if (!dashboard_gpd_.RemoveTitle(title_id)) {
+    return false;
+  }
+  AdjustSetting(&dashboard_gpd_, UserSettingId::XPROFILE_GAMERCARD_CRED, -earned);
+  AdjustSetting(&dashboard_gpd_, UserSettingId::XPROFILE_GAMERCARD_ACHIEVEMENTS_EARNED,
+                -unlocked);
+  WriteGpd(kDashboardID);
+  games_gpd_.erase(title_id);
+  // The game's own GPD, so playing it again starts it afresh.
+  auto* file_entry = kernel_state()->file_system()->ResolvePath(
+      fmt::format("User_{:016X}:\\{:08X}.gpd", xuid_, title_id));
+  if (file_entry) {
+    file_entry->Delete();
+  }
   return true;
 }
 

@@ -23,6 +23,7 @@ project("xenia-kernel")
     "aes_128",
     "fmt",
     "zlib-ng",
+    "zstd",
     "pugixml",
     "xenia-apu",
     "xenia-base",

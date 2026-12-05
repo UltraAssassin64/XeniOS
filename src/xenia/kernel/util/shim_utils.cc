@@ -33,6 +33,7 @@
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/developer_mode.h"
 #include "xenia/base/mutex.h"
 #include "xenia/base/threading.h"
 #include "xenia/cpu/backend/backend.h"
@@ -776,7 +777,7 @@ std::string ShortHostSymbol(const char* mangled) {
 #endif  // XE_PLATFORM_APPLE && XE_ARCH_ARM64
 
 void LogGuestThreadHotspots() {
-  if (!cvars::log_guest_thread_hotspots) {
+  if (!cvars::log_guest_thread_hotspots || !xe::IsDeveloperMode()) {
     return;
   }
 #if XE_PLATFORM_APPLE && XE_ARCH_ARM64

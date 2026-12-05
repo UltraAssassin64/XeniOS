@@ -19,6 +19,7 @@
 #include "Metal/Metal.hpp"
 
 #include "xenia/base/cvar.h"
+#include "xenia/base/developer_mode.h"
 #include "xenia/base/logging.h"
 #include "xenia/gpu/shaders/bytecode/metal/apply_gamma_pwl_cs.h"
 #include "xenia/gpu/shaders/bytecode/metal/apply_gamma_table_cs.h"
@@ -946,12 +947,13 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   // developerHUDProperties, iOS 16+). Set through key-value coding, after
   // checking the layer has the property, so the build does not depend on the
   // SDK declaring it.
+  // Developer Mode off hides the HUD whatever its own setting says.
+  const bool show_hud = cvars::metal_hud && xe::IsDeveloperMode();
   if ([metal_layer respondsToSelector:NSSelectorFromString(@"setDeveloperHUDProperties:")]) {
     [metal_layer
-        setValue:@{@"mode" : cvars::metal_hud ? @"default" : @"disabled", @"logging" : @"default"}
+        setValue:@{@"mode" : show_hud ? @"default" : @"disabled", @"logging" : @"default"}
           forKey:@"developerHUDProperties"];
-    XELOGI("Metal presenter: Metal performance HUD {}",
-           cvars::metal_hud ? "requested" : "turned off");
+    XELOGI("Metal presenter: Metal performance HUD {}", show_hud ? "requested" : "turned off");
   } else {
     XELOGW("Metal presenter: this system's CAMetalLayer has no "
            "developerHUDProperties; the Metal performance HUD is unavailable");

@@ -59,6 +59,13 @@ const static inline uint64_t GenerateXuid() {
   return ((uint64_t)0xE03 << 52) + (gen() % (1 << 31));
 }
 
+const static inline uint64_t GenerateOnlineXuid() {
+  std::random_device rd;
+  std::mt19937_64 gen((uint64_t(rd()) << 32) | rd());
+
+  return 0x0009F00000000000ULL | (gen() & 0x00000FFFFFFFFFFFULL);
+}
+
 class ProfileManager {
  public:
   static bool DecryptAccountFile(const uint8_t* data, X_XAMACCOUNTINFO* output,
@@ -116,6 +123,9 @@ class ProfileManager {
       const uint64_t xuid, const uint32_t title_id = -1,
       const XContentType content_type = XContentType::kInvalid) const;
 
+  // Saves the account, mounting the profile when it isn't signed in, and
+  // updates a signed-in profile (turning Live on or off signs it in to or out
+  // of Live).
   bool UpdateAccount(const uint64_t xuid, const X_XAMACCOUNTINFO* account);
 
   // Clears the title path from all profiles' dashboard GPDs
@@ -131,6 +141,11 @@ class ProfileManager {
   void UpdateConfig(const uint64_t xuid, const uint8_t slot);
   bool CreateAccount(const uint64_t xuid, const std::string gamertag);
   bool CreateAccount(const uint64_t xuid, const X_XAMACCOUNTINFO* account);
+  // Writes the Account file of a mounted profile.
+  bool WriteAccount(const uint64_t xuid, const X_XAMACCOUNTINFO* account);
+  // Gives a Live-enabled account an online XUID, a Gold tier, a country and a
+  // language where it has none. Whether anything changed.
+  bool SetLiveDefaults(X_XAMACCOUNTINFO* account) const;
 
   std::filesystem::path GetProfilePath(const uint64_t xuid) const;
   std::filesystem::path GetProfilePath(const std::string xuid) const;

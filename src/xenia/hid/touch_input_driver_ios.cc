@@ -25,6 +25,26 @@ std::mutex touch_state_mutex_;
 // Guarded by touch_state_mutex_. The packet number changes with every state
 // change, as XInput requires.
 X_INPUT_STATE touch_state_ = {};
+// Guarded by touch_state_mutex_: the debug buttons' part, combined with
+// touch_state_ when read.
+uint16_t touch_extra_buttons_ = 0;
+uint8_t touch_extra_left_trigger_ = 0;
+uint8_t touch_extra_right_trigger_ = 0;
+
+// The on-screen controller's state with the debug buttons' added. Needs
+// touch_state_mutex_.
+X_INPUT_STATE CombinedTouchState() {
+  X_INPUT_STATE state = touch_state_;
+  state.gamepad.buttons =
+      uint16_t(uint16_t(state.gamepad.buttons) | touch_extra_buttons_);
+  if (touch_extra_left_trigger_ > state.gamepad.left_trigger) {
+    state.gamepad.left_trigger = touch_extra_left_trigger_;
+  }
+  if (touch_extra_right_trigger_ > state.gamepad.right_trigger) {
+    state.gamepad.right_trigger = touch_extra_right_trigger_;
+  }
+  return state;
+}
 
 class TouchInputDriver final : public InputDriver {
  public:
@@ -64,7 +84,7 @@ class TouchInputDriver final : public InputDriver {
       return X_ERROR_BAD_ARGUMENTS;
     }
     std::lock_guard<std::mutex> lock(touch_state_mutex_);
-    *out_state = touch_state_;
+    *out_state = CombinedTouchState();
     return X_ERROR_SUCCESS;
   }
 
@@ -105,13 +125,12 @@ class TouchInputDriver final : public InputDriver {
     uint32_t keystroke_buttons;
     {
       std::lock_guard<std::mutex> lock(touch_state_mutex_);
-      keystroke_buttons = touch_state_.gamepad.buttons;
-      if (touch_state_.gamepad.left_trigger >
-          X_INPUT_GAMEPAD_TRIGGER_THRESHOLD) {
+      const X_INPUT_STATE state = CombinedTouchState();
+      keystroke_buttons = state.gamepad.buttons;
+      if (state.gamepad.left_trigger > X_INPUT_GAMEPAD_TRIGGER_THRESHOLD) {
         keystroke_buttons |= 1u << 16;
       }
-      if (touch_state_.gamepad.right_trigger >
-          X_INPUT_GAMEPAD_TRIGGER_THRESHOLD) {
+      if (state.gamepad.right_trigger > X_INPUT_GAMEPAD_TRIGGER_THRESHOLD) {
         keystroke_buttons |= 1u << 17;
       }
     }
@@ -174,6 +193,20 @@ void SetTouchState(uint16_t buttons, uint8_t left_trigger,
   gamepad.thumb_ly = thumb_ly;
   gamepad.thumb_rx = thumb_rx;
   gamepad.thumb_ry = thumb_ry;
+  touch_state_.packet_number = touch_state_.packet_number + 1;
+}
+
+void SetTouchExtraButtons(uint16_t buttons, uint8_t left_trigger,
+                          uint8_t right_trigger) {
+  std::lock_guard<std::mutex> lock(touch_state_mutex_);
+  if (touch_extra_buttons_ == buttons &&
+      touch_extra_left_trigger_ == left_trigger &&
+      touch_extra_right_trigger_ == right_trigger) {
+    return;
+  }
+  touch_extra_buttons_ = buttons;
+  touch_extra_left_trigger_ = left_trigger;
+  touch_extra_right_trigger_ = right_trigger;
   touch_state_.packet_number = touch_state_.packet_number + 1;
 }
 

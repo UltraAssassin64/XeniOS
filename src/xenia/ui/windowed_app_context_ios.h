@@ -40,6 +40,157 @@ struct IOSProfileSummary {
   std::string gamertag;
   bool signed_in = false;
   uint8_t signed_in_slot = 0xFF;
+  // Signed in to the offline Live (see UserProfile::signin_state).
+  bool live_enabled = false;
+  // Filled by IOSProfileService::GetProfile only.
+  uint32_t gamerscore = 0;
+  uint32_t games_played = 0;
+  std::vector<uint8_t> picture;  // The gamer picture (PNG), may be empty.
+};
+
+// A game in a profile's dashboard GPD.
+struct IOSPlayedGame {
+  uint32_t title_id = 0;
+  std::string name;
+  uint32_t achievements_total = 0;
+  uint32_t achievements_unlocked = 0;
+  uint32_t gamerscore_total = 0;
+  uint32_t gamerscore_earned = 0;
+  uint64_t last_played = 0;  // FILETIME, 0 when unknown.
+  std::vector<uint8_t> icon;  // The game's tile (PNG) from its GPD.
+};
+
+struct IOSAchievement {
+  uint32_t id = 0;
+  std::string name;
+  // The unlocked description once unlocked, else the locked one.
+  std::string description;
+  uint32_t gamerscore = 0;
+  bool unlocked = false;
+  // Locked and not shown until unlocked: the screens hide its text.
+  bool secret = false;
+  uint64_t unlock_time = 0;  // FILETIME.
+  std::vector<uint8_t> icon;  // PNG from the game's GPD.
+};
+
+// A game's patch file and its patches, for the Patches screen.
+struct IOSPatchFile {
+  std::string filename;
+  std::string name;  // The filename without the title ID and extension.
+  struct Patch {
+    std::string name;
+    std::string description;
+    std::string author;
+    bool enabled = false;
+  };
+  std::vector<Patch> patches;
+};
+
+class IOSPatchService {
+ public:
+  virtual ~IOSPatchService() = default;
+  // The game's patch files: the bundled database's merged with this device's
+  // copies (where its switches are kept), then this device's own.
+  virtual std::vector<IOSPatchFile> ListPatches(uint32_t title_id) = 0;
+  // Saves the switch in this device's copy of the file. Applies on the next
+  // launch of the game.
+  virtual bool SetPatchEnabled(uint32_t title_id, const std::string& filename, size_t index,
+                               bool enabled) = 0;
+  // Replaces the downloaded database with the .patch.toml files of a
+  // game-patches archive (a zip of the repository). Returns the file count, 0
+  // on failure.
+  virtual size_t InstallPatchDatabase(const std::vector<uint8_t>& zip, std::string* message) = 0;
+  // "Built in", or when the database was last downloaded.
+  virtual std::string DatabaseDescription() = 0;
+};
+
+// A saved game in the content folder.
+struct IOSSaveGame {
+  uint32_t title_id = 0;
+  std::string game_name;  // From the profile's games, else empty.
+  std::string file_name;  // The package's name, as the game knows it.
+  std::string display_name;
+  uint64_t size = 0;
+  int64_t modified = 0;  // Unix time.
+  std::vector<uint8_t> thumbnail;  // PNG, may be empty.
+};
+
+// A saved game found in a package to import.
+struct IOSSavePackage {
+  std::string path;
+  uint32_t title_id = 0;
+  std::string file_name;
+  std::string display_name;
+  uint64_t profile_id = 0;  // The profile the console saved it for.
+};
+
+enum class IOSConsoleKeyResult { kInstalled, kNeedsCpuKey, kFailed };
+
+// What the app's profile screens do to profiles, carried out on the kernel's
+// ProfileManager. Called on the UI thread.
+class IOSProfileService {
+ public:
+  virtual ~IOSProfileService() = default;
+  // With its gamerscore, games played and gamer picture.
+  virtual bool GetProfile(uint64_t xuid, IOSProfileSummary* out) = 0;
+  // Into the lowest free slot; a signed-in profile stays where it is.
+  virtual bool SignIn(uint64_t xuid) = 0;
+  virtual bool SignOut(uint64_t xuid) = 0;
+  // The account's Live flag: signed in to the offline Live, never a server.
+  virtual bool SetLiveEnabled(uint64_t xuid, bool enabled) = 0;
+  virtual bool Rename(uint64_t xuid, const std::string& gamertag) = 0;
+  // 64x64 and 32x32 PNGs.
+  virtual bool SetGamerPicture(uint64_t xuid, const std::vector<uint8_t>& picture,
+                               const std::vector<uint8_t>& picture_small) = 0;
+  virtual bool Delete(uint64_t xuid) = 0;
+  // Most recently played first.
+  virtual std::vector<IOSPlayedGame> ListGames(uint64_t xuid) = 0;
+  virtual std::vector<IOSAchievement> ListAchievements(uint64_t xuid, uint32_t title_id) = 0;
+  // The achievement manager (a debugging tool): unlocks or locks an
+  // achievement, changing the gamerscore.
+  virtual bool SetAchievementUnlocked(uint64_t xuid, uint32_t title_id, uint32_t achievement_id,
+                                      bool unlocked) = 0;
+  // Removes a game and its achievements and gamerscore from the profile.
+  virtual bool RemoveGame(uint64_t xuid, uint32_t title_id) = 0;
+  // A .xeniosprofile of everything the profile has.
+  virtual bool Export(uint64_t xuid, const std::string& path, std::string* message) = 0;
+  // A .xeniosprofile, or a profile package copied from an Xbox 360.
+  virtual bool Import(const std::string& path, std::string* message) = 0;
+
+  // ---- Xbox 360 transfer (xbox360_transfer.h).
+  // A zip of a USB drive's Content folder with the profile as a console
+  // package (and its saved games when |include_saves|), signed with the
+  // console key when |sign| and one is installed.
+  virtual bool ExportForXbox360(uint64_t xuid, bool include_saves, bool sign,
+                                const std::string& zip_path, std::string* message) = 0;
+  // The gamer picture the profile came with from a console, kept when XeniOS
+  // changed it.
+  virtual bool HasOriginalGamerPicture(uint64_t xuid) = 0;
+  virtual bool RestoreOriginalGamerPicture(uint64_t xuid) = 0;
+  // Grouped by game, newest first in each.
+  virtual std::vector<IOSSaveGame> ListSaves(uint64_t xuid) = 0;
+  // The saved games in a package, a folder or a zip (a USB drive's Content
+  // folder, say). |message| says what else was found.
+  virtual std::vector<IOSSavePackage> InspectSavePackages(const std::string& path,
+                                                          std::string* message) = 0;
+  // Into |xuid|'s content; a save already there is replaced when
+  // |replace_existing|, else skipped.
+  virtual bool ImportSavePackages(const std::vector<IOSSavePackage>& packages, uint64_t xuid,
+                                  bool replace_existing, std::string* message) = 0;
+  // Each save as a console package for |sign_as|, in a zip of a USB drive's
+  // Content folder.
+  virtual bool ExportSaves(uint64_t xuid, const std::vector<IOSSaveGame>& saves, uint64_t sign_as,
+                           bool sign, const std::string& zip_path, std::string* message) = 0;
+  virtual bool CopySave(uint64_t from_xuid, const IOSSaveGame& save, uint64_t to_xuid, bool move,
+                        std::string* message) = 0;
+  virtual bool DeleteSave(uint64_t xuid, const IOSSaveGame& save) = 0;
+  // The installed console key ("Retail console 0123456789"), empty for none.
+  virtual std::string ConsoleKeyDescription() = 0;
+  // A KV.bin from the user's console; an encrypted one needs the CPU key.
+  virtual IOSConsoleKeyResult InstallConsoleKey(const std::string& path,
+                                                const std::string& cpu_key,
+                                                std::string* message) = 0;
+  virtual bool RemoveConsoleKey() = 0;
 };
 
 // A storage device offered by a game's device selector.
@@ -134,6 +285,11 @@ class IOSWindowedAppContext final : public WindowedAppContext {
     }
     return profile_sign_in_callback_(xuid);
   }
+
+  IOSPatchService* patch_service() const { return patch_service_; }
+  void set_patch_service(IOSPatchService* service) { patch_service_ = service; }
+  IOSProfileService* profile_service() const { return profile_service_; }
+  void set_profile_service(IOSProfileService* service) { profile_service_ = service; }
 
   void set_profile_services_ready_callback(ProfileServicesReadyCallback callback) {
     profile_services_ready_callback_ = std::move(callback);
@@ -277,6 +433,8 @@ class IOSWindowedAppContext final : public WindowedAppContext {
   ProfilesListCallback profiles_list_callback_;
   ProfileCreateCallback profile_create_callback_;
   ProfileSignInCallback profile_sign_in_callback_;
+  IOSProfileService* profile_service_ = nullptr;
+  IOSPatchService* patch_service_ = nullptr;
   GameTerminateCallback game_terminate_callback_;
   TitleUpdateInstallCallback title_update_install_callback_;
   GameExitedCallback game_exited_callback_;

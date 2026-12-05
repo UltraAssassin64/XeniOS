@@ -98,9 +98,24 @@ class UserProfile {
   UserProfile(const uint64_t xuid, const X_XAMACCOUNTINFO* account_info);
 
   uint64_t xuid() const { return xuid_; }
+  uint64_t GetOnlineXUID() const {
+    return IsLiveEnabled() ? static_cast<uint64_t>(account_info_.xuid_online)
+                           : 0;
+  }
+  // Titles know a user signed in to Live by the online XUID.
+  uint64_t GetLogonXUID() const {
+    return signin_state() == static_cast<uint32_t>(SignInState::SignedInToLive)
+               ? GetOnlineXUID()
+               : xuid_;
+  }
+
   std::string name() const { return account_info_.GetGamertagString(); }
+  // There is no Live service: a Live-enabled profile counts as signed in to
+  // Live so titles open their online modes, and nothing connects anywhere.
   uint32_t signin_state() const {
-    return static_cast<uint32_t>(SignInState::SignedInLocally);
+    return static_cast<uint32_t>(IsLiveEnabled()
+                                     ? SignInState::SignedInToLive
+                                     : SignInState::SignedInLocally);
   };
   uint32_t type() const { return 1 | 2; /* local | online profile? */ }
 
@@ -208,6 +223,29 @@ class UserProfile {
 
     return stats;
   }
+
+  // The game's GPD, null when the profile hasn't played it.
+  GpdInfoTitle* GetTitleGpd(uint32_t title_id) {
+    auto it = games_gpd_.find(title_id);
+    return it != games_gpd_.end() && it->second.IsValid() ? &it->second
+                                                          : nullptr;
+  }
+
+  // Saves a new gamer picture: 64x64 and 32x32 PNGs.
+  void SetGamerPicture(std::span<const uint8_t> picture,
+                       std::span<const uint8_t> picture_small) {
+    WriteProfileIcon(XTileType::kGamerTile, picture);
+    WriteProfileIcon(XTileType::kPersonalGamerTile, picture);
+    WriteProfileIcon(XTileType::kGamerTileSmall, picture_small);
+    WriteProfileIcon(XTileType::kPersonalGamerTileSmall, picture_small);
+  }
+
+  // The app's achievement manager (a debugging tool): unlocks or locks one
+  // of a game's achievements, keeping the game's and the gamercard's totals.
+  bool SetAchievementUnlocked(uint32_t title_id, uint32_t achievement_id,
+                              bool unlocked);
+  // Removes a game, its achievements and its gamerscore from the profile.
+  bool RemoveTitle(uint32_t title_id);
 
   friend class UserTracker;
   friend class GpdAchievementBackend;
