@@ -3470,6 +3470,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     metal_compile_stall_tracker.Log(draw_stats_.frames);
     xe::kernel::shim::LogGuestThreadHotspots();
     xe::kernel::shim::LogGuestFileReads();
+    xe::kernel::shim::LogGuestThreadWaits();
     draw_stats_ = {};
   }
   saw_swap_ = true;

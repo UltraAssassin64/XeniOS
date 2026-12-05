@@ -562,6 +562,10 @@ void NoteGuestFileRead(const std::string& path, uint64_t offset,
                        uint32_t bytes, uint64_t us);
 // Logs the reads noted since the last call: count, bytes, time, slowest.
 void LogGuestFileReads();
+// Logs how much of the time since its last call each guest thread spent
+// blocked in object waits (XObject::Wait and the others that go through
+// WaitEnter/WaitExit), and how many waits. Defined in xobject.cc.
+void LogGuestThreadWaits();
 // debug_watch_guest_addresses: starts the thread that samples those guest
 // values and logs their range every 2 seconds (once per run; no-op if empty).
 void StartGuestValueWatch();

@@ -9,6 +9,8 @@
 
 #include "xenia/ui/metal/metal_presenter.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -480,8 +482,46 @@ Presenter::PaintResult MetalPresenter::PaintAndPresentImpl(bool execute_ui_drawe
     }
   }
 
-  // Get the next drawable from the CAMetalLayer
+  // Get the next drawable from the CAMetalLayer. How long it blocks (all
+  // drawables still queued for display) is logged every 240 presents.
+  const auto drawable_wait_start = std::chrono::steady_clock::now();
   id<CAMetalDrawable> drawable = [metal_layer_ nextDrawable];
+  {
+    static uint32_t drawable_presents = 0;
+    static uint64_t drawable_wait_us = 0;
+    static uint64_t drawable_wait_max_us = 0;
+    static uint32_t drawable_waits_over_4ms = 0;
+    static auto drawable_window_start = drawable_wait_start;
+    const auto drawable_wait_end = std::chrono::steady_clock::now();
+    const uint64_t wait_us = uint64_t(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            drawable_wait_end - drawable_wait_start)
+            .count());
+    ++drawable_presents;
+    drawable_wait_us += wait_us;
+    drawable_wait_max_us = std::max(drawable_wait_max_us, wait_us);
+    if (wait_us >= 4000) {
+      ++drawable_waits_over_4ms;
+    }
+    if (drawable_presents >= 240) {
+      const double window_s =
+          std::chrono::duration<double>(drawable_wait_end -
+                                        drawable_window_start)
+              .count();
+      XELOGI(
+          "Metal present: {} presents over {:.1f} s; waiting for a drawable "
+          "{:.1f} ms in all, longest {:.1f} ms, {} waits of 4 ms or more "
+          "(maximumDrawableCount {})",
+          drawable_presents, window_s, drawable_wait_us / 1000.0,
+          drawable_wait_max_us / 1000.0, drawable_waits_over_4ms,
+          uint32_t(metal_layer_.maximumDrawableCount));
+      drawable_presents = 0;
+      drawable_wait_us = 0;
+      drawable_wait_max_us = 0;
+      drawable_waits_over_4ms = 0;
+      drawable_window_start = drawable_wait_end;
+    }
+  }
   if (!drawable) {
     XELOGW("Metal PaintAndPresentImpl failed to get drawable");
     return PaintResult::kNotPresented;

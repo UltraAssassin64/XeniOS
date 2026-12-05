@@ -10,10 +10,16 @@
 #include "xenia/kernel/xobject.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <map>
+#include <mutex>
 #include <optional>
+#include <vector>
 
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/logging.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
@@ -328,6 +334,22 @@ uint32_t XObject::TimeoutTicksToMs(int64_t timeout_ticks) {
 namespace {
 // Mirror NT-observable KTHREAD wait fields so guest code that inline-reads
 // them gets live values. Returns null for non-guest host callers.
+// Time each guest thread spends blocked in object waits, for
+// shim::LogGuestThreadWaits: with a thread's CPU time it tells waiting on
+// another thread apart from being ready to run without a core.
+struct GuestWaitStats {
+  uint32_t thread_id = 0;
+  std::string name;
+  std::atomic<uint64_t> us{0};
+  std::atomic<uint64_t> count{0};
+  std::atomic<uint64_t> max_us{0};
+};
+std::mutex guest_wait_stats_mutex;
+std::vector<GuestWaitStats*> guest_wait_stats;
+thread_local GuestWaitStats* guest_wait_self = nullptr;
+thread_local std::chrono::steady_clock::time_point guest_wait_start;
+thread_local bool guest_wait_timing = false;
+
 X_KTHREAD* WaitEnter(uint32_t wait_reason, uint32_t processor_mode,
                      uint32_t alertable) {
   // Waits can come from non-guest host threads (e.g. waiting on a thread object
@@ -344,12 +366,34 @@ X_KTHREAD* WaitEnter(uint32_t wait_reason, uint32_t processor_mode,
   kthread->wait_reason = static_cast<uint8_t>(wait_reason);
   kthread->processor_mode = static_cast<uint8_t>(processor_mode);
   kthread->alertable = alertable ? 1 : 0;
+  if (!guest_wait_self) {
+    auto* stats = new GuestWaitStats();
+    stats->thread_id = self->thread_id();
+    stats->name = self->name();
+    std::lock_guard<std::mutex> lock(guest_wait_stats_mutex);
+    guest_wait_stats.push_back(stats);
+    guest_wait_self = stats;
+  }
+  guest_wait_start = std::chrono::steady_clock::now();
+  guest_wait_timing = true;
   return kthread;
 }
 
 void WaitExit(X_KTHREAD* kthread, X_STATUS result) {
   if (!kthread) {
     return;
+  }
+  if (guest_wait_timing && guest_wait_self) {
+    guest_wait_timing = false;
+    const uint64_t us = uint64_t(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - guest_wait_start)
+            .count());
+    guest_wait_self->us.fetch_add(us, std::memory_order_relaxed);
+    guest_wait_self->count.fetch_add(1, std::memory_order_relaxed);
+    if (us > guest_wait_self->max_us.load(std::memory_order_relaxed)) {
+      guest_wait_self->max_us.store(us, std::memory_order_relaxed);
+    }
   }
   kthread->thread_state = KTHREAD_STATE_RUNNING;
   kthread->wait_result = result;
@@ -951,6 +995,52 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
   }
   return object_ref<XObject>(result);
 }
+
+namespace shim {
+void LogGuestThreadWaits() {
+  static auto last = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  const uint64_t window_us = uint64_t(
+      std::chrono::duration_cast<std::chrono::microseconds>(now - last)
+          .count());
+  last = now;
+  if (!window_us) {
+    return;
+  }
+  struct Row {
+    uint64_t us, count, max_us;
+    const GuestWaitStats* stats;
+  };
+  std::vector<Row> rows;
+  {
+    std::lock_guard<std::mutex> lock(guest_wait_stats_mutex);
+    for (GuestWaitStats* stats : guest_wait_stats) {
+      Row row{stats->us.exchange(0), stats->count.exchange(0),
+              stats->max_us.exchange(0), stats};
+      if (row.count) {
+        rows.push_back(row);
+      }
+    }
+  }
+  if (rows.empty()) {
+    return;
+  }
+  std::sort(rows.begin(), rows.end(),
+            [](const Row& a, const Row& b) { return a.count > b.count; });
+  std::string text;
+  for (size_t i = 0; i < std::min<size_t>(rows.size(), 12); ++i) {
+    const Row& row = rows[i];
+    text += fmt::format("; {:08X} {} {}% in {} waits, longest {:.1f} ms",
+                        row.stats->thread_id, row.stats->name,
+                        row.us * 100 / window_us, row.count,
+                        row.max_us / 1000.0);
+  }
+  XELOGI(
+      "Guest thread waits over {:.1f} s (time blocked in object waits, busiest "
+      "waiters first){}",
+      window_us / 1e6, text);
+}
+}  // namespace shim
 
 }  // namespace kernel
 }  // namespace xe
