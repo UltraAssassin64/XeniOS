@@ -4506,6 +4506,31 @@ CACHE and CACHE1 is rewritten every launch; later runs read from the cache.
 The wait log now adds each thread's average power (thread_selfcounts kind 6,
 falls back to kind 4).
 
+## Kernel call cost, GPU thread profile, who wakes whom (9756 log, 2026-12-05)
+
+9756 (cooled, no menu; main threads priority on): post-cap frames 44-55 ms
+(9755: 52-57), lowest ~15 fps. CPU ~335% of a core; GPU ~35 ms/frame busy at
+~70%, ~30 command buffers/frame. Kernel call counts from the thread dumps:
+audio thread F8000CD0 ~475k kernel calls/s, F8000FDC ~250k/s (a cycle of
+KeRaiseIrqlToDpcLevel, KeAcquireSpinLockAtRaisedIrql, Release, KfLowerIrql,
+RtlEnter/LeaveCriticalSection), main ~70k/s (KeTlsGetValue loops). Every
+call went through NoteKernelCall (two mach_absolute_time reads, several
+thread_local lookups) and, for calls not tagged kHighFrequency,
+PrintKernelCall formatted the whole call even though log_level 2 drops it.
+
+Changes (build after 9756):
+- kernel_call_watch_high_frequency (off): kHighFrequency exports skip
+  NoteKernelCall, so the repeat/storm watch and kernel thread dumps only see
+  the others. PrintKernelCall runs only when ShouldLog keeps its level.
+- Host threads (GPU Commands, XMA Decoder, audio workers) are sampled with the
+  guest hotspots; "Host thread hotspots since launch, <name>" lists demangled
+  host functions by share of samples.
+- XObject::NoteSignaler (events Set/Pulse, semaphores, mutants) records the
+  signaling thread; XObject::Wait charges a woken wait to it, and the wait log
+  adds "woken by N% <thread>" per row (single-object waits only).
+Next: read whom the main and render threads wait for, and what the GPU
+Commands thread spends its ~50% on.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

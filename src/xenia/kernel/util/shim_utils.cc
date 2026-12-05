@@ -25,6 +25,7 @@
 #include <mach/mach.h>
 #endif
 #if !XE_PLATFORM_WIN32
+#include <cxxabi.h>
 #include <dlfcn.h>
 #endif
 
@@ -738,6 +739,37 @@ void LogGuestFileReads() {
           : std::string());
 }
 
+#if XE_PLATFORM_APPLE && XE_ARCH_ARM64
+namespace {
+// A host function's name without its namespaces' clutter and parameters, at
+// most 90 characters: "xe::gpu::metal::MetalCommandProcessor::IssueDraw".
+std::string ShortHostSymbol(const char* mangled) {
+  int status = -1;
+  char* demangled = abi::__cxa_demangle(mangled, nullptr, nullptr, &status);
+  std::string name = (status == 0 && demangled) ? demangled : mangled;
+  std::free(demangled);
+  // Cut the parameter list: the first '(' outside template brackets.
+  int depth = 0;
+  for (size_t i = 0; i < name.size(); ++i) {
+    if (name[i] == '<') {
+      ++depth;
+    } else if (name[i] == '>') {
+      --depth;
+    } else if (name[i] == '(' && depth <= 0 && i) {
+      name.resize(i);
+      break;
+    }
+  }
+  if (name.size() > 90) {
+    name = "..." + name.substr(name.size() - 87);
+  }
+  // Commas would split the log's list.
+  std::replace(name.begin(), name.end(), ',', ';');
+  return name;
+}
+}  // namespace
+#endif  // XE_PLATFORM_APPLE && XE_ARCH_ARM64
+
 void LogGuestThreadHotspots() {
   if (!cvars::log_guest_thread_hotspots) {
     return;
@@ -760,8 +792,10 @@ void LogGuestThreadHotspots() {
   };
   std::vector<HotspotThread> hotspot_threads;
   for (auto& hotspot_xthread : hotspot_xthreads) {
-    if (hotspot_xthread->is_guest_thread() && hotspot_xthread->is_running() &&
-        hotspot_xthread->thread()) {
+    // Host threads the kernel runs (GPU Commands, XMA Decoder, audio
+    // workers) are sampled too, into host symbol totals since launch: the
+    // emulator's own CPU time, which no guest hotspot shows.
+    if (hotspot_xthread->is_running() && hotspot_xthread->thread()) {
       hotspot_threads.push_back(
           {hotspot_xthread, hotspot_xthread->thread(), {}, 0, 0});
     }
@@ -778,6 +812,10 @@ void LogGuestThreadHotspots() {
   static std::map<uint32_t, uint32_t> hotspot_totals;
   static std::map<uint64_t, uint32_t> hotspot_total_lines;
   static std::unordered_set<uint32_t> hotspot_dumped;
+  // Host threads: by thread name, the samples and where they were.
+  static std::map<std::string,
+                  std::pair<uint32_t, std::map<std::string, uint32_t>>>
+      hotspot_host_totals;
   // Each sampled function's guest end and host code size, for dumping it.
   struct HotspotFunctionInfo {
     uint32_t end_address = 0;
@@ -823,12 +861,40 @@ void LogGuestThreadHotspots() {
         if (dladdr(reinterpret_cast<void*>(hotspot_pc), &hotspot_symbol) &&
             hotspot_symbol.dli_sname) {
           hotspot_place = hotspot_symbol.dli_sname;
+          if (!hotspot_thread.xthread->is_guest_thread()) {
+            hotspot_place = ShortHostSymbol(hotspot_symbol.dli_sname);
+          }
         }
+      }
+      if (!hotspot_thread.xthread->is_guest_thread()) {
+        auto& hotspot_host = hotspot_host_totals[hotspot_thread.host_thread->name()];
+        ++hotspot_host.first;
+        ++hotspot_host.second[hotspot_place];
+        continue;
       }
       ++hotspot_thread.places[hotspot_place];
     }
   }
+  for (const auto& [hotspot_host_name, hotspot_host] : hotspot_host_totals) {
+    std::vector<std::pair<uint32_t, std::string>> hotspot_host_sorted;
+    for (const auto& [hotspot_place, hotspot_count] : hotspot_host.second) {
+      hotspot_host_sorted.emplace_back(hotspot_count, hotspot_place);
+    }
+    std::sort(hotspot_host_sorted.rbegin(), hotspot_host_sorted.rend());
+    std::string hotspot_host_text;
+    for (size_t i = 0; i < std::min<size_t>(hotspot_host_sorted.size(), 16);
+         ++i) {
+      hotspot_host_text += fmt::format(
+          "{} {} {:.1f}%", i ? "," : "", hotspot_host_sorted[i].second,
+          100.0 * hotspot_host_sorted[i].first / hotspot_host.first);
+    }
+    XELOGI("Host thread hotspots since launch, {} ({} samples):{}",
+           hotspot_host_name, hotspot_host.first, hotspot_host_text);
+  }
   for (HotspotThread& hotspot_thread : hotspot_threads) {
+    if (!hotspot_thread.xthread->is_guest_thread()) {
+      continue;
+    }
     // A thread whose samples were all in a host wait is idle.
     bool hotspot_busy = hotspot_thread.guest_samples != 0;
     for (const auto& [hotspot_place, hotspot_count] : hotspot_thread.places) {

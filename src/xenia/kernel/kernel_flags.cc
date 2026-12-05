@@ -21,6 +21,14 @@ DEFINE_uint32(
     "kernel calls, this many times in a row. 0 disables it.",
     "Logging");
 DEFINE_bool(
+    kernel_call_watch_high_frequency, false,
+    "Include high-frequency kernel calls (IRQL, spin locks, critical "
+    "sections, TLS) in kernel_call_repeat_threshold's watch and the kernel "
+    "thread dumps. Off: those calls skip the bookkeeping, which cost about "
+    "a tenth of a microsecond each on calls some audio threads make 500,000 "
+    "times a second.",
+    "Logging");
+DEFINE_bool(
     log_guest_thread_hotspots, true,
     "Diagnostics: with the Metal perf lines (every 120 frames), sample every "
     "running guest thread 16 times, 1 ms apart, and log where each one that "

@@ -613,7 +613,14 @@ struct ExportRegistrerHelper {
         new cpu::Export(ORDINAL, xe::cpu::Export::Type::kFunction, name, TAGS);
     struct X {
       static void Trampoline(PPCContext* ppc_context) {
-        const bool kernel_call_noted = cvars::kernel_call_repeat_threshold != 0;
+        // High-frequency calls (IRQL, spin locks, critical sections, TLS) are
+        // made hundreds of thousands of times a second by some games' audio
+        // threads; watching them cost two clock reads and several
+        // thread-local lookups each (kernel_call_watch_high_frequency).
+        const bool kernel_call_noted =
+            cvars::kernel_call_repeat_threshold != 0 &&
+            (!(TAGS & xe::cpu::ExportTag::kHighFrequency) ||
+             cvars::kernel_call_watch_high_frequency);
         if (kernel_call_noted) {
           NoteKernelCall(export_entry, ppc_context);
         }
@@ -626,9 +633,15 @@ struct ExportRegistrerHelper {
         // The make_tuple order is undefined per the C++ standard and
         // cause inconsitencies between msvc and clang.
         std::tuple<Ps...> params = {Ps(init)...};
+        // The call's text is built only when the log keeps it: formatting
+        // every wait and event call just to drop the line cost real time.
         if (TAGS & xe::cpu::ExportTag::kLog &&
             (!(TAGS & xe::cpu::ExportTag::kHighFrequency) ||
-             cvars::log_high_frequency_kernel_calls)) {
+             cvars::log_high_frequency_kernel_calls) &&
+            xe::logging::ShouldLog((TAGS & xe::cpu::ExportTag::kImportant)
+                                       ? xe::LogLevel::Info
+                                       : xe::LogLevel::Debug,
+                                   xe::LogSrc::Kernel)) {
           PrintKernelCall(export_entry, params);
         }
         if constexpr (std::is_void<R>::value) {

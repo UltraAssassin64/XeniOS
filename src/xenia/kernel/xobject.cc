@@ -378,6 +378,12 @@ struct GuestWaitStats {
   uint64_t core_span_us = 0;
   // CPU kinds the kernel reports (1 on a CPU with one kind).
   uint32_t core_levels = 0;
+  // Wait time by the thread whose signal ended the wait (XObject::Wait only;
+  // waits on several objects and timeouts are not charged). The owner claims
+  // the IDs; the last slot takes the rest.
+  static constexpr uint32_t kWokenBySlots = 8;
+  std::atomic<uint32_t> woken_by_id[kWokenBySlots] = {};
+  std::atomic<uint64_t> woken_by_us[kWokenBySlots] = {};
   // The thread's own last reading (only it touches these).
   GuestCoreCounts core_last[kGuestCoreLevels] = {};
   bool core_last_valid = false;
@@ -388,6 +394,9 @@ std::vector<GuestWaitStats*> guest_wait_stats;
 thread_local GuestWaitStats* guest_wait_self = nullptr;
 thread_local std::chrono::steady_clock::time_point guest_wait_start;
 thread_local bool guest_wait_timing = false;
+// The signaler of the object a successful single-object wait got, for
+// WaitExit to charge the wait to.
+thread_local uint32_t guest_wait_signaler = 0;
 
 #if XE_PLATFORM_APPLE
 using ThreadSelfCountsFn = int (*)(uint32_t kind, void* dst, size_t size);
@@ -536,6 +545,7 @@ X_KTHREAD* WaitEnter(uint32_t wait_reason, uint32_t processor_mode,
 
 void WaitExit(X_KTHREAD* kthread, X_STATUS result) {
   if (!kthread) {
+    guest_wait_signaler = 0;
     return;
   }
   if (guest_wait_timing && guest_wait_self) {
@@ -546,10 +556,31 @@ void WaitExit(X_KTHREAD* kthread, X_STATUS result) {
             .count());
     guest_wait_self->us.fetch_add(us, std::memory_order_relaxed);
     guest_wait_self->count.fetch_add(1, std::memory_order_relaxed);
+    if (guest_wait_signaler) {
+      GuestWaitStats* stats = guest_wait_self;
+      uint32_t slot = 0;
+      for (; slot < GuestWaitStats::kWokenBySlots - 1; ++slot) {
+        const uint32_t id =
+            stats->woken_by_id[slot].load(std::memory_order_relaxed);
+        if (id == guest_wait_signaler) {
+          break;
+        }
+        if (!id) {
+          stats->woken_by_id[slot].store(guest_wait_signaler,
+                                         std::memory_order_relaxed);
+          break;
+        }
+      }
+      if (slot == GuestWaitStats::kWokenBySlots - 1) {
+        stats->woken_by_id[slot].store(UINT32_MAX, std::memory_order_relaxed);
+      }
+      stats->woken_by_us[slot].fetch_add(us, std::memory_order_relaxed);
+    }
     if (us > guest_wait_self->max_us.load(std::memory_order_relaxed)) {
       guest_wait_self->max_us.store(us, std::memory_order_relaxed);
     }
   }
+  guest_wait_signaler = 0;
   kthread->thread_state = KTHREAD_STATE_RUNNING;
   kthread->wait_result = result;
 }
@@ -586,6 +617,16 @@ X_STATUS CooperativeWait(GuestScheduler* scheduler, X_KTHREAD* kthread,
   }
 }
 }  // namespace
+
+void XObject::NoteSignaler() {
+  uint32_t id = UINT32_MAX - 1;  // A thread outside the guest's.
+  if (XThread::IsInThread()) {
+    id = XThread::GetCurrentThread()->thread_id();
+  }
+  if (last_signaler_.load(std::memory_order_relaxed) != id) {
+    last_signaler_.store(id, std::memory_order_relaxed);
+  }
+}
 
 X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
                        uint32_t alertable, uint64_t* opt_timeout) {
@@ -677,6 +718,7 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
       }
       if (result == xe::threading::WaitResult::kSuccess) {
         WaitCallback();
+        guest_wait_signaler = last_signaler();
         WaitExit(kthread, X_STATUS_SUCCESS);
         return X_STATUS_SUCCESS;
       }
@@ -1185,6 +1227,8 @@ void LogGuestThreadWaits() {
 #endif
   struct Row {
     uint64_t us, count, max_us, sleep_us, sleep_count;
+    // (us, thread ID) of the threads whose signals ended waits.
+    std::vector<std::pair<uint64_t, uint32_t>> woken_by;
     uint32_t thread_id;
     std::string name;
     GuestCoreCounts core[kGuestCoreLevels];
@@ -1201,12 +1245,21 @@ void LogGuestThreadWaits() {
               stats->max_us.exchange(0),
               stats->sleep_us.exchange(0),
               stats->sleep_count.exchange(0),
+              {},
               stats->thread_id,
               stats->name,
               {},
               stats->core_span_us,
               stats->core_levels,
               0.0};
+      for (uint32_t slot = 0; slot < GuestWaitStats::kWokenBySlots; ++slot) {
+        const uint64_t woken_us = stats->woken_by_us[slot].exchange(0);
+        if (woken_us) {
+          row.woken_by.emplace_back(woken_us,
+                                    stats->woken_by_id[slot].load());
+        }
+      }
+      std::sort(row.woken_by.rbegin(), row.woken_by.rend());
       std::memcpy(row.core, stats->core_delta, sizeof(row.core));
       std::memset(stats->core_delta, 0, sizeof(stats->core_delta));
       stats->core_span_us = 0;
@@ -1222,6 +1275,11 @@ void LogGuestThreadWaits() {
   if (rows.empty()) {
     return;
   }
+  // Names for the woken-by lists.
+  std::map<uint32_t, std::string> names;
+  for (const Row& row : rows) {
+    names[row.thread_id] = row.name;
+  }
   // Busiest on the CPU first, then by waits.
   std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
     if (a.cpu_us != b.cpu_us) {
@@ -1236,6 +1294,25 @@ void LogGuestThreadWaits() {
         "; {:08X} {}: waits {}% ({}, longest {:.1f} ms), sleeps {}% ({})",
         row.thread_id, row.name, row.us * 100 / window_us, row.count,
         row.max_us / 1000.0, row.sleep_us * 100 / window_us, row.sleep_count);
+    // Whose signal the waits ended on: the thread this one waits for.
+    for (size_t j = 0; j < std::min<size_t>(row.woken_by.size(), 3); ++j) {
+      const auto& [woken_us, woken_id] = row.woken_by[j];
+      const uint64_t woken_percent = woken_us * 100 / window_us;
+      if (!woken_percent) {
+        break;
+      }
+      std::string who;
+      if (woken_id == UINT32_MAX) {
+        who = "others";
+      } else if (woken_id == UINT32_MAX - 1) {
+        who = "a host thread";
+      } else {
+        auto it = names.find(woken_id);
+        who = it != names.end() ? it->second : fmt::format("{:08X}", woken_id);
+      }
+      text += fmt::format("{} {}% {}", j ? "," : ", woken by", woken_percent,
+                          who);
+    }
     // CPU time on each kind of core, as a share of the time the readings
     // span (a thread that went long without waiting or sleeping is read
     // late), with its clock and instructions per cycle.
