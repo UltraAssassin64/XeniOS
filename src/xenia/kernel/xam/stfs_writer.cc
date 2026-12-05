@@ -628,6 +628,11 @@ bool BuildConPackage(const PackageOptions& options, const std::vector<PackageFil
     header[kOffsetTransferFlags] = uint8_t(options.transfer_flags);
   }
   StoreBE32(header + kOffsetHeaderSize, uint32_t(kHeaderSize));
+  // A size the template kept goes with the new blocks (as Horizon does).
+  if (std::any_of(header + kOffsetContentSize, header + kOffsetContentSize + 8,
+                  [](uint8_t b) { return b != 0; })) {
+    StoreBE64(header + kOffsetContentSize, uint64_t(out->size() - kHeaderPaddedSize));
+  }
   StoreBE32(header + kOffsetContentType, options.content_type);
   StoreBE32(header + kOffsetTitleId, options.title_id);
   StoreBE64(header + kOffsetProfileId, options.profile_id);
