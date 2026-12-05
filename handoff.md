@@ -4531,6 +4531,27 @@ Changes (build after 9756):
 Next: read whom the main and render threads wait for, and what the GPU
 Commands thread spends its ~50% on.
 
+## Multi-object waits polled every 1 ms (9757 logs, 2026-12-05)
+
+9757 (two cooled runs, 01-06-55 and 01-10-33): same shape as every GTA run
+since 9749: ~33 ms until the P-core cap at ~60 s of play, 55-65 ms for about a
+minute (heavier scene there too: draw fragment time 11 -> 21 ms/frame), then
+40-44 ms with the GPU >100% busy (GPU time per frame 36 -> 44 ms after the
+cap). Wait log "woken by": every worker thread (C60, C80/84/88, C8C render
+thread, 1014/1018/101C, FE4) is woken by the main thread F8000008, so the main
+thread is the CPU critical path (E core 2.02 GHz, IPC ~1.27, ~47% CPU, ~50%
+waiting). Its samples: 702 in __semwait_signal (nanosleep) vs 108 in
+__psynch_cvwait: its waits were mostly PosixConditionBase::WaitMultiple, which
+polled with sleep_for(1 ms) because each object has its own condition
+variable. Audio Worker (host) the same.
+
+Fix (build after 9757): multi_wait_event_driven (on, Kernel): WaitMultiple
+sleeps on a shared condition variable that every Signal/Release/thread exit
+bumps (NotifyMultiWaiters, only while a multi-wait is in progress), still
+capped at 1 ms per sleep as a safety net. Also: woken-by slots restart each
+report; the GPU Commands thread (which runs the hotspot logger and so could not
+sample itself) is sampled every 2 ms by a helper thread.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

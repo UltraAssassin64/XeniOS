@@ -384,6 +384,9 @@ struct GuestWaitStats {
   static constexpr uint32_t kWokenBySlots = 8;
   std::atomic<uint32_t> woken_by_id[kWokenBySlots] = {};
   std::atomic<uint64_t> woken_by_us[kWokenBySlots] = {};
+  // The report the IDs were claimed in (owner only): each report starts the
+  // slots afresh, so threads seen while loading don't hold them all.
+  uint32_t woken_by_report = 0;
   // The thread's own last reading (only it touches these).
   GuestCoreCounts core_last[kGuestCoreLevels] = {};
   bool core_last_valid = false;
@@ -397,6 +400,7 @@ thread_local bool guest_wait_timing = false;
 // The signaler of the object a successful single-object wait got, for
 // WaitExit to charge the wait to.
 thread_local uint32_t guest_wait_signaler = 0;
+std::atomic<uint32_t> guest_wait_report{0};
 
 #if XE_PLATFORM_APPLE
 using ThreadSelfCountsFn = int (*)(uint32_t kind, void* dst, size_t size);
@@ -558,6 +562,14 @@ void WaitExit(X_KTHREAD* kthread, X_STATUS result) {
     guest_wait_self->count.fetch_add(1, std::memory_order_relaxed);
     if (guest_wait_signaler) {
       GuestWaitStats* stats = guest_wait_self;
+      const uint32_t report =
+          guest_wait_report.load(std::memory_order_relaxed);
+      if (stats->woken_by_report != report) {
+        stats->woken_by_report = report;
+        for (auto& woken_id : stats->woken_by_id) {
+          woken_id.store(0, std::memory_order_relaxed);
+        }
+      }
       uint32_t slot = 0;
       for (; slot < GuestWaitStats::kWokenBySlots - 1; ++slot) {
         const uint32_t id =
@@ -1272,6 +1284,7 @@ void LogGuestThreadWaits() {
       }
     }
   }
+  guest_wait_report.fetch_add(1, std::memory_order_relaxed);
   if (rows.empty()) {
     return;
   }

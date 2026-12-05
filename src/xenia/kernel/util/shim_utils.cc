@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -191,12 +192,10 @@ namespace {
 // The host program counter of another thread, read while it is stopped for
 // a moment; nothing that could take a lock runs while it is stopped. Apple
 // ARM64 only; 0 elsewhere or on failure.
-uint64_t SampleKernelCallHostPc(
-    xe::threading::Thread* kernel_call_host_thread) {
+uint64_t SampleHostPcOfPort(uint64_t kernel_call_system_id) {
   uint64_t kernel_call_host_pc = 0;
 #if XE_PLATFORM_APPLE && XE_ARCH_ARM64
-  const mach_port_t kernel_call_port =
-      mach_port_t(kernel_call_host_thread->system_id());
+  const mach_port_t kernel_call_port = mach_port_t(kernel_call_system_id);
   if (kernel_call_port &&
       kernel_call_port != xe::threading::current_thread_system_id() &&
       thread_suspend(kernel_call_port) == KERN_SUCCESS) {
@@ -213,6 +212,11 @@ uint64_t SampleKernelCallHostPc(
   }
 #endif
   return kernel_call_host_pc;
+}
+
+uint64_t SampleKernelCallHostPc(
+    xe::threading::Thread* kernel_call_host_thread) {
+  return SampleHostPcOfPort(kernel_call_host_thread->system_id());
 }
 
 }  // namespace
@@ -775,6 +779,73 @@ void LogGuestThreadHotspots() {
     return;
   }
 #if XE_PLATFORM_APPLE && XE_ARCH_ARM64
+  // The calling thread (GPU Commands) cannot stop itself to be sampled: a
+  // helper thread samples it every 2 ms, recording only the program counter
+  // while it is stopped, and its totals since launch are logged here. The
+  // helper ends once these reports stop for 30 s (the title closed).
+  static std::mutex self_mutex;
+  static std::unordered_map<uint64_t, uint32_t> self_pcs;
+  static uint32_t self_samples = 0;
+  static std::string self_name;
+  static std::atomic<uint64_t> self_last_report_ms{0};
+  self_last_report_ms.store(Clock::QueryHostUptimeMillis());
+  if (self_name.empty()) {
+    if (xe::threading::Thread* self_thread =
+            xe::threading::Thread::GetCurrentThread()) {
+      self_name = self_thread->name();
+      const uint64_t self_port = self_thread->system_id();
+      std::thread([self_port] {
+        while (Clock::QueryHostUptimeMillis() -
+                   self_last_report_ms.load() <
+               30000) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          const uint64_t pc = SampleHostPcOfPort(self_port);
+          if (!pc) {
+            continue;
+          }
+          std::lock_guard<std::mutex> self_lock(self_mutex);
+          ++self_pcs[pc];
+          ++self_samples;
+        }
+      }).detach();
+    } else {
+      self_name = "?";
+    }
+  }
+  {
+    std::unordered_map<uint64_t, uint32_t> self_copy;
+    uint32_t self_total;
+    {
+      std::lock_guard<std::mutex> self_lock(self_mutex);
+      self_copy = self_pcs;
+      self_total = self_samples;
+    }
+    if (self_total) {
+      std::map<std::string, uint32_t> self_places;
+      for (const auto& [self_pc, self_count] : self_copy) {
+        std::string self_place = "?";
+        Dl_info self_symbol;
+        if (dladdr(reinterpret_cast<void*>(self_pc), &self_symbol) &&
+            self_symbol.dli_sname) {
+          self_place = ShortHostSymbol(self_symbol.dli_sname);
+        }
+        self_places[self_place] += self_count;
+      }
+      std::vector<std::pair<uint32_t, std::string>> self_sorted;
+      for (const auto& [self_place, self_count] : self_places) {
+        self_sorted.emplace_back(self_count, self_place);
+      }
+      std::sort(self_sorted.rbegin(), self_sorted.rend());
+      std::string self_text;
+      for (size_t i = 0; i < std::min<size_t>(self_sorted.size(), 24); ++i) {
+        self_text += fmt::format("{} {} {:.1f}%", i ? "," : "",
+                                 self_sorted[i].second,
+                                 100.0 * self_sorted[i].first / self_total);
+      }
+      XELOGI("Host thread hotspots since launch, {} ({} samples):{}",
+             self_name, self_total, self_text);
+    }
+  }
   auto& hotspot_global = xe::global_critical_region::mutex();
   if (!hotspot_global.try_lock()) {
     return;
