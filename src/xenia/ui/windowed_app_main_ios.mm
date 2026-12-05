@@ -104,14 +104,14 @@ DEFINE_bool(ios_keyboard_prompt, true,
             "Show the on-screen keyboard prompt when a game asks for text. Off: "
             "the prompt is cancelled at once.",
             "UI");
-DEFINE_string(ios_app_theme, "native",
+DEFINE_string(ios_app_theme, "console",
               "Look of the app's own screens: native (iOS) or console (the "
               "profiles, achievements, patches and XeniOS Guide drawn like the "
               "Xbox-style prompts, in their dark or light theme). Choosing "
               "console turns ios_console_prompts on; it can be turned off "
               "again.",
               "UI");
-DEFINE_bool(ios_console_prompts, false,
+DEFINE_bool(ios_console_prompts, true,
             "Draw a game's sign-in, text entry, storage device and message "
             "prompts in the app, console style, navigable with a controller or "
             "by touch, in place of the iOS alerts.",
@@ -725,6 +725,8 @@ enum class IOSConfigAction {
   kRemoveBackgrounds,
   // The imported UI packs, and export.
   kOpenUIPacks,
+  // Puts back the settings the update to the new UI changed.
+  kRestoreUIUpdateBackup,
   // Shows the achievement pop-up and plays its sound, unlocking nothing.
   kTestAchievement,
 };
@@ -759,6 +761,13 @@ struct IOSConfigItem {
   int64_t slider_max = 0;
   int64_t slider_step = 1;
   std::string slider_format;
+  // The value when the page was built: saving writes only rows changed since,
+  // so a page left open doesn't put back what was changed elsewhere (the
+  // theme from the Guide, say).
+  bool has_original = false;
+  bool original_bool = false;
+  int64_t original_choice = 0;
+  std::string original_string;
 };
 
 struct IOSConfigSection {
@@ -1109,7 +1118,22 @@ std::string GetConfigVarString(const std::string& key, const std::string& fallba
   if (!var) {
     return fallback;
   }
-  return TrimAscii(var->config_value());
+  // A string comes back as TOML ('console', or "..." when escaped): the
+  // value itself is what the settings rows compare with. Read as quoted, a
+  // choice row matched none of its values, showed its default and saved the
+  // default back (which turned the Console theme back to native whenever
+  // UI & Theme was saved).
+  const std::string text = TrimAscii(var->config_value());
+  if (text.size() >= 2 && (text.front() == '\'' || text.front() == '"')) {
+    try {
+      toml::table parsed = toml::parse("v = " + text);
+      if (auto value = parsed["v"].value<std::string>()) {
+        return *value;
+      }
+    } catch (const std::exception&) {
+    }
+  }
+  return text;
 }
 
 bool ParseBoolString(const std::string& text, bool* value_out) {
@@ -2036,6 +2060,87 @@ static void XeniaSetGameArtCrops(uint32_t title_id, CGRect vertical, CGRect wide
     [crops removeObjectForKey:key];
   }
   [defaults setObject:crops forKey:@"XeniaGameArtCrops"];
+}
+
+// ---- The update to the new UI: on the first launch of a build with it
+// (fresh or over an older build, whose config may say native, or lack these
+// settings), the Console theme and the new UI's settings are switched on and
+// the config is saved again so it lists every new option. What they were is
+// kept, for Settings > UI & Theme > Restore Settings From Before the Update.
+
+static NSString* const kXeniaUIDefaultsVersionKey = @"XeniaUIDefaultsVersion";
+static NSString* const kXeniaUIUpdateBackupKey = @"XeniaUIUpdateBackup";
+static NSString* const kXeniaUIUpdateNoticeKey = @"XeniaUIUpdateNotice";
+// Raise to apply a later set of defaults once more.
+static const NSInteger kXeniaUIDefaultsVersion = 1;
+
+struct XeniaUIDefault {
+  const char* key;
+  bool is_bool;
+  const char* value;
+};
+static const XeniaUIDefault kXeniaUIDefaults[] = {
+    {"ios_app_theme", false, "console"},
+    {"ios_console_prompts", true, "true"},
+    {"ios_prompt_sounds", true, "true"},
+    {"ios_boot_animation", true, "true"},
+    {"show_achievement_notification", true, "true"},
+};
+
+static bool XeniaHasUIUpdateBackup() {
+  return [[NSUserDefaults standardUserDefaults] dictionaryForKey:kXeniaUIUpdateBackupKey].count >
+         0;
+}
+
+static void XeniaSetUIDefault(const XeniaUIDefault& setting, const std::string& value) {
+  if (setting.is_bool) {
+    bool on = false;
+    if (ParseBoolString(value, &on)) {
+      SetConfigVarBool(setting.key, on);
+    }
+  } else {
+    SetConfigVarString(setting.key, value);
+  }
+}
+
+static void XeniaApplyUIUpdateDefaults() {
+  NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+  if ([defaults integerForKey:kXeniaUIDefaultsVersionKey] >= kXeniaUIDefaultsVersion) {
+    return;
+  }
+  NSMutableDictionary* backup = [NSMutableDictionary dictionary];
+  for (const XeniaUIDefault& setting : kXeniaUIDefaults) {
+    if (!HasConfigVar(setting.key)) {
+      continue;
+    }
+    const std::string before = GetConfigVarString(setting.key, "");
+    if (ToLowerAsciiCopy(before) != setting.value) {
+      backup[ToNSString(setting.key)] = ToNSString(before);
+      XeniaSetUIDefault(setting, setting.value);
+    }
+  }
+  config::SaveConfig();
+  [defaults setInteger:kXeniaUIDefaultsVersion forKey:kXeniaUIDefaultsVersionKey];
+  if (backup.count) {
+    [defaults setObject:backup forKey:kXeniaUIUpdateBackupKey];
+    [defaults setBool:YES forKey:kXeniaUIUpdateNoticeKey];
+    XELOGI("UI update: new UI defaults applied, earlier values kept ({} settings)",
+           size_t(backup.count));
+  }
+}
+
+static void XeniaRestoreUIUpdateBackup() {
+  NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+  NSDictionary* backup = [defaults dictionaryForKey:kXeniaUIUpdateBackupKey];
+  for (const XeniaUIDefault& setting : kXeniaUIDefaults) {
+    id value = backup[ToNSString(setting.key)];
+    if ([value isKindOfClass:[NSString class]]) {
+      XeniaSetUIDefault(setting, [value UTF8String]);
+    }
+  }
+  config::SaveConfig();
+  [defaults removeObjectForKey:kXeniaUIUpdateBackupKey];
+  [defaults removeObjectForKey:kXeniaUIUpdateNoticeKey];
 }
 
 // ---- Library backgrounds: the files chosen in the ui folders (bg_library,
@@ -4868,6 +4973,12 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                          "Dark or light, for the console screens, the library and the "
                          "Xbox-style prompts.",
                          "dark", {{"Dark", "dark"}, {"Light", "light"}});
+  if (XeniaHasUIUpdateBackup()) {
+    AddActionSetting(theme.items, IOSConfigAction::kRestoreUIUpdateBackup,
+                     "Restore Settings From Before the Update…",
+                     "The update turned on the Console theme and the new UI. This puts your "
+                     "earlier theme and UI settings back.");
+  }
   sections.push_back(std::move(theme));
 
   IOSConfigSection library;
@@ -5222,6 +5333,14 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
 
   AddAllConfigVarSettings(sections);
 
+  for (IOSConfigSection& section : sections) {
+    for (IOSConfigItem& item : section.items) {
+      item.has_original = true;
+      item.original_bool = item.bool_value;
+      item.original_choice = item.choice_value;
+      item.original_string = item.string_value;
+    }
+  }
   return sections;
 }
 
@@ -5266,6 +5385,11 @@ bool ApplyIOSConfigSections(const std::vector<IOSConfigSection>& sections) {
   const bool prompts_before = cvars::ios_console_prompts;
   for (const IOSConfigSection& section : sections) {
     for (const IOSConfigItem& item : section.items) {
+      if (item.has_original && item.bool_value == item.original_bool &&
+          item.choice_value == item.original_choice &&
+          item.string_value == item.original_string) {
+        continue;  // Not changed on this page.
+      }
       switch (item.control_type) {
         case IOSConfigControlType::kToggle:
           if (item.storage == IOSConfigStorage::kUserDefaults) {
@@ -5490,6 +5614,7 @@ toml::table BuildGameConfigTable(const std::vector<IOSConfigSection>& sections,
 // and files from before them moved in), the achievement sound moved in, and
 // ui.toml's settings into the config variables.
 void XeniaPrepareUIAssets() {
+  XeniaApplyUIUpdateDefaults();
   xe::ui::ios::ReloadUIAssets();
   XeniaMoveAchievementSound();
   XeniaSyncUIAssetSettings(true);
@@ -10245,6 +10370,25 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
         };
         [self.navigationController pushViewController:packs animated:YES];
       } break;
+      case IOSConfigAction::kRestoreUIUpdateBackup: {
+        UIAlertController* confirm = [UIAlertController
+            alertControllerWithTitle:@"Restore Earlier Settings?"
+                             message:@"The app theme, Xbox-style prompts, UI sounds, boot "
+                                     @"animation and achievement pop-up go back to how they "
+                                     @"were before the update. You can change them again here."
+                      preferredStyle:UIAlertControllerStyleAlert];
+        __block XeniaConfigViewController* weak_self = self;
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Restore"
+                                                    style:UIAlertActionStyleDefault
+                                                  handler:^(__unused UIAlertAction* action) {
+                                                    XeniaRestoreUIUpdateBackup();
+                                                    [weak_self reloadSectionsAfterPack];
+                                                  }]];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                                    style:UIAlertActionStyleCancel
+                                                  handler:nil]];
+        [self presentViewController:confirm animated:YES completion:nil];
+      } break;
       case IOSConfigAction::kRemoveBackgrounds:
       case IOSConfigAction::kImportUISoundPack:
       case IOSConfigAction::kRemoveUISounds:
@@ -12105,12 +12249,31 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
   XeniaPlayBootVideo(self.view, url, cvars::mute ? YES : NO, ^{
     weak_self->boot_video_active_ = NO;
     weak_self->boot_video_wait_release_ = YES;
+    [weak_self showUIUpdateNoticeIfNeeded];
     // The library comes in once the animation is done.
     if (weak_self->console_library_view_) {
       weak_self->console_library_view_.backgroundPaused = weak_self.launcherOverlay.hidden;
       [weak_self->console_library_view_ playEntrance];
     }
   });
+}
+
+// Once, after the update to the new UI changed settings: what changed and
+// how to go back.
+- (void)showUIUpdateNoticeIfNeeded {
+  NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+  if (![defaults boolForKey:kXeniaUIUpdateNoticeKey] || self.presentedViewController) {
+    return;
+  }
+  [defaults removeObjectForKey:kXeniaUIUpdateNoticeKey];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(1.2 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   xe_present_ok_alert(
+                       self, @"XeniOS Updated",
+                       @"The Console theme, the Xbox-style prompts and the new UI are on. To go "
+                       @"back to your earlier settings: Settings > Interface > UI & Theme > "
+                       @"Restore Settings From Before the Update.");
+                 });
 }
 
 // The theme's boot video: one of those chosen in ui/boot_light or
@@ -12150,6 +12313,9 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
 
 - (void)viewDidAppear:(BOOL)animated {
   [super viewDidAppear:animated];
+  if (!boot_video_active_) {
+    [self showUIUpdateNoticeIfNeeded];
+  }
   [self startCompatFetchIfNeeded];
   xe_request_current_orientation(self);
 }

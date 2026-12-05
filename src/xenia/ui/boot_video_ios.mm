@@ -39,8 +39,10 @@
     player_.muted = muted;
     player_.actionAtItemEnd = AVPlayerActionAtItemEndPause;
     layer_ = [[AVPlayerLayer playerLayerWithPlayer:player_] retain];
-    layer_.videoGravity = AVLayerVideoGravityResizeAspect;
+    // The whole screen, whatever its shape: the video's edges are cropped.
+    layer_.videoGravity = AVLayerVideoGravityResizeAspectFill;
     layer_.frame = self.bounds;
+    layer_.opacity = 0;
     [self.layer addSublayer:layer_];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(reachedEnd:)
@@ -77,6 +79,13 @@
 
 - (void)start {
   [player_ play];
+  // Up out of black.
+  CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+  fade.fromValue = @0;
+  fade.toValue = @1;
+  fade.duration = 0.6;
+  layer_.opacity = 1;
+  [layer_ addAnimation:fade forKey:@"fade"];
   // A controller's A, B or Start skips it; the link holds a reference to
   // the view, dropped in finish.
   link_ = [CADisplayLink displayLinkWithTarget:self selector:@selector(pollControllers:)];
@@ -124,18 +133,31 @@
   [NSObject cancelPreviousPerformRequestsWithTarget:self];
   [link_ invalidate];
   link_ = nil;
-  [UIView animateWithDuration:0.35
-      animations:^{
-        self.alpha = 0;
-      }
-      completion:^(__unused BOOL finished) {
-        [player_ pause];
-        void (^done)(void) = [[_done retain] autorelease];
-        [self removeFromSuperview];
-        if (done) {
-          done();
+  // Down to black; what's next starts under the black, which then fades.
+  [CATransaction begin];
+  [CATransaction setCompletionBlock:^{
+    [player_ pause];
+    void (^done)(void) = [[_done retain] autorelease];
+    if (done) {
+      done();
+    }
+    [UIView animateWithDuration:0.6
+        delay:0.05
+        options:UIViewAnimationOptionCurveEaseOut
+        animations:^{
+          self.alpha = 0;
         }
-      }];
+        completion:^(__unused BOOL finished) {
+          [self removeFromSuperview];
+        }];
+  }];
+  CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+  fade.fromValue = @([layer_.presentationLayer opacity]);
+  fade.toValue = @0;
+  fade.duration = 0.45;
+  layer_.opacity = 0;
+  [layer_ addAnimation:fade forKey:@"fade"];
+  [CATransaction commit];
 }
 
 @end

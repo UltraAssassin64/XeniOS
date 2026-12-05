@@ -314,7 +314,7 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   focus_ = games_.count ? std::clamp<NSInteger>(focus, 0, NSInteger(games_.count) - 1) : -1;
   [self rebuild];
   if (games_.count &&
-      (entrance_pending_ || CACurrentMediaTime() - entrance_started_ < 0.45)) {
+      (entrance_pending_ || CACurrentMediaTime() - entrance_started_ < 0.9)) {
     [self playEntrance];
   }
 }
@@ -1437,46 +1437,43 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
   }
   entrance_pending_ = NO;
   entrance_started_ = CACurrentMediaTime();
-  // The header and footer fade up, the art fades in, and the games pop up
-  // into place one after another, as My Games fills on the dashboard.
-  for (UIView* view in @[ header_, footer_ ]) {
-    view.alpha = 0;
-  }
-  [UIView animateWithDuration:0.3
-                   animations:^{
-                     header_.alpha = 1;
-                     footer_.alpha = 1;
-                   }];
+  // As the Metro dashboard comes up: everything pops into place with a
+  // little overshoot, in a wave from left to right - the header's pieces,
+  // the art, the games and the footer's buttons.
+  NSMutableArray<UIView*>* pieces = [NSMutableArray array];
+  [pieces addObjectsFromArray:header_.subviews];
+  [pieces addObjectsFromArray:footer_.subviews];
   if (hero_) {
-    hero_.alpha = 0;
-    hero_.transform = CGAffineTransformMakeScale(1.04, 1.04);
-    [UIView animateWithDuration:0.55
-                          delay:0.05
-                        options:UIViewAnimationOptionCurveEaseOut |
-                                UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-                       hero_.alpha = 1;
-                       hero_.transform = CGAffineTransformIdentity;
-                     }
-                     completion:nil];
+    [pieces addObject:hero_];
   }
-  NSArray<UIControl*>* views = card_views_.count ? card_views_ : grid_views_;
-  const CGRect visible = [body_ convertRect:body_.bounds toView:nil];
-  NSInteger order = 0;
-  for (UIControl* view in views) {
+  NSArray<UIControl*>* games = card_views_.count ? card_views_ : grid_views_;
+  const CGRect visible = CGRectInset([body_ convertRect:body_.bounds toView:nil], -40, -40);
+  for (UIControl* view in games) {
+    if (CGRectIntersectsRect([view.superview convertRect:view.frame toView:nil], visible)) {
+      [pieces addObject:view];
+    }
+  }
+  const CGFloat width = std::max<CGFloat>(self.bounds.size.width, 1);
+  for (UIView* view in pieces) {
+    // Hairlines and full-width backings just fade.
     const CGRect frame = [view.superview convertRect:view.frame toView:nil];
-    if (!CGRectIntersectsRect(frame, CGRectInset(visible, -40, -40))) {
+    const BOOL wide = frame.size.width > width * 0.9 || frame.size.height < 3;
+    const CGFloat target_alpha = view.alpha;
+    if (target_alpha <= 0.01 || view.hidden) {
       continue;
     }
-    const CGFloat target_alpha = view.alpha;
     const CGAffineTransform target = view.transform;
+    const NSTimeInterval delay =
+        0.08 + 0.55 * std::clamp<CGFloat>(CGRectGetMinX(frame) / width, 0, 1);
     view.alpha = 0;
-    view.transform = CGAffineTransformConcat(
-        target, CGAffineTransformConcat(CGAffineTransformMakeScale(0.86, 0.86),
-                                        CGAffineTransformMakeTranslation(0, 22)));
-    [UIView animateWithDuration:0.55
-                          delay:0.12 + std::min<NSInteger>(order, 14) * 0.04
-         usingSpringWithDamping:0.72
+    if (!wide) {
+      view.transform = CGAffineTransformConcat(
+          target, CGAffineTransformConcat(CGAffineTransformMakeScale(0.82, 0.82),
+                                          CGAffineTransformMakeTranslation(24, 0)));
+    }
+    [UIView animateWithDuration:wide ? 0.35 : 0.6
+                          delay:delay
+         usingSpringWithDamping:wide ? 1.0 : 0.58
           initialSpringVelocity:0
                         options:UIViewAnimationOptionAllowUserInteraction
                      animations:^{
@@ -1484,7 +1481,6 @@ uint32_t CaseRGB(XeniaPromptTheme theme) {
                        view.transform = target;
                      }
                      completion:nil];
-    ++order;
   }
 }
 

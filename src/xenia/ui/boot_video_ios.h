@@ -10,7 +10,8 @@
 #ifndef XENIA_UI_BOOT_VIDEO_IOS_H_
 #define XENIA_UI_BOOT_VIDEO_IOS_H_
 
-// The boot animation: a video played full screen over the app as it starts,
+// The boot animation: a video filling the screen (cropped to its shape) over
+// the app as it starts, coming up out of black and going back to black,
 // skipped by a tap or a controller's A, B or Start.
 
 #import <UIKit/UIKit.h>
@@ -19,9 +20,10 @@
 extern "C" {
 #endif
 
-// Plays |url| over |host| (filling it, on black) and fades out at its end or
-// when skipped, then calls |done| (main queue). |muted| silences it. Does
-// nothing but call |done| when the video can't be read.
+// Plays |url| over |host|, filling it, fading in from black; at its end or
+// when skipped it fades to black, calls |done| (main queue, for what comes
+// up next) and the black then fades away. |muted| silences it. Does nothing
+// but call |done| when the video can't be read.
 void XeniaPlayBootVideo(UIView* host, NSURL* url, BOOL muted, void (^done)(void));
 
 // The bundled boot video for a theme (ui_boot/boot_<light|dark>.*), else the

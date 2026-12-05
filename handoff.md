@@ -4335,6 +4335,26 @@ Changes:
 - Planned, not built: theme following the system appearance; the
   360-style sign-in screen after boot (Always / Until first sign-in / Never).
 
+## M's UI feedback round (2026-12-05)
+
+- Boot video fills the screen (aspect fill, edges cropped), comes up out of
+  black and goes back to black; the library's entrance runs under the black
+  as it fades. Entrance is now a Metro-style left-to-right wave: header and
+  footer pieces, the art and the visible games pop in with a spring overshoot,
+  delayed by their x position.
+- Root cause of "Game Art reverts to native": GetConfigVarString returned
+  string cvars TOML-quoted ('console'), so every string choice row showed its
+  default and Save wrote the default back (ios_app_theme -> native). Now
+  unquoted; and saving writes only rows changed since the page was built
+  (IOSConfigItem has_original/original_*).
+- Update check: ios_app_theme default console, ios_console_prompts default
+  true. First launch of this build (NSUserDefaults XeniaUIDefaultsVersion < 1)
+  sets the new UI defaults (kXeniaUIDefaults), saves the config so it lists
+  every option, keeps earlier values in XeniaUIUpdateBackup, shows a notice
+  once; UI & Theme > Restore Settings From Before the Update puts them back.
+- Console screens' messages sit right of the button legend instead of
+  replacing it.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

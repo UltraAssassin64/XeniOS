@@ -3799,3 +3799,12 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
 - Boot animation in the ui folders: `UIAssetFolder::kBootLight`, `kBootDark`
   (folders `ui/boot_light`, `ui/boot_dark`, [boot] in ui.toml),
   `IsBootFolder`, `IsSoundFolder`; page `isBoot`.
+- UI feedback round (2026-12-05): `has_original`, `original_bool`,
+  `original_choice`, `original_string` (IOSConfigItem); `kRestoreUIUpdateBackup`,
+  `kXeniaUIDefaultsVersionKey`, `kXeniaUIUpdateBackupKey`,
+  `kXeniaUIUpdateNoticeKey`, `kXeniaUIDefaultsVersion`, `XeniaUIDefault`,
+  `kXeniaUIDefaults`, `XeniaHasUIUpdateBackup`, `XeniaSetUIDefault`,
+  `XeniaApplyUIUpdateDefaults`, `XeniaRestoreUIUpdateBackup`,
+  `showUIUpdateNoticeIfNeeded`; NSUserDefaults `XeniaUIDefaultsVersion`,
+  `XeniaUIUpdateBackup`, `XeniaUIUpdateNotice`; console screens
+  `message_beside_legend_`.

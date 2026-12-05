@@ -165,6 +165,9 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
   UIView* card_pane_;
   UIView* legend_;
   UILabel* message_label_;
+  // The message sits right of the legend when there's room, so the buttons
+  // stay usable.
+  BOOL message_beside_legend_;
   UIView* busy_view_;
   BOOL active_;
   BOOL dismissing_;
@@ -944,7 +947,18 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
 
   UILabel* message =
       MakeLabel(@"", [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold], p.foot_text);
-  message.frame = CGRectMake(20, 0, width - 40, 44);
+  // Right of the legend's buttons, right-aligned; over them only when the
+  // footer is too narrow.
+  const CGFloat message_x = std::max<CGFloat>(x, 20);
+  message_beside_legend_ = width - 20 - message_x >= 160;
+  if (message_beside_legend_) {
+    message.frame = CGRectMake(message_x, 0, width - 20 - message_x, 44);
+    message.textAlignment = NSTextAlignmentRight;
+    message.adjustsFontSizeToFitWidth = YES;
+    message.minimumScaleFactor = 0.75;
+  } else {
+    message.frame = CGRectMake(20, 0, width - 40, 44);
+  }
   message.hidden = YES;
   [footer addSubview:message];
   message_label_ = message;
@@ -1162,7 +1176,7 @@ UIView* MakeArt(UIImage* image, NSString* initials, uint32_t tile_rgb, CGFloat s
   }
   message_label_.text = message;
   message_label_.hidden = NO;
-  legend_.hidden = YES;
+  legend_.hidden = !message_beside_legend_ || busy_;
   const NSUInteger generation = ++message_generation_;
   UILabel* label = message_label_;
   UIView* legend = legend_;
