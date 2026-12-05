@@ -93,6 +93,27 @@ DEFINE_bool(a64_vmx_nan_fixup_in_tail, true,
             "fewer instructions; only where FPCR.FZ flushes denormal inputs.",
             "a64");
 
+DEFINE_bool(a64_mmio_call_in_tail, true,
+            "32-bit loads and stores (lwz, stw, lfs, stfs): put the call that "
+            "handles an MMIO address in the function tail instead of inline, "
+            "and keep the FPCR mode of VMX code across it. Same results, less "
+            "code on the hot path and no FPCR reload after a load in vector "
+            "code.",
+            "a64");
+
+DEFINE_bool(a64_loop_header_fpcr, true,
+            "Start a loop in the FPCR mode its entry has (Vmx in vector "
+            "loops) and set that mode on the back edge when the body ends in "
+            "another, instead of starting every iteration with the mode "
+            "unknown and reloading the FPCR at its first FP op.",
+            "a64");
+
+DEFINE_bool(a64_stack_skip_mmio_check, true,
+            "32-bit loads and stores off the guest stack pointer (r1, or r1 "
+            "plus a constant) skip the MMIO address test: a stack is never in "
+            "the MMIO range at the top of the 0x7FC00000 block.",
+            "a64");
+
 DEFINE_bool(a64_vmx_fma_minmax_nan_in_tail, true,
             "Test the result of a VMX float multiply-add, maximum or minimum "
             "for a NaN with one reduction and apply PowerPC's NaN operand "

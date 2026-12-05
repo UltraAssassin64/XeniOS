@@ -3659,3 +3659,63 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `surface_width`, `tile_rows`, `split_at`, `fill_target`, `fill_key`,
   `fill_is_64bpp`, `kNoTransfers`, `fill_value`, `fill_rectangles`,
   `fill_rectangle_count`, `clear_quad_skipped`, `clear_quad_filled`.
+- Strip merge step 1 and DontCare loads (owner asked 2026-12-03), own names:
+  MetalCommandProcessor `StripMergeBegin`, `StripMergeSeedCarry`,
+  `StripMergeDropCarry`, `StripMergeMemoryUnfinished`, `StripMergeEnd`
+  (StripMerge::Backend, watch only), `strip_merge_logged_layout_`,
+  `strip_merge_would_merge_sessions_`, `clear_quad_pass_begin_`, locals
+  `strip_merge_draw`, `strip_merge_resolve_clear_bottom`,
+  `defer_pass_begin`, `deferred_pass_descriptor`,
+  `clear_quad_dontcare_mask`; RenderTargetCache `SetStripMerge`,
+  `strip_merge_`, `last_update_clear_quad_overwrites`,
+  `last_update_clear_quad_rows`, their `_` members, GetClearQuadOverwrite
+  parameter `rows_out`, locals `banded`, `tile_height_samples`,
+  `tile_rows`, `rts_remaining_tiles`, `rt_index_tiles`, `rt_pitch_tiles`,
+  `clear_quad_rows`; MetalRenderTargetCache `SetClearQuadLoadActions`,
+  `RestoreClearQuadLoadActions`, `SetPassLoadActions`,
+  `TakeClearQuadDontCarePasses`, `clear_quad_dontcare_passes_`, locals
+  `attachments_min_width`, `attachments_min_height`,
+  `attachments_max_width`, `attachments_max_height`, `covered_width`,
+  `covered_height`, `kTileEdgeAlignment`; cvar and iOS settings key
+  `clear_quad_dontcare_loads`; iOS settings keys `strip_merge` and
+  `strip_merge_log` (upstream's cvars, `strip_merge` default false here).
+- Strip merge step 2 (all-three branch, 2026-12-03), own names:
+  RenderTargetKey `strip_merged`; RenderTargetCache `BeginStripMerge`,
+  `EndStripMerge`, `SeedStripMergeCarry`, `SetStripMergeResolveBottom`,
+  `strip_merge_resolve_bottom`, `strip_merge_resolve_clear_bottom`,
+  `strip_merge_active`, `StripMergeCopy`, `PerformStripMergeCopies`,
+  `GetStripMergeBandRows`, `strip_merge_band_count`, `AppendStripMergeCopies`,
+  `ReplaceOwnershipKey`, `GetStripMergedResolveRectangle`, members
+  `strip_merge_active_`, `strip_merge_band_count_`,
+  `strip_merge_band_tile_rows_`, `strip_merge_resolve_bottom_`,
+  `strip_merge_resolve_clear_bottom_`, locals `strip_merge_banded`,
+  `strip_merged`, `strip_merge_band_rows`, `merged_keys`, `twin_key`,
+  `split_row`; draw_util ResolveInfo `strip_merge_clear_bottom`,
+  GetResolveInfo parameters `strip_merge_bottom`, `strip_merge_clear_bottom`;
+  MetalCommandProcessor `DrawStripMergeBands`, `strip_merge_replicate_draw_`,
+  `strip_merge_first_band_only_`, `msl_viewport_`, `msl_render_height_`,
+  local `strip_merge_resolve_bottom`; file
+  render_target_cache_strip_merge.cc.
+  New: MetalRenderTargetCache `ClearRenderTargetNow`.
+- Render target transfers in the draw's pass (2026-12-03), cvar and iOS
+  settings key `metal_transfer_in_draw_pass` (upstream's name, own code);
+  MetalRenderTargetCache `SetDrawPassTransfersAllowed`,
+  `HasPendingDrawPassTransfers`, `pending_draw_pass_transfers_right`,
+  `pending_draw_pass_transfers_bottom`, `EncodePendingDrawPassTransfers`,
+  `FlushPendingDrawPassTransfers`, `TakeDrawPassTransferCounts`,
+  `CanDrawTransfersInDrawPass`, `DrawPassTransferTarget`,
+  `DrawPassTransferPipelineKey`, members `draw_pass_transfer_pipelines_`,
+  `draw_pass_transfers_allowed_`, `draw_pass_transfers_pending_`,
+  `draw_pass_transfers_right_`, `draw_pass_transfers_bottom_`,
+  `draw_pass_transfer_targets_`, `draw_pass_transfers_`,
+  `draw_pass_transfer_count_`, `own_pass_transfer_count_`; transfer shader
+  define `XE_TRANSFER_DEST_COLOR_INDEX`; MetalCommandProcessor local
+  `PendingDrawPassTransfersFlush`.
+- Constant fills in the draw's pass (2026-12-03): MetalRenderTargetCache
+  `CanDrawFillsInDrawPass`, `DrawPassFill`, `draw_pass_fills_`,
+  `TakeDrawPassFillCounts`, `draw_pass_fill_count_`, `own_pass_fill_count_`,
+  `DrawPassRefusal`, `CountDrawPassRefusal`, `GetDrawPassRefusalName`,
+  `TakeDrawPassRefusals`, `draw_pass_refusals_`, `DrawPassClearPipelineKey`,
+  `draw_pass_clear_pipelines_`; MSL `transfer_clear_color_float_ps_1`..`_3`,
+  `TransferClearColorOut1`..`3`; MetalCommandProcessor
+  `strip_merge_swaps_since_merge_`.

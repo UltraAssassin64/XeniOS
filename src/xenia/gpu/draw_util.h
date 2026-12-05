@@ -705,6 +705,11 @@ struct ResolveInfo {
   uint32_t rb_color_clear;
   uint32_t rb_color_clear_lo;
 
+  // Strip merge (strip_merge.h): a strip-own resolve of a merged tiling
+  // session's first strip clears the strip-merged render targets' bands down
+  // to this frame row; 0 for any other resolve.
+  uint32_t strip_merge_clear_bottom = 0;
+
   bool IsCopyingDepth() const {
     return rb_copy_control.copy_src_select >= xenos::kMaxColorRenderTargets;
   }
@@ -786,7 +791,13 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
                     uint32_t draw_resolution_scale_y,
                     bool fixed_rg16_truncated_to_minus_1_to_1,
                     bool fixed_rgba16_truncated_to_minus_1_to_1,
-                    ResolveInfo& info_out);
+                    ResolveInfo& info_out,
+                    // Strip merge (strip_merge.h): extends a strip's rows
+                    // down to this frame row, 0 to leave them, and clears
+                    // the strip-merged render targets' bands down to
+                    // strip_merge_clear_bottom.
+                    uint32_t strip_merge_bottom = 0,
+                    uint32_t strip_merge_clear_bottom = 0);
 
 // Maximum length for debug marker labels.
 static constexpr size_t kDebugMarkerLabelMaxLength = 256;

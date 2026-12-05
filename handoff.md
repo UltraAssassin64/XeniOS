@@ -4187,6 +4187,388 @@ The fix (one PR, two settings, default on, Settings > Performance):
   clear rules (b1af182eb, efdafb9a6, 89f45b9a8, fab185b54, cfc731fca,
   8b5dacc83) on top of this.
 
+## Strip merge and DontCare loads (owner asked for all three steps in one build, 2026-12-03)
+
+Three commits, each revertible on its own (`git revert <sha>`):
+- Step 1, "Strip merge step 1: watch and verify predicated tiling, no
+  merging": upstream's StripMerge (strip_merge.h/.cc, verbatim from
+  xenios-jp but clang-formatted, `strip_merge` default changed to false) and
+  its PM4 hooks in pm4_command_processor_implement.h and CommandProcessor
+  (type 0/1/3 packets, bin select, BeforeDraw, OnSwap), Shader
+  `float_constants_with_effect` (from upstream 9f46abb35).
+  MetalCommandProcessor is the StripMerge::Backend: CheckDraw in IssueDraw,
+  NoteResolve in IssueCopy; StripMergeSeedCarry always returns false, so no
+  session ever plans to merge, and it logs "Strip merge: tiling verified,
+  would merge: ..." once per layout and a count every 600 verified sessions.
+  RenderTargetCache::Update has upstream's learning checks (a draw past the
+  strip's rows, NoteDrawTiles); the window offset stays in the host viewport,
+  so there is no window_offset_tiles. StripMergeMemoryUnfinished returns
+  false (no per-range tracking of in-flight GPU writes here; only learning
+  could be affected). Settings: "Check Tiled Strips" (`strip_merge`) and
+  "Log Every Tiled Strip Check" (`strip_merge_log`), both off. GTA IV is
+  expected to show 3 strips of 256 rows at 2x MSAA.
+- Step 3, "Don't load render targets a clear rectangle beginning a pass
+  overwrites": `clear_quad_dontcare_loads` ("Skip Loads Under Clears",
+  default on, needs `clear_quad_skip_transfers`). GetClearQuadOverwrite also
+  returns the pixel rows; Update keeps last_update_clear_quad_overwrites/rows.
+  IssueDraw doesn't begin the render pass for such a draw (SPIR-V path,
+  no open encoder or one for another descriptor): IssueDrawMsl begins it
+  just before the viewport setup, after the compile-pending skips and the
+  resolve-output split, with `clear_quad_pass_begin_` set, and
+  BeginCommandBuffer asks MetalRenderTargetCache::SetClearQuadLoadActions
+  for DontCare on the overwritten attachments (same texture as the current
+  target's draw_texture, load action Load, depth only with its stencil,
+  rectangle covering the render area, area ending on 32-pixel edges or the
+  attachments' edges); Load is restored right after the encoder is
+  created. Counted in the "Metal clear rectangles" perf line.
+- Step 2, "Strip merge step 2: draw every strip in the first one" (branch
+  claude/project-thread-kod6qk-all3 only; PR 15 has steps 1 and 3 alone).
+  Not upstream's banded transfers: RenderTargetKey gains `strip_merged`
+  (bit 27), selecting separate render targets that hold strip k in rows
+  [k*band_rows, (k+1)*band_rows) and own only the first strip's tiles in the
+  EDRAM ownership, so ordinary transfers in and out move band 0 alone.
+  render_target_cache_strip_merge.cc: BeginStripMerge (refuses scaled
+  resolution, bands taller than the render target, frames bigger than the
+  EDRAM), SeedStripMergeCarry (an unmerged session's strip k end state is
+  blitted into band k+1 of the merged twins: what strip k+1 starts with),
+  EndStripMerge (band N-1, band N-2 below a clipped last strip, is blitted
+  into the ordinary twin, which replaces the merged key in the ownership).
+  Bands 1+ start each later merged session from their own state a frame
+  before instead of the previous band's (exact when each strip's resolve
+  clears, as GTA IV's do). The blits are MetalRenderTargetCache::
+  PerformStripMergeCopies (copyFromTexture, same format and sample count).
+  Update binds the merged keys on the strip surface (height clamped to a
+  band, no samples-as-pixels, no 4x depth clear retarget). Draws: frame-space
+  ones draw once with the scissor BeforeDraw extends to the frame; ones
+  addressing the band are drawn per band by DrawStripMergeBands (viewport
+  moved down a band, scissor clamped to it; first-strip-only draws in band 0
+  only); the render area grows to strip_count*band_rows. Resolves:
+  NoteResolve's bottom goes through SetStripMergeResolveBottom into
+  GetResolveInfo (the area extended to it) and GetResolveCopyRectanglesToDump
+  (one rectangle of the merged render target, rows 0..bottom); a clearing one
+  clears every band down to clear_bottom. Setting "Merge Tiled Strips"
+  (`strip_merge`, off). Risks to look at first if GTA IV breaks with it on:
+  region blits of MSAA and depth-stencil textures, and the per-band
+  viewport shift.
+  New strip-merged render targets are cleared when created
+  (ClearRenderTargetNow): their bands 1+ held garbage, the purple loading
+  screen the owner saw on PR 16's first build.
+
+## Render target transfers in the draw's pass (PR 16 log, 2026-12-03)
+
+PR 16's GTA IV log (13-22-42): merging works (no failures), 37-39 ms to
+34-35 ms a frame, still GPU bound; ~36 transfer passes a frame cost ~25 ms of
+pass time for ~3.5 ms of fragment work. Owner: "just work on speed for now".
+`metal_transfer_in_draw_pass` (default on, setting "Copy Buffers in the Draw
+Pass"; like upstream's cvar, own code): Update keeps a draw's transfers
+pending (CanDrawTransfersInDrawPass) instead of drawing them in passes of
+their own, and IssueDrawMsl draws them first in the draw's render encoder
+(EncodePendingDrawPassTransfers), with pipelines built for that pass's
+attachments (draw_pass_transfer_pipelines_, only the destination slot
+writable, shader output `[[color(XE_TRANSFER_DEST_COLOR_INDEX)]]`). Left in
+their own passes: the MSC path, occlusion queries, constant fills, depth
+destinations without native stencil output, colour destinations whose
+attachment isn't the transfer format's view, sources attached to the pass
+(including the host depth store into itself), MSAA mismatches, passes too
+small. Anything still pending when the draw ends, or before a resolve or a
+strip-merge copy, is drawn in its own pass (FlushPendingDrawPassTransfers).
+The render area grows to the transfers' extent. The perf line "Metal render
+target transfer passes" counts both kinds.
+
+### PR 17 speed log (owner, 2026-12-03 20-34-30) and the next step
+
+Gameplay: ~15 transfers a frame drawn in draw passes, 9-11 still in passes
+of their own; "rt transfer" passes 36 -> 22 a frame (~22 ms), GPU ~37.5 ms a
+frame, 33 ms frames at thermal 0, 38-44 at thermal 1. Any Update with a
+constant fill (3 a frame in merged frames) kept its transfers out of the
+draw pass, and the fills were passes of their own (the top "rt transfer
+1280x736 x2 RGBA8" entry, ~9 ms for 3 passes). Now fills are drawn in the
+draw's pass too (CanDrawFillsInDrawPass, draw_pass_fills_, draw-pass
+variants of the transfer clear pipelines: transfer_clear_color_float_ps_N
+for color slot N, draw_pass_clear_pipelines_), float color formats and depth
+only. The perf line now also counts fills and the reasons transfers and
+fills were kept out (DrawPassRefusal; frame detail logs each).
+
+## GPU traces: how to read them (2026-12-03)
+
+tools/gpu_trace/xtr_parse.py walks an .xtr (header, commands, snappy register
+blocks, PM4 packets with bin-mask predication applied) and calls back per
+draw with the full register state; tools/gpu_trace/dump_draws.py prints one
+line per draw (EDRAM mode, primitive, pitch/MSAA, color and depth bases,
+scissor, window offset, viewport). Needs `pip install python-snappy`. The
+Metal backend doesn't record memory reads, so vertex data and textures aren't
+in the trace (it can't be replayed to render), but every packet and register
+is. (Older notes mention tools/xtr_parse.py and edram_sim.py: those were
+never committed; this is a rewrite.)
+
+GTA IV frame (PR 16 trace 13-24-43): before the scene strips, four rectangle
+clears through 640-pitch views (color c0@512, then depth-only d@1024, d@1536
+before the first SET_BIN_SELECT, d@0 after it); each strip is then ~460 draws
+at pitch 1280 2x MSAA, scissor (0,256k)-(1280,256k+256), window offset
+-256k; strips 2 and 3 start with only the d@0 clear.
+
+## Skip Loads Under Clears with strip merge (owner's logs, 2026-12-03)
+
+Owner: the purple loading screen comes from "Skip Loads Under Clears"
+(clear_quad_dontcare_loads). Logs "Loading screen logs" (13-45-44 .. 13-53-29):
+DontCare passes happen only in merged frames (3 per frame: 360 per 120
+frames in PR 16's log, 215 in 13-45-44) and never unmerged (0 in every
+unmerged window). Unmerged, the depth clears through the 4x views go to their
+owners (depth_clear_retargets 360 per 120 frames); merged they are drawn
+(retargets 240 with DontCare off, 87 with it on). Exact mechanism not pinned
+down; fix: no DontCare loads while merging, within 2 swaps of a merged
+session, or while strip-merged render targets are bound
+(strip_merge_swaps_since_merge_). GTA IV loses nothing (it had none
+unmerged).
+
+PR 17 build (owner, 2026-12-03 20-34-30): 0 DontCare passes, loading screen
+still garbled, so DontCare loads weren't it. The cvar also defers the draw
+pass's begin into IssueDrawMsl (defer_pass_begin); a draw skipped there (a
+pending compile, 59 in that log) left the pass unbegun, so render targets'
+initial clears (load actions) never ran and they could be read uncleared.
+Now a deferred pass the draw didn't begin is begun right after IssueDrawMsl.
+
+Build 9744 (owner, 2026-12-04): still purple, unmerged too. Real cause: the
+defer block in IssueDraw called GetRenderPassDescriptor(1) to compare
+descriptors. Building the descriptor turns render targets' needs_initial_clear
+into Clear load actions and clears the flag (needs_descriptor_refresh leaves it
+dirty), so BeginCommandBuffer rebuilt it with Load actions and the new render
+targets were never cleared. The block now checks IsRenderPassDescriptorDirty()
+and cached_render_pass_descriptor() instead. Never call GetRenderPassDescriptor
+other than to begin a pass. The strip-merge DontCare gate (f49f9ef87) is kept
+for now; it can likely be lifted once the owner confirms the fix.
+
+Build 9746 captures (owner, 18-00-31 on / 18-07-30 off, per-game override,
+so the config dump says "true" in both; "Settings at launch" is right): the
+same 220 draws and passes, 0 DontCare passes in both, but only "off" right
+(resolve: black, alpha 0.33-1, against red garbage with g = 0). The only path
+that differs is the deferred pass begin. Exact mechanism still unknown; fix:
+defer only when the pass can actually get a DontCare load
+(ClearQuadDontCareCandidate: the rectangle covers an overwritten target's
+whole texture, not cleared on first bind; and not StripMergeRecent()). GTA's
+loading-screen clear (4x 640-pitch view, 1280x720 of 1280x2048 textures)
+never qualifies, so it now runs exactly as with the cvar off.
+
+## GTA IV CPU: the game's audio thread (2026-12-04)
+
+The late-session 7-14 fps dips (all of PR 12/16/17/9744's logs) are CPU-bound
+with the GPU idle half the time: guest thread F8000CD0 (the game's audio
+thread; name differs per run) at 64-83% of a core. With use_dedicated_xma_thread
+the XMA decoder thread takes only 5-13% of a core, so the cost is the game's
+own audio code in the JIT: 828C2D78, 828C6790, 8216DBB0, 8216D7E0, 828C7898,
+828C5AA8, 82188C28 (flat profile, 2-4% each). LogGuestThreadHotspots now dumps
+whole hot functions (>= 12 samples, top 12, up to 768 words) with host code
+bytes per guest instruction, for finding badly translated instructions.
+
+Build 9745 (owner, 2026-12-04 11-45-48): the dumps worked (14 functions). The
+audio thread's hot code is scalar single-precision float (lfs/stfs/fmuls/
+fmadds/fsubs/fsel; 828C2D78 is 176 lfs, 99 stfs of 656 instructions) at 29-71
+host bytes per guest instruction; only 8216DBB0 is VMX (a vmaddfp loop, whose
+loop header starts with the FPCR mode untracked, so each iteration pays an
+ldr + msr FPCR). The hotspot log now also dumps each hot function's host code
+and source map ("Guest hotspot host/map" lines) so the cost per guest
+instruction can be read with an ARM64 disassembler before changing the JIT.
+
+Host code of 9746 (18-00-31, tools: capstone on "Guest hotspot host/map"
+lines): float arithmetic is already lean (fmul + NaN test + round to single,
+no range tests); the cost is memory access. Each lfs/stfs/lwz/stw runs an
+MMIO range test (lsr, cmp, b), the 0xE0000000 remap (cmp, add, csel), the
+load, rev, and for lfs fmov + fcvt + NaN test, with the MMIO call path (~9
+instructions) inline. a64_mmio_call_in_tail (on) moves that call to the
+tail and keeps the FPCR mode across it (inline, it left VMX code Unknown so
+the next vector op reloaded FPCR). Next candidate: skip the MMIO and remap
+tests for accesses off a base value already tested in the block (GTA's audio
+code loads 10-20 floats off one pointer).
+
+## GTA IV long frames are the in-game menu (build 9749 log, 2026-12-04)
+
+7 of the 9 perf windows with a frame over 200 ms (1.2 s, 1.2 s, 0.5 s, 0.8 s,
+9.2 s, 0.5 s, 2.5 s) end right before an XN_SYS_UI "closed" notification: the
+app's in-game menu (or a sheet over the game) was open. While it is open the
+app counts as XAM UI (xenia_main_ios.mm system UI callback), and
+XamInputGetKeystrokeEx returned X_ERROR_SUCCESS with an empty keystroke.
+GTA IV drains keystrokes with `while (XamInputGetKeystrokeEx(0xFF, 2, &k) == 0)`
+(828648EC, caller 8285DB94), so its main thread spun ~190k calls/s until the
+menu closed and the game froze behind it. Fix: return X_ERROR_EMPTY, as
+XamInputGetKeystroke already did. The other two windows: a pipeline compile
+burst (39 pipelines, 3 s compile) and a 4,500 draws/frame scene at thermal 1.
+
+Same build: `a64_loop_header_fpcr` (loop headers start in the mode their
+forward edges agree on, back edges set it before branching; the top audio
+hotspot 8216DBB0 is a VMX loop that reloaded the FPCR every iteration) and
+`a64_stack_skip_mmio_check` (lwz/stw off r1 skip the MMIO test; 345 of 650
+loads/stores in the hot audio functions are off r1). File reads are timed:
+"Slow guest file read" (20 ms+) and "Guest file reads since the last report".
+
+## GTA IV slowdown at ~60 s; render target copies as blits (9751 logs, 2026-12-05)
+
+No-menu runs still slow at ~60 s (~30 s warm): same GPU work goes 37 ->
+45-54 ms/frame at thermal state 0. Present waits 0, main thread ~30% blocked,
+workers ~90% idle. Per frame (slowed): draws 30 ms/43 passes; rt transfer
+27 ms/16 passes with 2.6 ms fragment work (3 "source bound to the pass"
+RGBA8 2x MSAA copies = 12 ms); resolves 9 ms/33 passes (one command buffer
+each); texture load compute + upload blit 8 ms/80 passes; ~650 MB attachment
+traffic. The existing transfer blit path refused every copy (sample count 1
+and same texture size required): `metal_transfer_blit_msaa` (on) allows MSAA
+color and differently sized textures, checks every copy against both textures
+before encoding any, and scales tile sizes by the resolution scale. Log: "blits
+instead of passes: N ..., not blitted: reasons" in the transfer passes line.
+Next candidate: fewer command buffers than one per resolve.
+(The "heat" reading here was wrong: see the 9753 section below.)
+
+## GTA IV slowdown is CPU-side, not the copies (build 9753 log, 2026-12-05)
+
+`metal_transfer_blit_msaa` made 0 blits in GTA IV: its own-pass copies have
+no source texture (host depth source), change format or MSAA, or differ in
+pitch. So 9753 ran the same GPU work as 9751, and its slightly better late
+windows (55-60 ms, then 38-48) are run-to-run differences.
+
+The step from 33 to 62 ms happens within one 120-frame window (~4 s), and every thread's CPU
+time rises together: audio XThreadDF0F (F8000CD0) 45 -> 68-75%, XThread1510F
+(F8000FE0) 16 -> 35-48%, main thread CPU per frame ~13 -> ~26 ms, process
+total 240 -> 310-335%, while GPU pass times grow ~1.3x for the same passes.
+Later windows sit at 55-60 ms with GPU 31 ms/frame (GPU ~55% busy), so the
+frame is bound by the CPU side. iOS thermal state stays 0. Either the
+threads moved to efficiency cores or the SoC lowered clocks (or the game got
+more work, e.g. radio/engine audio): the log could not tell which.
+
+Commit after this section's build: "Guest thread waits" rows now name the
+thread like the perf thread line ("XThreadDF0F (F8000CD0)"; rows had empty
+names before) and add, per thread, CPU share on P and E cores with average
+clock and IPC (thread_selfcounts kind 4, THSC_TIME_CPI_PER_PERF_LEVEL, read
+by each guest thread for itself at most every 250 ms when it enters a wait;
+dlsym'd, skipped when missing). `frame_thread_high_priority` (default off,
+iOS Settings "Prioritize the Game's Frame Thread", applies at the next
+VdSwap either way) keeps the thread that calls VdSwap at host priority
+kHighest through guest priority changes; it helps only if the P/E columns
+show the main thread moving to E cores. If instead the clock column drops on
+every thread at once, the lever is less CPU and GPU work (audio JIT code,
+fewer passes and command buffers), not priorities.
+
+## GTA IV slowdown = the P cores' clock cap (build 9754 logs, 2026-12-05)
+
+The P/E columns of 8bf08f83e answered it, once their labels are read the right
+way round (the kernel's array is efficiency first: entry 0 ran at 2.0 GHz,
+entry 1 at 3.4 GHz; 8bf08f83e printed them swapped). In both runs the
+performance cores drift from 3.42 to ~2.8 GHz over ~40 s of play, then drop
+to 1.18 GHz in one window and stay there; the frame goes 34 -> 57-68 ms at
+that moment. iOS's thermal state stays 0 throughout, which is why the earlier
+"not heat" reading was wrong. After the cap the threads run on the
+efficiency cores (2.0 GHz, now faster), the process uses ~330% of 400%, the
+GPU is ~70% busy: CPU-throughput bound. A warm second run hits the cap after
+~20 s.
+
+Post-cap CPU (of one core): audio thread F8000CD0 70-80% (fixed work per
+second), GPU Commands 45-60%, main F8000008 45-55% (waits ~27%, and ~20% of
+its time ready but not running: host priority 30, below audio's 38),
+F8000FE0 30-40%, render thread F8000C8C (the VdSwap caller) 22-28%. The
+frame thread toggle raised F8000C8C, not the main thread: no clear gain.
+
+Cache: the first run of each session reads ~1.5 GB in its first ~30 s of
+play (9750, 9751, 9753, 9754), second runs don't; reads are quick (<0.1 ms
+average, 30 ms worst) on streaming threads, from the disc's maps .img files
+and the cache's (anim.img, rooftop.img). No deletes logged; writes weren't
+timed.
+
+Commit after this section's build:
+- Wait log: core kinds in the right order (P first), CPU share over the time
+  the readings span (a thread read late no longer shows >100%), time in
+  XThread::Delay ("sleeps"), rows sorted by CPU time.
+- "GPU command thread idle" line: ring-empty stalls split into the 500-yield
+  spin and the blocked event wait, and WAIT_REG_MEM polls split into
+  spinning (short-delay polls spin without yielding) and sleeping.
+- "Guest file I/O" line replaces the reads line: reads and writes (NtWriteFile
+  now timed) per device kind (disc \\Device\\Cdrom*, cache \\CACHE*, other),
+  files created/overwritten per kind, and the first 32 created files of each
+  window by path.
+- `game_main_threads_high_priority` (off; Settings "Prioritize the Game's
+  Main Threads") replaces `frame_thread_high_priority`: the title's main
+  thread and the VdSwap thread run at kHighest, applied at their next wait or
+  VdSwap either way.
+Next: cut CPU work (audio JIT code, GPU command thread spin if the new line
+shows it), judged by post-cap frame time.
+
+## Main threads priority helps; Sleep(0) poller; cache copy seen (9755 logs, 2026-12-05)
+
+Off (23-57-54) vs on (00-03-47, warmer, capped sooner): post-cap 60-71 vs
+52-57 ms/frame; with it on the main thread waits 52% instead of 30% (no
+longer short of a core); audio thread unchanged (64% of an E core). Default
+now on. GPU command thread: yield-spin ~1%, blocked 40-50% after the cap,
+no WAIT_REG_MEM polls, so its spin isn't worth cutting. F8000FE0 calls
+Sleep(0) ~75,000 times a second (sleeps 57-65% of its time, 30% of a core):
+the backoff timed the gap from the previous call's start, so its own 50 us
+sleep ended each run and only 1 call in 65 slept; and an alertable Sleep(0)
+skipped the backoff entirely. sleep_zero_backoff_from_return and
+sleep_zero_backoff_alertable (both on) fix that. Cache: the first run copied
+598 MB disc -> \\CACHE1 (created drums.img, cuts.img, cutsprops.img,
+blocks_3.img) in ~0.9 s of reads + 0.5 s of writes on F8001018; valid.txt in
+CACHE and CACHE1 is rewritten every launch; later runs read from the cache.
+The wait log now adds each thread's average power (thread_selfcounts kind 6,
+falls back to kind 4).
+
+## Kernel call cost, GPU thread profile, who wakes whom (9756 log, 2026-12-05)
+
+9756 (cooled, no menu; main threads priority on): post-cap frames 44-55 ms
+(9755: 52-57), lowest ~15 fps. CPU ~335% of a core; GPU ~35 ms/frame busy at
+~70%, ~30 command buffers/frame. Kernel call counts from the thread dumps:
+audio thread F8000CD0 ~475k kernel calls/s, F8000FDC ~250k/s (a cycle of
+KeRaiseIrqlToDpcLevel, KeAcquireSpinLockAtRaisedIrql, Release, KfLowerIrql,
+RtlEnter/LeaveCriticalSection), main ~70k/s (KeTlsGetValue loops). Every
+call went through NoteKernelCall (two mach_absolute_time reads, several
+thread_local lookups) and, for calls not tagged kHighFrequency,
+PrintKernelCall formatted the whole call even though log_level 2 drops it.
+
+Changes (build after 9756):
+- kernel_call_watch_high_frequency (off): kHighFrequency exports skip
+  NoteKernelCall, so the repeat/storm watch and kernel thread dumps only see
+  the others. PrintKernelCall runs only when ShouldLog keeps its level.
+- Host threads (GPU Commands, XMA Decoder, audio workers) are sampled with the
+  guest hotspots; "Host thread hotspots since launch, <name>" lists demangled
+  host functions by share of samples.
+- XObject::NoteSignaler (events Set/Pulse, semaphores, mutants) records the
+  signaling thread; XObject::Wait charges a woken wait to it, and the wait log
+  adds "woken by N% <thread>" per row (single-object waits only).
+Next: read whom the main and render threads wait for, and what the GPU
+Commands thread spends its ~50% on.
+
+## Multi-object waits polled every 1 ms (9757 logs, 2026-12-05)
+
+9757 (two cooled runs, 01-06-55 and 01-10-33): same shape as every GTA run
+since 9749: ~33 ms until the P-core cap at ~60 s of play, 55-65 ms for about a
+minute (heavier scene there too: draw fragment time 11 -> 21 ms/frame), then
+40-44 ms with the GPU >100% busy (GPU time per frame 36 -> 44 ms after the
+cap). Wait log "woken by": every worker thread (C60, C80/84/88, C8C render
+thread, 1014/1018/101C, FE4) is woken by the main thread F8000008, so the main
+thread is the CPU critical path (E core 2.02 GHz, IPC ~1.27, ~47% CPU, ~50%
+waiting). Its samples: 702 in __semwait_signal (nanosleep) vs 108 in
+__psynch_cvwait: its waits were mostly PosixConditionBase::WaitMultiple, which
+polled with sleep_for(1 ms) because each object has its own condition
+variable. Audio Worker (host) the same.
+
+Fix (build after 9757): multi_wait_event_driven (on, Kernel): WaitMultiple
+sleeps on a shared condition variable that every Signal/Release/thread exit
+bumps (NotifyMultiWaiters, only while a multi-wait is in progress), still
+capped at 1 ms per sleep as a safety net. Also: woken-by slots restart each
+report; the GPU Commands thread (which runs the hotspot logger and so could not
+sample itself) is sampled every 2 ms by a helper thread.
+
+## 9758 (uncooled, 2026-12-05 10-16-48)
+
+First uncooled run. P cores held 2.5 GHz until thermal state 1 (~window 25,
+later than in the cooled runs, where the cap came at ~60 s of play). Before:
+~37 ms/frame, GPU-bound (104% busy; stage times draws ~17.6 ms, resolves ~7,
+texture load + upload blit ~8.5 ms for ~45 loads, rt transfer ~2.4, depth
+stores ~2.7). After thermal 1: 75-83 ms/frame with GPU only ~50% busy and the
+same GPU stage times, main thread 37% CPU and 61% waiting, mostly
+unattributed (multi-object waits weren't charged). GPU Commands thread host
+profile (since launch): 48% cvwait (ring empty), 17% semaphore_wait_trap
+(probably commandBuffer() backpressure), 11% driver, rest spread thin.
+Note: per-pass "total" times include overlap with other passes; vertex +
+fragment stage times add up to GPU busy and are the ones to trust.
+
+Next build: woken-by also charges multi-object waits and timeouts and names
+host threads; GPU Commands profile per report; commandBuffer() blocking time.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

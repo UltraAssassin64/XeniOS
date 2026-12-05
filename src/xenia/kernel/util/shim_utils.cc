@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include <mach/mach.h>
 #endif
 #if !XE_PLATFORM_WIN32
+#include <cxxabi.h>
 #include <dlfcn.h>
 #endif
 
@@ -42,6 +44,7 @@
 #include "xenia/kernel/xevent.h"
 #include "xenia/kernel/xobject.h"
 #include "xenia/kernel/xthread.h"
+#include "xenia/vfs/entry.h"
 namespace xe {
 namespace kernel {
 namespace shim {
@@ -189,12 +192,10 @@ namespace {
 // The host program counter of another thread, read while it is stopped for
 // a moment; nothing that could take a lock runs while it is stopped. Apple
 // ARM64 only; 0 elsewhere or on failure.
-uint64_t SampleKernelCallHostPc(
-    xe::threading::Thread* kernel_call_host_thread) {
+uint64_t SampleHostPcOfPort(uint64_t kernel_call_system_id) {
   uint64_t kernel_call_host_pc = 0;
 #if XE_PLATFORM_APPLE && XE_ARCH_ARM64
-  const mach_port_t kernel_call_port =
-      mach_port_t(kernel_call_host_thread->system_id());
+  const mach_port_t kernel_call_port = mach_port_t(kernel_call_system_id);
   if (kernel_call_port &&
       kernel_call_port != xe::threading::current_thread_system_id() &&
       thread_suspend(kernel_call_port) == KERN_SUCCESS) {
@@ -211,6 +212,11 @@ uint64_t SampleKernelCallHostPc(
   }
 #endif
   return kernel_call_host_pc;
+}
+
+uint64_t SampleKernelCallHostPc(
+    xe::threading::Thread* kernel_call_host_thread) {
+  return SampleHostPcOfPort(kernel_call_host_thread->system_id());
 }
 
 }  // namespace
@@ -606,11 +612,255 @@ void StartGuestValueWatch() {
   }).detach();
 }
 
+namespace {
+// Guest file I/O by the kind of device the file is on.
+enum GuestFileDeviceKind : uint32_t {
+  kGuestFileDisc,
+  kGuestFileCache,
+  kGuestFileOther,
+  kGuestFileDeviceKindCount,
+};
+const char* const kGuestFileDeviceKindNames[kGuestFileDeviceKindCount] = {
+    "disc", "cache", "other"};
+struct GuestFileIoCounters {
+  std::atomic<uint64_t> count{0};
+  std::atomic<uint64_t> bytes{0};
+  std::atomic<uint64_t> us{0};
+};
+// [device kind][0 read, 1 write]
+GuestFileIoCounters guest_file_io[kGuestFileDeviceKindCount][2];
+std::atomic<uint64_t> guest_file_io_max_us[2];
+std::atomic<uint64_t> guest_file_io_slow[2];
+std::atomic<uint64_t> guest_file_creates[kGuestFileDeviceKindCount];
+std::atomic<uint32_t> guest_file_create_logs{0};
+
+GuestFileDeviceKind GuestFileDeviceKindOf(const std::string& device) {
+  if (device.rfind("\\CACHE", 0) == 0) {
+    return kGuestFileCache;
+  }
+  if (device.rfind("\\Device\\Cdrom", 0) == 0) {
+    return kGuestFileDisc;
+  }
+  return kGuestFileOther;
+}
+
+const char* GuestFileActionName(uint32_t file_action) {
+  switch (vfs::FileAction(file_action)) {
+    case vfs::FileAction::kSuperseded:
+      return "replaced";
+    case vfs::FileAction::kCreated:
+      return "created";
+    case vfs::FileAction::kOverwritten:
+      return "overwritten";
+    default:
+      return "opened";
+  }
+}
+}  // namespace
+
+void NoteGuestFileIo(const std::string& device, const std::string& path,
+                     uint64_t offset, uint32_t bytes, uint64_t us,
+                     bool write) {
+  GuestFileIoCounters& counters =
+      guest_file_io[GuestFileDeviceKindOf(device)][write ? 1 : 0];
+  counters.count.fetch_add(1, std::memory_order_relaxed);
+  counters.bytes.fetch_add(bytes, std::memory_order_relaxed);
+  counters.us.fetch_add(us, std::memory_order_relaxed);
+  std::atomic<uint64_t>& max = guest_file_io_max_us[write ? 1 : 0];
+  uint64_t max_us = max.load(std::memory_order_relaxed);
+  while (us > max_us &&
+         !max.compare_exchange_weak(max_us, us, std::memory_order_relaxed)) {
+  }
+  if (us >= 20000) {
+    guest_file_io_slow[write ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+    XELOGW("Slow guest file {}: {}\\{} at offset {:X}, {} bytes, {:.1f} ms",
+           write ? "write" : "read", device, path, offset, bytes,
+           us / 1000.0);
+  }
+}
+
+void NoteGuestFileCreated(const std::string& device, const std::string& path,
+                          uint32_t file_action) {
+  const vfs::FileAction action = vfs::FileAction(file_action);
+  if (action != vfs::FileAction::kSuperseded &&
+      action != vfs::FileAction::kCreated &&
+      action != vfs::FileAction::kOverwritten) {
+    return;
+  }
+  guest_file_creates[GuestFileDeviceKindOf(device)].fetch_add(
+      1, std::memory_order_relaxed);
+  // The first 32 of each report window, with their paths.
+  if (guest_file_create_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+    XELOGI("Guest file {}: {}\\{}", GuestFileActionName(file_action), device,
+           path);
+  }
+}
+
+void LogGuestFileReads() {
+  std::string text;
+  uint64_t total = 0;
+  for (uint32_t kind = 0; kind < kGuestFileDeviceKindCount; ++kind) {
+    std::string kind_text;
+    for (uint32_t write = 0; write < 2; ++write) {
+      GuestFileIoCounters& counters = guest_file_io[kind][write];
+      const uint64_t count = counters.count.exchange(0);
+      const uint64_t bytes = counters.bytes.exchange(0);
+      const uint64_t us = counters.us.exchange(0);
+      if (!count) {
+        continue;
+      }
+      total += count;
+      kind_text += fmt::format("{}{} {}, {:.1f} MB, {:.1f} ms",
+                               kind_text.empty() ? "" : "; ", count,
+                               write ? "writes" : "reads",
+                               bytes / (1024.0 * 1024.0), us / 1000.0);
+    }
+    const uint64_t creates = guest_file_creates[kind].exchange(0);
+    if (creates) {
+      kind_text += fmt::format("{}{} files created or overwritten",
+                               kind_text.empty() ? "" : "; ", creates);
+    }
+    if (!kind_text.empty()) {
+      text += fmt::format("{}{}: {}", text.empty() ? "" : " | ",
+                          kGuestFileDeviceKindNames[kind], kind_text);
+    }
+  }
+  const uint64_t max_read_us = guest_file_io_max_us[0].exchange(0);
+  const uint64_t max_write_us = guest_file_io_max_us[1].exchange(0);
+  const uint64_t slow_reads = guest_file_io_slow[0].exchange(0);
+  const uint64_t slow_writes = guest_file_io_slow[1].exchange(0);
+  const uint32_t create_logs = guest_file_create_logs.exchange(0);
+  if (text.empty()) {
+    return;
+  }
+  XELOGI(
+      "Guest file I/O since the last report: {}; slowest read {:.1f} ms, "
+      "slowest write {:.1f} ms, {} reads and {} writes took 20 ms or more{}",
+      text, max_read_us / 1000.0, max_write_us / 1000.0, slow_reads,
+      slow_writes,
+      create_logs > 32
+          ? fmt::format(" ({} more created files not listed)", create_logs - 32)
+          : std::string());
+}
+
+#if XE_PLATFORM_APPLE && XE_ARCH_ARM64
+namespace {
+// A host function's name without its namespaces' clutter and parameters, at
+// most 90 characters: "xe::gpu::metal::MetalCommandProcessor::IssueDraw".
+std::string ShortHostSymbol(const char* mangled) {
+  int status = -1;
+  char* demangled = abi::__cxa_demangle(mangled, nullptr, nullptr, &status);
+  std::string name = (status == 0 && demangled) ? demangled : mangled;
+  std::free(demangled);
+  // Cut the parameter list: the first '(' outside template brackets.
+  int depth = 0;
+  for (size_t i = 0; i < name.size(); ++i) {
+    if (name[i] == '<') {
+      ++depth;
+    } else if (name[i] == '>') {
+      --depth;
+    } else if (name[i] == '(' && depth <= 0 && i) {
+      name.resize(i);
+      break;
+    }
+  }
+  if (name.size() > 90) {
+    name = "..." + name.substr(name.size() - 87);
+  }
+  // Commas would split the log's list.
+  std::replace(name.begin(), name.end(), ',', ';');
+  return name;
+}
+}  // namespace
+#endif  // XE_PLATFORM_APPLE && XE_ARCH_ARM64
+
 void LogGuestThreadHotspots() {
   if (!cvars::log_guest_thread_hotspots) {
     return;
   }
 #if XE_PLATFORM_APPLE && XE_ARCH_ARM64
+  // The calling thread (GPU Commands) cannot stop itself to be sampled: a
+  // helper thread samples it every 2 ms, recording only the program counter
+  // while it is stopped, and its totals since launch are logged here. The
+  // helper ends once these reports stop for 30 s (the title closed).
+  static std::mutex self_mutex;
+  static std::unordered_map<uint64_t, uint32_t> self_pcs;
+  static uint32_t self_samples = 0;
+  // The same since the last report.
+  static std::unordered_map<uint64_t, uint32_t> self_window_pcs;
+  static uint32_t self_window_samples = 0;
+  static std::string self_name;
+  static std::atomic<uint64_t> self_last_report_ms{0};
+  self_last_report_ms.store(Clock::QueryHostUptimeMillis());
+  if (self_name.empty()) {
+    if (xe::threading::Thread* self_thread =
+            xe::threading::Thread::GetCurrentThread()) {
+      self_name = self_thread->name();
+      const uint64_t self_port = self_thread->system_id();
+      std::thread([self_port] {
+        while (Clock::QueryHostUptimeMillis() -
+                   self_last_report_ms.load() <
+               30000) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          const uint64_t pc = SampleHostPcOfPort(self_port);
+          if (!pc) {
+            continue;
+          }
+          std::lock_guard<std::mutex> self_lock(self_mutex);
+          ++self_pcs[pc];
+          ++self_samples;
+          ++self_window_pcs[pc];
+          ++self_window_samples;
+        }
+      }).detach();
+    } else {
+      self_name = "?";
+    }
+  }
+  auto log_self = [](const std::unordered_map<uint64_t, uint32_t>& self_copy,
+                     uint32_t self_total, const char* self_span) {
+    if (self_total) {
+      std::map<std::string, uint32_t> self_places;
+      for (const auto& [self_pc, self_count] : self_copy) {
+        std::string self_place = "?";
+        Dl_info self_symbol;
+        if (dladdr(reinterpret_cast<void*>(self_pc), &self_symbol) &&
+            self_symbol.dli_sname) {
+          self_place = ShortHostSymbol(self_symbol.dli_sname);
+        }
+        self_places[self_place] += self_count;
+      }
+      std::vector<std::pair<uint32_t, std::string>> self_sorted;
+      for (const auto& [self_place, self_count] : self_places) {
+        self_sorted.emplace_back(self_count, self_place);
+      }
+      std::sort(self_sorted.rbegin(), self_sorted.rend());
+      std::string self_text;
+      for (size_t i = 0; i < std::min<size_t>(self_sorted.size(), 24); ++i) {
+        self_text += fmt::format("{} {} {:.1f}%", i ? "," : "",
+                                 self_sorted[i].second,
+                                 100.0 * self_sorted[i].first / self_total);
+      }
+      XELOGI("Host thread hotspots {}, {} ({} samples):{}", self_span,
+             self_name, self_total, self_text);
+    }
+  };
+  {
+    std::unordered_map<uint64_t, uint32_t> self_copy;
+    std::unordered_map<uint64_t, uint32_t> self_window_copy;
+    uint32_t self_total;
+    uint32_t self_window_total;
+    {
+      std::lock_guard<std::mutex> self_lock(self_mutex);
+      self_copy = self_pcs;
+      self_total = self_samples;
+      self_window_copy.swap(self_window_pcs);
+      self_window_total = self_window_samples;
+      self_window_samples = 0;
+    }
+    log_self(self_copy, self_total, "since launch");
+    log_self(self_window_copy, self_window_total, "since the last report");
+  }
   auto& hotspot_global = xe::global_critical_region::mutex();
   if (!hotspot_global.try_lock()) {
     return;
@@ -628,8 +878,10 @@ void LogGuestThreadHotspots() {
   };
   std::vector<HotspotThread> hotspot_threads;
   for (auto& hotspot_xthread : hotspot_xthreads) {
-    if (hotspot_xthread->is_guest_thread() && hotspot_xthread->is_running() &&
-        hotspot_xthread->thread()) {
+    // Host threads the kernel runs (GPU Commands, XMA Decoder, audio
+    // workers) are sampled too, into host symbol totals since launch: the
+    // emulator's own CPU time, which no guest hotspot shows.
+    if (hotspot_xthread->is_running() && hotspot_xthread->thread()) {
       hotspot_threads.push_back(
           {hotspot_xthread, hotspot_xthread->thread(), {}, 0, 0});
     }
@@ -646,6 +898,18 @@ void LogGuestThreadHotspots() {
   static std::map<uint32_t, uint32_t> hotspot_totals;
   static std::map<uint64_t, uint32_t> hotspot_total_lines;
   static std::unordered_set<uint32_t> hotspot_dumped;
+  // Host threads: by thread name, the samples and where they were.
+  static std::map<std::string,
+                  std::pair<uint32_t, std::map<std::string, uint32_t>>>
+      hotspot_host_totals;
+  // Each sampled function's guest end and host code size, for dumping it.
+  struct HotspotFunctionInfo {
+    uint32_t end_address = 0;
+    size_t machine_code_length = 0;
+    // A host address in its code, to look it up again for the dump.
+    uint64_t host_pc = 0;
+  };
+  static std::map<uint32_t, HotspotFunctionInfo> hotspot_function_info;
   // Each round stops every thread just long enough to read its program
   // counter; the lookups run after it has resumed.
   constexpr uint32_t kHotspotRounds = 16;
@@ -667,6 +931,9 @@ void LogGuestThreadHotspots() {
         hotspot_place = fmt::format("{:08X}", hotspot_function->address());
         ++hotspot_thread.guest_samples;
         ++hotspot_totals[hotspot_function->address()];
+        hotspot_function_info[hotspot_function->address()] = {
+            hotspot_function->end_address(),
+            hotspot_function->machine_code_length(), hotspot_pc};
         ++hotspot_total_lines[uint64_t(hotspot_function->address()) << 32 |
                               hotspot_function->MapMachineCodeToGuestAddress(
                                   uintptr_t(hotspot_pc))];
@@ -680,12 +947,40 @@ void LogGuestThreadHotspots() {
         if (dladdr(reinterpret_cast<void*>(hotspot_pc), &hotspot_symbol) &&
             hotspot_symbol.dli_sname) {
           hotspot_place = hotspot_symbol.dli_sname;
+          if (!hotspot_thread.xthread->is_guest_thread()) {
+            hotspot_place = ShortHostSymbol(hotspot_symbol.dli_sname);
+          }
         }
+      }
+      if (!hotspot_thread.xthread->is_guest_thread()) {
+        auto& hotspot_host = hotspot_host_totals[hotspot_thread.host_thread->name()];
+        ++hotspot_host.first;
+        ++hotspot_host.second[hotspot_place];
+        continue;
       }
       ++hotspot_thread.places[hotspot_place];
     }
   }
+  for (const auto& [hotspot_host_name, hotspot_host] : hotspot_host_totals) {
+    std::vector<std::pair<uint32_t, std::string>> hotspot_host_sorted;
+    for (const auto& [hotspot_place, hotspot_count] : hotspot_host.second) {
+      hotspot_host_sorted.emplace_back(hotspot_count, hotspot_place);
+    }
+    std::sort(hotspot_host_sorted.rbegin(), hotspot_host_sorted.rend());
+    std::string hotspot_host_text;
+    for (size_t i = 0; i < std::min<size_t>(hotspot_host_sorted.size(), 16);
+         ++i) {
+      hotspot_host_text += fmt::format(
+          "{} {} {:.1f}%", i ? "," : "", hotspot_host_sorted[i].second,
+          100.0 * hotspot_host_sorted[i].first / hotspot_host.first);
+    }
+    XELOGI("Host thread hotspots since launch, {} ({} samples):{}",
+           hotspot_host_name, hotspot_host.first, hotspot_host_text);
+  }
   for (HotspotThread& hotspot_thread : hotspot_threads) {
+    if (!hotspot_thread.xthread->is_guest_thread()) {
+      continue;
+    }
     // A thread whose samples were all in a host wait is idle.
     bool hotspot_busy = hotspot_thread.guest_samples != 0;
     for (const auto& [hotspot_place, hotspot_count] : hotspot_thread.places) {
@@ -746,22 +1041,107 @@ void LogGuestThreadHotspots() {
                                 i ? "," : "", hotspot_address,
                                 100.0 * hotspot_sorted[i].first / hotspot_total,
                                 hotspot_line, hotspot_line_count);
-    if (i < 8 && hotspot_sorted[i].first >= 32 &&
+    if (i < 12 && hotspot_sorted[i].first >= 12 &&
         hotspot_dumped.insert(hotspot_address).second) {
-      // 64 words: from 32 before the hot instruction (not before the
-      // function), eight a line.
-      const uint32_t hotspot_start =
-          std::max(hotspot_address, hotspot_line - 32 * 4);
-      for (uint32_t row = 0; row < 8; ++row) {
+      // The whole function (a game's audio or physics code spreads its time
+      // over all of it), eight words a line, up to 768 words from the hot
+      // instruction's side; with its host code size, as the JIT's expansion
+      // shows which functions translate badly. The four most sampled
+      // instructions are listed for a start.
+      const HotspotFunctionInfo& hotspot_info =
+          hotspot_function_info[hotspot_address];
+      constexpr uint32_t kHotspotDumpWords = 768;
+      // end_address is the last instruction's.
+      const uint32_t hotspot_instructions =
+          hotspot_info.end_address >= hotspot_address
+              ? (hotspot_info.end_address - hotspot_address) / 4 + 1
+              : 0;
+      uint32_t hotspot_start = hotspot_address;
+      uint32_t hotspot_end = hotspot_instructions ? hotspot_info.end_address + 4
+                                                  : hotspot_line + 32 * 4;
+      if ((hotspot_end - hotspot_start) / 4 > kHotspotDumpWords) {
+        if (hotspot_line - hotspot_address > kHotspotDumpWords * 2) {
+          hotspot_start =
+              (hotspot_line - kHotspotDumpWords * 2) & ~uint32_t(31);
+        }
+        hotspot_end =
+            std::min(hotspot_end, hotspot_start + kHotspotDumpWords * 4);
+      }
+      std::vector<std::pair<uint32_t, uint32_t>> hotspot_function_lines;
+      for (auto it =
+               hotspot_total_lines.lower_bound(uint64_t(hotspot_address) << 32);
+           it != hotspot_total_lines.end() &&
+           (it->first >> 32) == hotspot_address;
+           ++it) {
+        hotspot_function_lines.emplace_back(it->second, uint32_t(it->first));
+      }
+      std::sort(hotspot_function_lines.rbegin(), hotspot_function_lines.rend());
+      std::string hotspot_lines_text;
+      for (size_t j = 0; j < std::min<size_t>(hotspot_function_lines.size(), 4);
+           ++j) {
+        hotspot_lines_text += fmt::format("{} {:08X} x{}", j ? "," : "",
+                                          hotspot_function_lines[j].second,
+                                          hotspot_function_lines[j].first);
+      }
+      XELOGI(
+          "Guest hotspot function {:08X}-{:08X}: {} guest instructions, {} "
+          "bytes of host code ({:.1f} per instruction), {} samples; hot "
+          "instructions:{}",
+          hotspot_address, hotspot_info.end_address, hotspot_instructions,
+          hotspot_info.machine_code_length,
+          hotspot_instructions
+              ? double(hotspot_info.machine_code_length) / hotspot_instructions
+              : 0.0,
+          hotspot_sorted[i].first, hotspot_lines_text);
+      for (uint32_t row_address = hotspot_start; row_address < hotspot_end;
+           row_address += 32) {
         std::string hotspot_words;
         for (uint32_t word = 0; word < 8; ++word) {
           hotspot_words += fmt::format(
               " {:08X}",
-              xe::load_and_swap<uint32_t>(hotspot_memory->TranslateVirtual(
-                  hotspot_start + (row * 8 + word) * 4)));
+              xe::load_and_swap<uint32_t>(
+                  hotspot_memory->TranslateVirtual(row_address + word * 4)));
         }
-        XELOGI("Guest hotspot code {:08X}:{}", hotspot_start + row * 32,
-               hotspot_words);
+        XELOGI("Guest hotspot code {:08X}:{}", row_address, hotspot_words);
+      }
+      // Its host code, as the JIT emitted it, and where each guest
+      // instruction's starts in it, for disassembling offline: what each
+      // guest instruction costs, not only how much code it became.
+      cpu::GuestFunction* hotspot_host_function =
+          hotspot_code_cache->LookupFunction(hotspot_info.host_pc);
+      if (hotspot_host_function &&
+          hotspot_host_function->address() == hotspot_address &&
+          hotspot_host_function->machine_code()) {
+        const uint8_t* hotspot_host_code =
+            hotspot_host_function->machine_code();
+        const size_t hotspot_host_length =
+            std::min<size_t>(hotspot_host_function->machine_code_length(),
+                             size_t(128) * 1024) &
+            ~size_t(3);
+        for (size_t row = 0; row < hotspot_host_length; row += 64) {
+          std::string hotspot_host_words;
+          for (size_t word = row;
+               word < std::min(row + 64, hotspot_host_length); word += 4) {
+            uint32_t hotspot_host_word;
+            std::memcpy(&hotspot_host_word, hotspot_host_code + word, 4);
+            hotspot_host_words += fmt::format(" {:08X}", hotspot_host_word);
+          }
+          XELOGI("Guest hotspot host {:08X} +{:X}:{}", hotspot_address, row,
+                 hotspot_host_words);
+        }
+        const auto& hotspot_source_map = hotspot_host_function->source_map();
+        for (size_t entry = 0; entry < hotspot_source_map.size();
+             entry += 16) {
+          std::string hotspot_map_text;
+          for (size_t k = entry;
+               k < std::min(entry + 16, hotspot_source_map.size()); ++k) {
+            hotspot_map_text +=
+                fmt::format(" {:08X}={:X}", hotspot_source_map[k].guest_address,
+                            hotspot_source_map[k].code_offset);
+          }
+          XELOGI("Guest hotspot map {:08X}:{}", hotspot_address,
+                 hotspot_map_text);
+        }
       }
     }
   }

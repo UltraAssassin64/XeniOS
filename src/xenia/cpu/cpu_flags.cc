@@ -17,6 +17,15 @@ DEFINE_string(
     "database.",
     "CPU");
 
+// Read by the preempt check pass here and by the kernel; defined in xenia-cpu
+// so that the CPU tests, which don't pull kernel_flags.cc in, link.
+DEFINE_bool(
+    guest_scheduler, false,
+    "Run guest threads as cooperative fibers driven by an in-kernel scheduler "
+    "instead of mapping each to its own host OS thread. Experimental; off by "
+    "default. Requires a restart to take effect.",
+    "Kernel");
+
 DEFINE_bool(accurate_vmx_denormal_flush, false,
             "Flush denormals in the VMX multiply-add and dot product opcodes "
             "even while the guest has NJM cleared, which is what hardware "

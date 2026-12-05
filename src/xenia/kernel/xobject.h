@@ -251,6 +251,14 @@ class XObject {
   // (KeSetEvent, KeReleaseSemaphore, etc.).  Read by the waiter on wake
   // to apply a priority boost matching real Xenon scheduler behavior.
   uint32_t priority_increment() const { return priority_increment_; }
+
+  // The thread that last signaled this object (an event set or pulsed, a
+  // semaphore or mutant released): its thread ID, 0 for none yet. A waiter
+  // woken by it charges its wait to that thread in the wait log.
+  void NoteSignaler();
+  uint32_t last_signaler() const {
+    return last_signaler_.load(std::memory_order_relaxed);
+  }
   void set_priority_increment(uint32_t inc) { priority_increment_ = inc; }
 
  protected:
@@ -281,6 +289,7 @@ class XObject {
   KernelState* kernel_state_;
 
   uint32_t priority_increment_ = 0;
+  std::atomic<uint32_t> last_signaler_{0};
 
   // Host objects are persisted through resets/etc.
   bool host_object_ = false;

@@ -16,6 +16,7 @@
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_rtl.h"
+#include "xenia/kernel/xthread.h"
 #include "xenia/xbox.h"
 
 DEFINE_int32(
@@ -454,6 +455,10 @@ void VdSwap_entry(
   assert(height);
 
   namespace xenos = xe::gpu::xenos;
+
+  if (XThread::IsInThread()) {
+    XThread::GetCurrentThread()->NoteFrameThread();
+  }
 
   xenos::xe_gpu_texture_fetch_t gpu_fetch;
   xe::copy_and_swap_32_unaligned(
