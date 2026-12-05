@@ -400,6 +400,8 @@ thread_local bool guest_wait_timing = false;
 // The signaler of the object a successful single-object wait got, for
 // WaitExit to charge the wait to.
 thread_local uint32_t guest_wait_signaler = 0;
+// Pseudo signalers: a wait that timed out, and the overflow slot.
+constexpr uint32_t kWokenByTimeout = UINT32_MAX - 2;
 std::atomic<uint32_t> guest_wait_report{0};
 
 #if XE_PLATFORM_APPLE
@@ -560,6 +562,9 @@ void WaitExit(X_KTHREAD* kthread, X_STATUS result) {
             .count());
     guest_wait_self->us.fetch_add(us, std::memory_order_relaxed);
     guest_wait_self->count.fetch_add(1, std::memory_order_relaxed);
+    if (!guest_wait_signaler && result == X_STATUS_TIMEOUT) {
+      guest_wait_signaler = kWokenByTimeout;
+    }
     if (guest_wait_signaler) {
       GuestWaitStats* stats = guest_wait_self;
       const uint32_t report =
@@ -979,6 +984,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
       case xe::threading::WaitResult::kSuccess:
         objects[result.second]->WaitCallback();
         boost_increment = objects[result.second]->priority_increment();
+        guest_wait_signaler = objects[result.second]->last_signaler();
         status = X_STATUS(result.second);
         break;
       case xe::threading::WaitResult::kUserCallback:
@@ -1319,9 +1325,19 @@ void LogGuestThreadWaits() {
         who = "others";
       } else if (woken_id == UINT32_MAX - 1) {
         who = "a host thread";
+      } else if (woken_id == kWokenByTimeout) {
+        who = "timeouts";
       } else {
         auto it = names.find(woken_id);
-        who = it != names.end() ? it->second : fmt::format("{:08X}", woken_id);
+        if (it != names.end()) {
+          who = it->second;
+        } else if (auto woken_thread =
+                       kernel_state()->GetThreadByID(woken_id)) {
+          who = woken_thread->thread_name();
+          names[woken_id] = who;
+        } else {
+          who = fmt::format("{:08X}", woken_id);
+        }
       }
       text += fmt::format("{} {}% {}", j ? "," : ", woken by", woken_percent,
                           who);

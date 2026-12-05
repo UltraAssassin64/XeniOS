@@ -786,6 +786,9 @@ void LogGuestThreadHotspots() {
   static std::mutex self_mutex;
   static std::unordered_map<uint64_t, uint32_t> self_pcs;
   static uint32_t self_samples = 0;
+  // The same since the last report.
+  static std::unordered_map<uint64_t, uint32_t> self_window_pcs;
+  static uint32_t self_window_samples = 0;
   static std::string self_name;
   static std::atomic<uint64_t> self_last_report_ms{0};
   self_last_report_ms.store(Clock::QueryHostUptimeMillis());
@@ -806,20 +809,16 @@ void LogGuestThreadHotspots() {
           std::lock_guard<std::mutex> self_lock(self_mutex);
           ++self_pcs[pc];
           ++self_samples;
+          ++self_window_pcs[pc];
+          ++self_window_samples;
         }
       }).detach();
     } else {
       self_name = "?";
     }
   }
-  {
-    std::unordered_map<uint64_t, uint32_t> self_copy;
-    uint32_t self_total;
-    {
-      std::lock_guard<std::mutex> self_lock(self_mutex);
-      self_copy = self_pcs;
-      self_total = self_samples;
-    }
+  auto log_self = [](const std::unordered_map<uint64_t, uint32_t>& self_copy,
+                     uint32_t self_total, const char* self_span) {
     if (self_total) {
       std::map<std::string, uint32_t> self_places;
       for (const auto& [self_pc, self_count] : self_copy) {
@@ -842,9 +841,25 @@ void LogGuestThreadHotspots() {
                                  self_sorted[i].second,
                                  100.0 * self_sorted[i].first / self_total);
       }
-      XELOGI("Host thread hotspots since launch, {} ({} samples):{}",
+      XELOGI("Host thread hotspots {}, {} ({} samples):{}", self_span,
              self_name, self_total, self_text);
     }
+  };
+  {
+    std::unordered_map<uint64_t, uint32_t> self_copy;
+    std::unordered_map<uint64_t, uint32_t> self_window_copy;
+    uint32_t self_total;
+    uint32_t self_window_total;
+    {
+      std::lock_guard<std::mutex> self_lock(self_mutex);
+      self_copy = self_pcs;
+      self_total = self_samples;
+      self_window_copy.swap(self_window_pcs);
+      self_window_total = self_window_samples;
+      self_window_samples = 0;
+    }
+    log_self(self_copy, self_total, "since launch");
+    log_self(self_window_copy, self_window_total, "since the last report");
   }
   auto& hotspot_global = xe::global_critical_region::mutex();
   if (!hotspot_global.try_lock()) {

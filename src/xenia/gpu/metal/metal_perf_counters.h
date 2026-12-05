@@ -46,6 +46,10 @@ struct MetalPerfCounters {
   // ended because none was free.
   std::atomic<uint64_t> uniform_waits{0};
   std::atomic<uint64_t> uniform_wait_us{0};
+  // Time in MTL::CommandQueue::commandBuffer(), which blocks while the queue
+  // has its most command buffers (64) not yet completed.
+  std::atomic<uint64_t> command_buffer_create_us{0};
+  std::atomic<uint64_t> command_buffer_create_slow{0};
   std::atomic<uint64_t> uniform_rollovers{0};
   // metal_render_pass_area_from_scissor: guest draw and transfer render
   // passes, how many got a limited render area and its total height, and

@@ -3389,7 +3389,8 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     XELOGI(
         "Metal uniforms over {} frames: draws waited for a free uniform buffer "
         "{} times, {:.1f} ms; command buffers ended for want of one {} times "
-        "(at most {} buffers)",
+        "(at most {} buffers); creating command buffers took {:.1f} ms, {} "
+        "of them 0.5 ms or more (the queue was full)",
         draw_stats_.frames,
         metal_perf_counters.uniform_waits.exchange(0,
                                                    std::memory_order_relaxed),
@@ -3398,7 +3399,12 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             1000.0,
         metal_perf_counters.uniform_rollovers.exchange(
             0, std::memory_order_relaxed),
-        MetalUniformBuffersMax());
+        MetalUniformBuffersMax(),
+        metal_perf_counters.command_buffer_create_us.exchange(
+            0, std::memory_order_relaxed) /
+            1000.0,
+        metal_perf_counters.command_buffer_create_slow.exchange(
+            0, std::memory_order_relaxed));
     {
       auto take = [](std::atomic<uint64_t>& counter) {
         return counter.exchange(0, std::memory_order_relaxed);
@@ -7821,7 +7827,20 @@ MTL::CommandBuffer* MetalCommandProcessor::EnsureCommandBuffer() {
   EnsureCommandBufferAutoreleasePool();
 
   // Note: commandBuffer() returns an autoreleased object, we must retain it.
+  const auto create_start = std::chrono::steady_clock::now();
   current_command_buffer_ = command_queue_->commandBuffer();
+  {
+    const uint64_t create_us = uint64_t(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - create_start)
+            .count());
+    metal_perf_counters.command_buffer_create_us.fetch_add(
+        create_us, std::memory_order_relaxed);
+    if (create_us >= 500) {
+      metal_perf_counters.command_buffer_create_slow.fetch_add(
+          1, std::memory_order_relaxed);
+    }
+  }
   if (!current_command_buffer_) {
     XELOGE("EnsureCommandBuffer: failed to create command buffer");
     DrainCommandBufferAutoreleasePool();

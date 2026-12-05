@@ -4552,6 +4552,23 @@ capped at 1 ms per sleep as a safety net. Also: woken-by slots restart each
 report; the GPU Commands thread (which runs the hotspot logger and so could not
 sample itself) is sampled every 2 ms by a helper thread.
 
+## 9758 (uncooled, 2026-12-05 10-16-48)
+
+First uncooled run. P cores held 2.5 GHz until thermal state 1 (~window 25,
+later than in the cooled runs, where the cap came at ~60 s of play). Before:
+~37 ms/frame, GPU-bound (104% busy; stage times draws ~17.6 ms, resolves ~7,
+texture load + upload blit ~8.5 ms for ~45 loads, rt transfer ~2.4, depth
+stores ~2.7). After thermal 1: 75-83 ms/frame with GPU only ~50% busy and the
+same GPU stage times, main thread 37% CPU and 61% waiting, mostly
+unattributed (multi-object waits weren't charged). GPU Commands thread host
+profile (since launch): 48% cvwait (ring empty), 17% semaphore_wait_trap
+(probably commandBuffer() backpressure), 11% driver, rest spread thin.
+Note: per-pass "total" times include overlap with other passes; vertex +
+fragment stage times add up to GPU busy and are the ones to trust.
+
+Next build: woken-by also charges multi-object waits and timeouts and names
+host threads; GPU Commands profile per report; commandBuffer() blocking time.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.
