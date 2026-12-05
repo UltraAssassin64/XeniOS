@@ -21,10 +21,8 @@
 #include "xenia/cpu/function.h"
 #include "xenia/cpu/xex_module.h"
 
-// Kernel cvars the CPU reads (src/xenia/kernel/kernel_flags.cc, not built
-// here). Off, as by default: the tests run without the guest scheduler.
-DEFINE_bool(guest_scheduler, false, "Guest scheduler (off in the CPU tests).",
-            "Kernel");
+// guest_scheduler, which the CPU reads, is defined in xenia-cpu
+// (src/xenia/cpu/cpu_flags.cc), so it isn't defined here.
 
 namespace xe {
 
