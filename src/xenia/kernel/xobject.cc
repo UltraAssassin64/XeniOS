@@ -402,6 +402,16 @@ thread_local bool guest_wait_timing = false;
 thread_local uint32_t guest_wait_signaler = 0;
 // Pseudo signalers: a wait that timed out, and the overflow slot.
 constexpr uint32_t kWokenByTimeout = UINT32_MAX - 2;
+// An object no NoteSignaler call has marked (a timer, a thread ending, ...):
+// kWokenByUnmarked minus its type.
+constexpr uint32_t kWokenByUnmarked = UINT32_MAX - 3;
+constexpr uint32_t kWokenByUnmarkedTypes = 16;
+uint32_t WokenBy(const XObject* object) {
+  const uint32_t signaler = object->last_signaler();
+  return signaler ? signaler
+                  : kWokenByUnmarked - (uint32_t(object->type()) &
+                                        (kWokenByUnmarkedTypes - 1));
+}
 std::atomic<uint32_t> guest_wait_report{0};
 
 #if XE_PLATFORM_APPLE
@@ -735,7 +745,7 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
       }
       if (result == xe::threading::WaitResult::kSuccess) {
         WaitCallback();
-        guest_wait_signaler = last_signaler();
+        guest_wait_signaler = WokenBy(this);
         WaitExit(kthread, X_STATUS_SUCCESS);
         return X_STATUS_SUCCESS;
       }
@@ -984,7 +994,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
       case xe::threading::WaitResult::kSuccess:
         objects[result.second]->WaitCallback();
         boost_increment = objects[result.second]->priority_increment();
-        guest_wait_signaler = objects[result.second]->last_signaler();
+        guest_wait_signaler = WokenBy(objects[result.second]);
         status = X_STATUS(result.second);
         break;
       case xe::threading::WaitResult::kUserCallback:
@@ -1327,6 +1337,15 @@ void LogGuestThreadWaits() {
         who = "a host thread";
       } else if (woken_id == kWokenByTimeout) {
         who = "timeouts";
+      } else if (woken_id <= kWokenByUnmarked &&
+                 woken_id > kWokenByUnmarked - kWokenByUnmarkedTypes) {
+        static const char* const kTypeNames[] = {
+            "undefined", "enumerator", "event",     "file",
+            "I/O completion", "module", "mutant",  "notify listener",
+            "semaphore", "session",    "socket",    "symbolic link",
+            "thread",    "timer",      "device",    "object"};
+        who = fmt::format("an unmarked {}",
+                          kTypeNames[kWokenByUnmarked - woken_id]);
       } else {
         auto it = names.find(woken_id);
         if (it != names.end()) {

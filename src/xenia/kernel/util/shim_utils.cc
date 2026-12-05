@@ -24,6 +24,7 @@
 #include "xenia/base/platform.h"
 #if XE_PLATFORM_APPLE && XE_ARCH_ARM64
 #include <mach/mach.h>
+#include <pthread.h>
 #endif
 #if !XE_PLATFORM_WIN32
 #include <cxxabi.h>
@@ -780,7 +781,7 @@ void LogGuestThreadHotspots() {
   }
 #if XE_PLATFORM_APPLE && XE_ARCH_ARM64
   // The calling thread (GPU Commands) cannot stop itself to be sampled: a
-  // helper thread samples it every 2 ms, recording only the program counter
+  // helper thread samples it every 10 ms, recording only the program counter
   // while it is stopped, and its totals since launch are logged here. The
   // helper ends once these reports stop for 30 s (the title closed).
   static std::mutex self_mutex;
@@ -798,10 +799,13 @@ void LogGuestThreadHotspots() {
       self_name = self_thread->name();
       const uint64_t self_port = self_thread->system_id();
       std::thread([self_port] {
+        pthread_setname_np("Hotspot sampler");
         while (Clock::QueryHostUptimeMillis() -
                    self_last_report_ms.load() <
                30000) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          // Every 10 ms: stopping the thread to read it costs this thread
+          // far more than the read (every 2 ms it took ~40% of a core).
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
           const uint64_t pc = SampleHostPcOfPort(self_port);
           if (!pc) {
             continue;

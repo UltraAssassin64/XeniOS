@@ -4569,6 +4569,22 @@ fragment stage times add up to GPU busy and are the ones to trust.
 Next build: woken-by also charges multi-object waits and timeouts and names
 host threads; GPU Commands profile per report; commandBuffer() blocking time.
 
+## 9759 (uncooled, 2026-12-05 11-49-03)
+
+Same shape as 9758: ~37 ms GPU-bound until thermal 1 (GPU Commands thread
+46-49% in semaphore_wait_trap = commandBuffer() blocking on a full queue, 550
+blocks/report), then 65-82 ms with the queue no longer full and GPU ~60%
+busy. Main thread 53-58% waiting, only ~20% attributed (streaming threads
+F8001014/18/1C); no timeouts. A "?" host thread used 20% of a core before the
+slowdown and ~40% after, first seen in 9758 (the build that added the
+global multi-wait broadcast and the 2 ms GPU-thread sampler).
+
+Changes (build after 9759): multi-object waits register a MultiWaiter with
+each object and a signal wakes only the waiters registered on that object
+(no global broadcast; Linux test: 57 us wake latency vs 430 us polling); the
+GPU-thread sampler is named "Hotspot sampler" and samples every 10 ms;
+waits ended by objects nobody marked are logged as "an unmarked <type>".
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.
