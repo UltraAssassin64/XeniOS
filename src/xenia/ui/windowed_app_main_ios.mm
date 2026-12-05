@@ -4226,8 +4226,8 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "to the screen above its other threads, such as audio, so "
                  "they get a CPU core first once iOS slows the fast cores "
                  "down. Turn off if sound crackles or stutters. Applies at "
-                 "once. Off by default while it is being tested.",
-                 false);
+                 "once.",
+                 true);
   AddBoolSetting(performance.items, "strip_merge", "Merge Tiled Strips",
                  "Games that draw a frame too big for the Xbox 360's video memory "
                  "(GTA IV, Halo 3) draw it as two to four strips, running every "

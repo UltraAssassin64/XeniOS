@@ -43,7 +43,7 @@ DEFINE_bool(accurate_base_priority, true,
             "increment is used as the absolute priority (older behaviour, "
             "which put threads like audio mixers in the lowest host band).",
             "Kernel");
-DEFINE_bool(game_main_threads_high_priority, false,
+DEFINE_bool(game_main_threads_high_priority, true,
             "Run the title's main thread and the thread that presents frames "
             "(the one calling VdSwap) at the highest host priority, the band "
             "of the GPU command thread and above the title's audio threads, "
@@ -66,6 +66,18 @@ DEFINE_uint32(
     "of yielding, so the loop no longer holds a whole host core (over a "
     "million calls a second in Batman: Arkham City and GTA IV). 0 always "
     "yields.",
+    "Kernel");
+DEFINE_bool(
+    sleep_zero_backoff_alertable, true,
+    "Alertable Sleep(0) calls poll like non-alertable ones (a yield, or the "
+    "sleep_zero_backoff_us sleep in a polling loop) instead of each entering "
+    "a zero-length host sleep.",
+    "Kernel");
+DEFINE_bool(
+    sleep_zero_backoff_from_return, true,
+    "Time the gap between Sleep(0) calls from the end of the last call, so "
+    "the backoff sleep itself doesn't end the polling run (it did, and each "
+    "backoff sleep was followed by 64 plain yields).",
     "Kernel");
 
 #if 0
@@ -1376,6 +1388,44 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
   };
 #endif  // XE_PLATFORM_IOS
 
+  // Sleep(0): a yield, or in a polling loop (64 quick calls in a row) a short
+  // sleep, so the loop doesn't hold a whole host core.
+  auto sleep_zero = [this]() {
+    // Consecutive quick Sleep(0) calls on this thread: a polling loop.
+    thread_local uint64_t sleep_zero_last_us = 0;
+    thread_local uint32_t sleep_zero_run = 0;
+    const uint32_t sleep_zero_backoff = cvars::sleep_zero_backoff_us;
+    if (sleep_zero_backoff) {
+      const uint64_t sleep_zero_now_us = uint64_t(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+      sleep_zero_run = sleep_zero_now_us - sleep_zero_last_us <=
+                               sleep_zero_backoff
+                           ? sleep_zero_run + 1
+                           : 0;
+      sleep_zero_last_us = sleep_zero_now_us;
+    }
+    if (sleep_zero_backoff && sleep_zero_run >= 64) {
+      xe::threading::NanoSleep(int64_t(sleep_zero_backoff) * 1000);
+    } else if (priority_ <= xe::threading::ThreadPriority::kBelowNormal) {
+      xe::threading::NanoSleep(100);
+    } else {
+      xe::threading::MaybeYield();
+    }
+    if (sleep_zero_backoff && cvars::sleep_zero_backoff_from_return) {
+      // The gap to the next call is the guest's own work, not this sleep:
+      // timed from the call, the backoff sleep itself was longer than the
+      // threshold, so every backoff ended the run and the next 64 calls
+      // only yielded (GTA IV's F8000FE0: ~75,000 calls a second, 30% of a
+      // core).
+      sleep_zero_last_us = uint64_t(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+    }
+  };
+
   if (fiber_) {
     // Cooperative path: yield/park the fiber instead of sleeping the dispatch
     // host thread. A zero timeout is a plain yield, otherwise park until the
@@ -1396,6 +1446,15 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
   }
 
   if (alertable) {
+    if (timeout_ms == 0 && cvars::sleep_zero_backoff_alertable) {
+      // As before, an alertable Sleep(0) returns success, but polls like the
+      // non-alertable one instead of entering a zero-length host sleep.
+      sleep_zero();
+#if XE_PLATFORM_IOS
+      exit_if_title_stop_requested();
+#endif  // XE_PLATFORM_IOS
+      return X_STATUS_SUCCESS;
+    }
 #if XE_PLATFORM_IOS
     if ((guest_thread_ || can_debugger_suspend()) && timeout_ms > 0) {
       uint32_t remaining_ms = timeout_ms;
@@ -1425,28 +1484,7 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
     }
   } else {
     if (timeout_ms == 0) {
-      // Consecutive quick Sleep(0) calls on this thread: a polling loop.
-      thread_local uint64_t sleep_zero_last_us = 0;
-      thread_local uint32_t sleep_zero_run = 0;
-      const uint32_t sleep_zero_backoff = cvars::sleep_zero_backoff_us;
-      if (sleep_zero_backoff) {
-        const uint64_t sleep_zero_now_us = uint64_t(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count());
-        sleep_zero_run = sleep_zero_now_us - sleep_zero_last_us <=
-                                 sleep_zero_backoff
-                             ? sleep_zero_run + 1
-                             : 0;
-        sleep_zero_last_us = sleep_zero_now_us;
-      }
-      if (sleep_zero_backoff && sleep_zero_run >= 64) {
-        xe::threading::NanoSleep(int64_t(sleep_zero_backoff) * 1000);
-      } else if (priority_ <= xe::threading::ThreadPriority::kBelowNormal) {
-        xe::threading::NanoSleep(100);
-      } else {
-        xe::threading::MaybeYield();
-      }
+      sleep_zero();
 #if XE_PLATFORM_IOS
       exit_if_title_stop_requested();
 #endif  // XE_PLATFORM_IOS

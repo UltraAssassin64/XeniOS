@@ -4488,6 +4488,24 @@ Commit after this section's build:
 Next: cut CPU work (audio JIT code, GPU command thread spin if the new line
 shows it), judged by post-cap frame time.
 
+## Main threads priority helps; Sleep(0) poller; cache copy seen (9755 logs, 2026-12-05)
+
+Off (23-57-54) vs on (00-03-47, warmer, capped sooner): post-cap 60-71 vs
+52-57 ms/frame; with it on the main thread waits 52% instead of 30% (no
+longer short of a core); audio thread unchanged (64% of an E core). Default
+now on. GPU command thread: yield-spin ~1%, blocked 40-50% after the cap,
+no WAIT_REG_MEM polls, so its spin isn't worth cutting. F8000FE0 calls
+Sleep(0) ~75,000 times a second (sleeps 57-65% of its time, 30% of a core):
+the backoff timed the gap from the previous call's start, so its own 50 us
+sleep ended each run and only 1 call in 65 slept; and an alertable Sleep(0)
+skipped the backoff entirely. sleep_zero_backoff_from_return and
+sleep_zero_backoff_alertable (both on) fix that. Cache: the first run copied
+598 MB disc -> \\CACHE1 (created drums.img, cuts.img, cutsprops.img,
+blocks_3.img) in ~0.9 s of reads + 0.5 s of writes on F8001018; valid.txt in
+CACHE and CACHE1 is rewritten every launch; later runs read from the cache.
+The wait log now adds each thread's average power (thread_selfcounts kind 6,
+falls back to kind 4).
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

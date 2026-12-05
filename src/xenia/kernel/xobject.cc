@@ -359,6 +359,9 @@ struct GuestCoreCounts {
   uint64_t cycles = 0;
   uint64_t user_time_mach = 0;
   uint64_t system_time_mach = 0;
+  // Energy the thread used on these cores (0 where the kernel doesn't give
+  // it).
+  uint64_t energy_nj = 0;
 };
 struct GuestWaitStats {
   uint32_t thread_id = 0;
@@ -389,6 +392,14 @@ thread_local bool guest_wait_timing = false;
 #if XE_PLATFORM_APPLE
 using ThreadSelfCountsFn = int (*)(uint32_t kind, void* dst, size_t size);
 constexpr uint32_t kThscTimeCpiPerPerfLevel = 4;
+// The same with energy: struct thsc_time_energy_cpi.
+constexpr uint32_t kThscTimeEnergyCpiPerPerfLevel = 6;
+struct ThscTimeCpi {
+  uint64_t instructions, cycles, system_time_mach, user_time_mach;
+};
+struct ThscTimeEnergyCpi {
+  uint64_t instructions, cycles, system_time_mach, user_time_mach, energy_nj;
+};
 // The function, and hw.nperflevels, or nullptr when the OS lacks it.
 ThreadSelfCountsFn GuestCoreCountsFn(uint32_t* levels_out) {
   static uint32_t levels = 0;
@@ -421,8 +432,31 @@ void SampleGuestCoreCounts(GuestWaitStats* stats, XThread* self) {
     return;
   }
   GuestCoreCounts counts[8] = {};
-  if (fn(kThscTimeCpiPerPerfLevel, counts, sizeof(GuestCoreCounts) * levels)) {
-    return;
+  // With energy where the kernel supports it, else without.
+  static std::atomic<bool> energy_supported{true};
+  bool read = false;
+  if (energy_supported.load(std::memory_order_relaxed)) {
+    ThscTimeEnergyCpi raw[8] = {};
+    if (!fn(kThscTimeEnergyCpiPerPerfLevel, raw, sizeof(raw[0]) * levels)) {
+      for (uint32_t i = 0; i < levels; ++i) {
+        counts[i] = {raw[i].instructions, raw[i].cycles,
+                     raw[i].user_time_mach, raw[i].system_time_mach,
+                     raw[i].energy_nj};
+      }
+      read = true;
+    } else {
+      energy_supported.store(false, std::memory_order_relaxed);
+    }
+  }
+  if (!read) {
+    ThscTimeCpi raw[8] = {};
+    if (fn(kThscTimeCpiPerPerfLevel, raw, sizeof(raw[0]) * levels)) {
+      return;
+    }
+    for (uint32_t i = 0; i < levels; ++i) {
+      counts[i] = {raw[i].instructions, raw[i].cycles, raw[i].user_time_mach,
+                   raw[i].system_time_mach, 0};
+    }
   }
   // Entry 0 is the efficiency kind; fold any further kinds into the
   // performance one.
@@ -432,6 +466,7 @@ void SampleGuestCoreCounts(GuestWaitStats* stats, XThread* self) {
     folded[1].cycles += counts[i].cycles;
     folded[1].user_time_mach += counts[i].user_time_mach;
     folded[1].system_time_mach += counts[i].system_time_mach;
+    folded[1].energy_nj += counts[i].energy_nj;
   }
   std::lock_guard<std::mutex> lock(guest_wait_stats_mutex);
   stats->core_levels = levels;
@@ -449,6 +484,8 @@ void SampleGuestCoreCounts(GuestWaitStats* stats, XThread* self) {
           folded[i].user_time_mach - stats->core_last[i].user_time_mach;
       stats->core_delta[i].system_time_mach +=
           folded[i].system_time_mach - stats->core_last[i].system_time_mach;
+      stats->core_delta[i].energy_nj +=
+          folded[i].energy_nj - stats->core_last[i].energy_nj;
     }
   }
   std::memcpy(stats->core_last, folded, sizeof(folded));
@@ -1221,13 +1258,17 @@ void LogGuestThreadWaits() {
                           core.cycles / (cpu_us * 1000.0),
                           core.cycles ? double(core.instructions) / core.cycles
                                       : 0.0);
+      if (core.energy_nj) {
+        // nJ per microsecond is mW.
+        text += fmt::format(" {:.0f} mW", core.energy_nj / span_us);
+      }
     }
   }
   XELOGI(
       "Guest thread waits over {:.1f} s (busiest on the CPU first: time "
       "blocked in object waits and in sleeps or yields, then CPU time on "
-      "performance (P) and efficiency (E) cores, with clock and instructions "
-      "per cycle){}",
+      "performance (P) and efficiency (E) cores, with clock, instructions per "
+      "cycle and average power){}",
       window_us / 1e6, text);
 }
 }  // namespace shim
