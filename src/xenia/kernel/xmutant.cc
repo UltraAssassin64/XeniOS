@@ -134,6 +134,7 @@ void XMutant::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
 X_STATUS XMutant::ReleaseMutant(uint32_t priority_increment, bool abandon,
                                 bool wait) {
   set_priority_increment(priority_increment);
+  NoteSignaler();
   // TODO(benvanik): abandoning.
   assert_false(abandon);
 

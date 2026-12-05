@@ -82,6 +82,9 @@ struct XeResolveInfo {
     uint dest_slice;
     uint dest_format;
     float dest_exp_bias_factor;
+    // A signed integer destination with 16 bits in every component: packed as
+    // round(x * 32767), clamped, instead of unorm.
+    bool dest_signed_integer_16;
     bool dest_swap;
     uint dest_row_pitch_macro_tiles;
     uint dest_slice_pitch_3d_macro_tiles;
@@ -151,6 +154,21 @@ XeResolveInfo XeResolveGetInfo(param_push_consts_xe) {
                  resolve_info.dest_format == kXenosFormat_16_16_16_16) {
         resolve_info.dest_exp_bias_factor *= 1.0f / 65535.0f;
       }
+    }
+    // A signed integer destination (number format 3) holds round(value *
+    // 2^exp_bias), clamped, as signed bits, which integer fetches of signed
+    // components return (2^15 - 1 for snorm host textures). Splinter Cell:
+    // Conviction resolves its HDR scene and bloom from 7e3 render targets to
+    // 16_16_16_16 signed integers (exponent bias 10) and samples them with
+    // exp_adjust -15 and -16; through the unorm packer every value saturated
+    // to 0xFFFF, -1 as a signed integer, and the title screen was black.
+    resolve_info.dest_signed_integer_16 =
+        ((dest_info >> 13u) & 7u) == 3u &&
+        (resolve_info.dest_format == kXenosFormat_16 ||
+         resolve_info.dest_format == kXenosFormat_16_16 ||
+         resolve_info.dest_format == kXenosFormat_16_16_16_16);
+    if (resolve_info.dest_signed_integer_16) {
+      resolve_info.dest_exp_bias_factor *= 1.0f / 32767.0f;
     }
     resolve_info.dest_swap = (dest_info & (1u << 24u)) != 0u;
     resolve_info.dest_row_pitch_macro_tiles =

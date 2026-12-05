@@ -25,6 +25,7 @@
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_ob.h"
@@ -1229,9 +1230,11 @@ void KernelState::RegisterNotifyListener(XNotifyListener* listener) {
   }
   if (!has_notified_live_startup_ && listener->mask() & kXNotifyLive) {
     has_notified_live_startup_ = true;
-    // X_ONLINE_S_LOGON_DISCONNECTED
-    listener->EnqueueNotification(kXNotificationLiveConnectionChanged,
-                                  0x001510F1L);
+    // X_ONLINE_S_LOGON_CONNECTION_ESTABLISHED for a profile signed in to
+    // Live, X_ONLINE_S_LOGON_DISCONNECTED otherwise.
+    listener->EnqueueNotification(
+        kXNotificationLiveConnectionChanged,
+        xam::AnyUserSignedInToLive() ? 0x001510F0L : 0x001510F1L);
     listener->EnqueueNotification(kXNotificationLiveLinkStateChanged, 0);
   }
 

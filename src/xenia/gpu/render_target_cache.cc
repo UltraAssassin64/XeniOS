@@ -76,6 +76,13 @@ DEFINE_bool(
     "target.",
     "GPU");
 DEFINE_bool(
+    clear_quad_dontcare_loads, true,
+    "With clear_quad_skip_transfers, a render pass that begins with such a "
+    "rectangle covering its whole render area doesn't load the render "
+    "targets the rectangle overwrites (Metal: a DontCare load action): their "
+    "previous contents are replaced before anything reads them.",
+    "GPU");
+DEFINE_bool(
     msaa_samples_as_pixels, false,
     "With host render targets, draw MSAA clears and other rectangle lists "
     "(whose result doesn't depend on where the samples are) into the 1x "
@@ -645,6 +652,8 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   depth_clear_retarget_candidate_ = false;
   const bool clear_quad_candidate = clear_quad_candidate_;
   clear_quad_candidate_ = false;
+  last_update_clear_quad_overwrites_ = 0;
+  last_update_clear_quad_rows_ = 0;
   last_update_depth_clear_retargeted_ = false;
 
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
@@ -796,10 +805,16 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   // pixel centre, and depth restored from it must match the 1x passes
   // (Batman: Arkham Asylum's shading broke when its 2x passes were drawn to
   // samples as pixels).
+  // Strip merge (strip_merge.h): a draw at the strip surface of a merged
+  // session's first strip goes to the strip-merged render targets.
+  const bool strip_merge_banded =
+      strip_merge_ && strip_merge_active_ && !interlock_barrier_only &&
+      strip_merge_->IsBanded(pitch_tiles_at_32bpp, msaa_samples);
   xenos::MsaaSamples storage_msaa_samples = msaa_samples;
   uint32_t first_rt_index;
   if (msaa_samples != xenos::MsaaSamples::k1X && !interlock_barrier_only &&
-      cvars::msaa_samples_as_pixels && SupportsMsaaSamplesAsPixels() &&
+      !strip_merge_banded && cvars::msaa_samples_as_pixels &&
+      SupportsMsaaSamplesAsPixels() &&
       regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type ==
           xenos::PrimitiveType::kRectangleList &&
       xe::bit_scan_forward(depth_and_color_rts_used_bits, &first_rt_index)) {
@@ -860,7 +875,46 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
               ? cvars::execute_unclipped_draw_vs_on_cpu_for_psi_render_backend
               : true,
           vertex_shader));
+  // Strip merge: the strip-merged render targets own the first strip's rows,
+  // holding each strip in a band of their own.
+  bool strip_merged = false;
+  if (strip_merge_banded) {
+    height_used = std::min(height_used, strip_merge_->layout().band_rows);
+    if (rts_are_64bpp & depth_and_color_rts_used_bits) {
+      strip_merge_->Fail("a 64bpp render target at the strip surface");
+    } else {
+      strip_merged = true;
+    }
+  }
   last_update_height_used_ = height_used;
+
+  // Strip merge (strip_merge.h), learning: merged render targets would hold
+  // a band of the strip's rows per strip, so a draw on the strip surface
+  // reaching past them can't be merged, and the last strip's draws must leave
+  // the rows past the frame alone. The window offset stays in the viewport
+  // on the host, the bases are the strip surface's own.
+  if (strip_merge_ && !interlock_barrier_only && strip_merge_->learning()) {
+    bool banded = strip_merge_->IsBanded(pitch_tiles_at_32bpp, msaa_samples);
+    if (banded && height_used > strip_merge_->layout().band_rows) {
+      strip_merge_->Fail("a draw reaching past the strip's rows");
+    }
+    if (strip_merge_->checking_draw_tiles()) {
+      uint32_t tile_height_samples =
+          xenos::kEdramTileHeightSamples >>
+          uint32_t(msaa_samples >= xenos::MsaaSamples::k2X);
+      uint32_t tile_rows =
+          (height_used + tile_height_samples - 1) / tile_height_samples;
+      uint32_t rts_remaining_tiles = depth_and_color_rts_used_bits;
+      uint32_t rt_index_tiles;
+      while (xe::bit_scan_forward(rts_remaining_tiles, &rt_index_tiles)) {
+        rts_remaining_tiles &= ~(uint32_t(1) << rt_index_tiles);
+        uint32_t rt_pitch_tiles = pitch_tiles_at_32bpp << uint32_t(
+                                      (rts_are_64bpp >> rt_index_tiles) & 1);
+        strip_merge_->NoteDrawTiles(edram_bases[rt_index_tiles],
+                                    tile_rows * rt_pitch_tiles, banded);
+      }
+    }
+  }
 
   // A depth clear through a 4x view of tiles a 1x or 2x depth render target
   // owns goes to the owner, before anything of this update exists: no render
@@ -887,7 +941,8 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     depth_clear_retarget_last_ = RenderTargetKey();
   }
   if (cvars::depth_clear_retarget_4x && depth_clear_retarget_candidate &&
-      !interlock_barrier_only && depth_and_color_rts_used_bits == 1 &&
+      !interlock_barrier_only && !strip_merge_banded &&
+      depth_and_color_rts_used_bits == 1 &&
       msaa_samples == xenos::MsaaSamples::k4X) {
     RenderTargetKey draw_key;
     draw_key.base_tiles = edram_bases[0];
@@ -1007,6 +1062,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     rt_key.msaa_samples = storage_msaa_samples;
     rt_key.is_depth = rt_bit_index == 0;
     rt_key.resource_format = resource_formats[rt_bit_index];
+    rt_key.strip_merged = uint32_t(strip_merged);
     if (!interlock_barrier_only) {
       RenderTarget* render_target = GetOrCreateRenderTarget(rt_key);
       if (!render_target) {
@@ -1082,6 +1138,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   // without copying their previous contents.
   uint32_t clear_quad_overwrites = 0;
   uint32_t clear_quad_tile_rows = 0;
+  uint32_t clear_quad_rows = 0;
   bool clear_quad_depth_constant_valid = false;
   uint32_t clear_quad_depth_constant = 0;
   if (cvars::clear_quad_skip_transfers && clear_quad_candidate &&
@@ -1093,7 +1150,11 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
             ? xenos::DepthRenderTargetFormat(resource_formats[0])
             : xenos::DepthRenderTargetFormat::kD24S8,
         vertex_shader, clear_quad_overwrites, clear_quad_depth_constant_valid,
-        clear_quad_depth_constant);
+        clear_quad_depth_constant, clear_quad_rows);
+    if (clear_quad_tile_rows) {
+      last_update_clear_quad_overwrites_ = clear_quad_overwrites;
+      last_update_clear_quad_rows_ = clear_quad_rows;
+    }
   }
   const bool constant_fills = !interlock_barrier_only &&
                               cvars::clear_quad_constant_fills &&
@@ -1483,8 +1544,9 @@ uint32_t RenderTargetCache::GetClearQuadOverwrite(
     xenos::MsaaSamples msaa_samples, uint32_t pitch_tiles_at_32bpp,
     xenos::DepthRenderTargetFormat depth_format, const Shader& vertex_shader,
     uint32_t& overwrites_out, bool& depth_constant_valid_out,
-    uint32_t& depth_constant_out) {
+    uint32_t& depth_constant_out, uint32_t& rows_out) {
   overwrites_out = 0;
+  rows_out = 0;
   depth_constant_valid_out = false;
   depth_constant_out = 0;
   const RegisterFile& regs = register_file();
@@ -1701,6 +1763,7 @@ uint32_t RenderTargetCache::GetClearQuadOverwrite(
     return 0;
   }
   overwrites_out = overwrites;
+  rows_out = rows;
 
   // Depth 0 or 1 at all the vertices (as in GetDepthClearRetarget, clamped
   // to 0...1 with no viewport Z transform) is exact in both formats.
@@ -1863,6 +1926,19 @@ void RenderTargetCache::GetResolveCopyRectanglesToDump(
   if (!row_length || !rows) {
     return;
   }
+  if (strip_merge_resolve_bottom_ && strip_merge_band_count_ >= 2) {
+    // A strip-own resolve of the merged first strip, every strip's rows: the
+    // bands of the strip-merged render target owning the first strip's
+    // tiles, past them in the EDRAM's addressing.
+    if (GetStripMergedResolveRectangle(base, row_length, rows, pitch,
+                                       rectangles_out)) {
+      return;
+    }
+    if (strip_merge_) {
+      strip_merge_->Fail(
+          "a strip-own resolve not from one strip-merged render target");
+    }
+  }
   auto get_rectangles_in_extent = [&](uint32_t extent_start,
                                       uint32_t extent_end,
                                       uint32_t range_local_offset) {
@@ -1940,6 +2016,67 @@ void RenderTargetCache::GetResolveCopyRectanglesToDump(
   }
 }
 
+bool RenderTargetCache::GetStripMergedResolveRectangle(
+    uint32_t base, uint32_t row_length, uint32_t rows, uint32_t pitch,
+    std::vector<ResolveCopyDumpRectangle>& rectangles_out) const {
+  // The owner of the first tile has to be a strip-merged render target owning
+  // every tile of the resolve area in its first band, which is the one in
+  // the EDRAM ownership; its other bands are past it.
+  base &= xenos::kEdramTileCount - 1;
+  auto it = ownership_ranges_.upper_bound(base);
+  if (it == ownership_ranges_.cbegin()) {
+    return false;
+  }
+  --it;
+  if (it->second.end_tiles <= base) {
+    return false;
+  }
+  RenderTargetKey key = it->second.render_target;
+  if (!key.strip_merged || pitch != key.GetPitchTiles()) {
+    return false;
+  }
+  uint32_t band_tile_rows = strip_merge_band_tile_rows_;
+  uint32_t row_first =
+      ((base - key.base_tiles) & (xenos::kEdramTileCount - 1)) / pitch;
+  if (row_first >= band_tile_rows ||
+      row_first + rows > strip_merge_band_count_ * band_tile_rows) {
+    return false;
+  }
+  // The first band's part of the resolve area, owned by the render target
+  // throughout.
+  uint32_t band_rows_used = std::min(rows, band_tile_rows - row_first);
+  uint32_t check_end = base + (band_rows_used - 1) * pitch + row_length;
+  auto owned = [&](uint32_t extent_start, uint32_t extent_end) {
+    uint32_t position = extent_start;
+    auto range_it = ownership_ranges_.upper_bound(extent_start);
+    if (range_it != ownership_ranges_.cbegin()) {
+      --range_it;
+    }
+    for (; range_it != ownership_ranges_.cend() && position < extent_end;
+         ++range_it) {
+      if (range_it->second.end_tiles <= position) {
+        continue;
+      }
+      if (range_it->first > position || range_it->second.render_target != key) {
+        return false;
+      }
+      position = range_it->second.end_tiles;
+    }
+    return position >= extent_end;
+  };
+  if (!owned(base, std::min(check_end, xenos::kEdramTileCount)) ||
+      (check_end > xenos::kEdramTileCount &&
+       !owned(0, check_end - xenos::kEdramTileCount))) {
+    return false;
+  }
+  auto rt_it = render_targets_.find(key);
+  if (rt_it == render_targets_.cend() || !rt_it->second) {
+    return false;
+  }
+  rectangles_out.emplace_back(rt_it->second, 0, rows, 0, row_length);
+  return true;
+}
+
 bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     const draw_util::ResolveInfo& resolve_info,
     Transfer::Rectangle& clear_rectangle_out,
@@ -2007,6 +2144,19 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
 
   uint32_t render_target_height_pixels =
       GetRenderTargetHeight(pitch_tiles_at_32bpp, msaa_samples);
+  // Strip merge (strip_merge.h): a strip-own resolve of a merged session's
+  // first strip clears the strip-merged render targets, the first band's
+  // tiles in the EDRAM ownership, every band down to strip_merge_clear_bottom.
+  uint32_t strip_merge_band_rows = 0;
+  if (resolve_info.strip_merge_clear_bottom) {
+    if (strip_merge_band_count_ < 2) {
+      return false;
+    }
+    strip_merge_band_rows = GetStripMergeBandRows(msaa_samples);
+    render_target_height_pixels =
+        std::min(render_target_height_pixels,
+                 strip_merge_band_count_ * strip_merge_band_rows);
+  }
   uint32_t base_offset_rows_at_32bpp =
       base_offset_tiles_at_32bpp / pitch_tiles_at_32bpp;
   Transfer::Rectangle clear_rectangle;
@@ -2027,6 +2177,17 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
   clear_rectangle.height_pixels =
       std::min(uint32_t(resolve_info.height_div_8) << 3,
                render_target_height_pixels - clear_rectangle.y_pixels);
+  if (strip_merge_band_rows) {
+    // The first band's tiles change ownership, the rectangle covers the
+    // bands.
+    if (clear_rectangle.y_pixels >= strip_merge_band_rows ||
+        resolve_info.strip_merge_clear_bottom <= clear_rectangle.y_pixels) {
+      return false;
+    }
+    clear_rectangle.height_pixels =
+        std::min(clear_rectangle.height_pixels,
+                 strip_merge_band_rows - clear_rectangle.y_pixels);
+  }
   if (!clear_rectangle.width_pixels || !clear_rectangle.height_pixels) {
     // Outside the pitch / height (or initially specified as 0).
     return false;
@@ -2103,8 +2264,15 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
   // msaa_samples_as_pixels: a clear covers whole pixels wherever the samples
   // are, so as for a rectangle list in Update, the 1x render targets of the
   // samples, unless the host MSAA render target holds the EDRAM now.
+  if (strip_merge_band_rows) {
+    // The clear itself, every band.
+    clear_rectangle.height_pixels =
+        std::min(resolve_info.strip_merge_clear_bottom,
+                 render_target_height_pixels) -
+        clear_rectangle.y_pixels;
+  }
   xenos::MsaaSamples storage_msaa_samples = msaa_samples;
-  if (msaa_samples != xenos::MsaaSamples::k1X &&
+  if (msaa_samples != xenos::MsaaSamples::k1X && !strip_merge_band_rows &&
       cvars::msaa_samples_as_pixels && SupportsMsaaSamplesAsPixels() &&
       (depth_clear_length_tiles || color_clear_length_tiles)) {
     RenderTargetKey msaa_key;
@@ -2140,6 +2308,7 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     depth_render_target_key.is_depth = 1;
     depth_render_target_key.resource_format =
         resolve_info.depth_edram_info.format;
+    depth_render_target_key.strip_merged = uint32_t(strip_merge_band_rows != 0);
     depth_render_target = GetOrCreateRenderTarget(depth_render_target_key);
     if (!depth_render_target) {
       // Failed to create the depth render target, don't clear it.
@@ -2156,6 +2325,7 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     color_render_target_key.is_depth = 0;
     color_render_target_key.resource_format = uint32_t(GetColorResourceFormat(
         xenos::ColorRenderTargetFormat(resolve_info.color_edram_info.format)));
+    color_render_target_key.strip_merged = uint32_t(strip_merge_band_rows != 0);
     color_render_target = GetOrCreateRenderTarget(color_render_target_key);
     if (!color_render_target) {
       // Failed to create the color render target, don't clear it.

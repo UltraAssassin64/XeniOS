@@ -147,6 +147,21 @@ uint2_xe XePackR16G16B16A16UNorm(float4_xe f) {
   return n.rb | (n.ga << 16);
 }
 
+// Signed integer resolve destinations, with the value already divided by
+// 32767: round(x * 32767), clamped to the signed 16-bit range.
+uint XePackR16G16SNormRound(float2_xe f) {
+  int2_xe n = int2_xe(floor(min(max(f, float_x2_xe(-1.0f)),
+                                float_x2_xe(1.0f)) * 32767.0f + 0.5f));
+  return uint(n.x & 0xFFFF) | (uint(n.y & 0xFFFF) << 16u);
+}
+
+uint2_xe XePackR16G16B16A16SNormRound(float4_xe f) {
+  int4_xe n = int4_xe(floor(min(max(f, float_x4_xe(-1.0f)),
+                                float_x4_xe(1.0f)) * 32767.0f + 0.5f));
+  return uint2_xe(uint(n.x & 0xFFFF) | (uint(n.y & 0xFFFF) << 16u),
+                  uint(n.z & 0xFFFF) | (uint(n.w & 0xFFFF) << 16u));
+}
+
 uint XePackR16G16Edram(float2_xe f) {
   f = min(max(f, float_x2_xe(-32.0f)), float_x2_xe(32.0f));
   int2_xe n = int2_xe(f * (32767.0f / 32.0f));

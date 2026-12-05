@@ -47,6 +47,7 @@
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/graphics_system.h"
+#include "xenia/gpu/metal/metal_capture_requests.h"
 #include "xenia/gpu/metal/metal_gpu_pass_timing.h"
 #include "xenia/gpu/metal/metal_graphics_system.h"
 #include "xenia/gpu/metal/metal_perf_counters.h"
@@ -81,7 +82,12 @@ using BYTE = uint8_t;
 #endif  // METAL_SHADER_CONVERTER_AVAILABLE
 
 #if XE_PLATFORM_APPLE
+#include <cxxabi.h>
+#include <dlfcn.h>
 #include <mach/mach.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <map>
 #include <unordered_map>
 #endif  // XE_PLATFORM_APPLE
 #if XE_PLATFORM_IOS
@@ -97,6 +103,10 @@ DECLARE_bool(submit_on_primary_buffer_end);
 DECLARE_bool(skip_unchanged_render_target_transfers);
 DECLARE_bool(clear_quad_skip_transfers);
 DECLARE_bool(clear_quad_constant_fills);
+DECLARE_bool(clear_quad_dontcare_loads);
+DECLARE_bool(metal_transfer_in_draw_pass);
+DECLARE_bool(metal_transfer_blit_msaa);
+DECLARE_bool(strip_merge_log);
 DECLARE_bool(metal_spirv2air_self_test);
 DEFINE_bool(
     metal_gpu_ordered_fences, true,
@@ -723,6 +733,10 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
   std::vector<std::pair<uint64_t, std::string>> metal_perf_threads;
   thread_act_array_t metal_perf_list = nullptr;
   mach_msg_type_number_t metal_perf_count = 0;
+  std::vector<std::pair<thread_act_t, uint64_t>> metal_perf_unnamed;
+  // task_threads lists the threads oldest first, so the first one is the
+  // app's main (UI) thread.
+  uint64_t metal_perf_first_thread_id = 0;
   if (task_threads(mach_task_self(), &metal_perf_list, &metal_perf_count) !=
       KERN_SUCCESS) {
     return " unavailable";
@@ -744,6 +758,9 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
       const uint64_t metal_perf_ns = metal_perf_extended.pth_user_time +
                                      metal_perf_extended.pth_system_time;
       metal_perf_current_ns[metal_perf_identifier.thread_id] = metal_perf_ns;
+      if (!metal_perf_index) {
+        metal_perf_first_thread_id = metal_perf_identifier.thread_id;
+      }
       auto metal_perf_previous =
           metal_perf_previous_ns.find(metal_perf_identifier.thread_id);
       const uint64_t metal_perf_delta =
@@ -752,6 +769,18 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
                     std::min(metal_perf_ns, metal_perf_previous->second)
               : metal_perf_ns;
       metal_perf_total_ns += metal_perf_delta;
+      // Unnamed threads using a tenth of a core or more are sampled below
+      // (their port is kept until then).
+      if (!metal_perf_extended.pth_name[0] &&
+          metal_perf_list[metal_perf_index] !=
+              pthread_mach_thread_np(pthread_self()) &&
+          metal_perf_delta * 10 >= uint64_t(window_us) * 1000 &&
+          metal_perf_unnamed.size() < 2) {
+        metal_perf_unnamed.emplace_back(metal_perf_list[metal_perf_index],
+                                        metal_perf_identifier.thread_id);
+        mach_port_mod_refs(mach_task_self(), metal_perf_list[metal_perf_index],
+                           MACH_PORT_RIGHT_SEND, 1);
+      }
       if (metal_perf_delta) {
         metal_perf_extended.pth_name[sizeof(metal_perf_extended.pth_name) - 1] =
             '\0';
@@ -787,6 +816,87 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
                     metal_perf_threads[metal_perf_index].first * 100.0 /
                         metal_perf_window_ns);
   }
+  // Where the busy unnamed threads are: 32 samples of each one's program
+  // counter 0.25 ms apart (read while it is stopped, looked up after it
+  // resumes).
+#if defined(__aarch64__)
+  for (const auto& [metal_perf_port, metal_perf_id] : metal_perf_unnamed) {
+    std::vector<uint64_t> metal_perf_pcs;
+    for (int metal_perf_sample = 0; metal_perf_sample < 32;
+         ++metal_perf_sample) {
+      if (metal_perf_sample) {
+        usleep(250);
+      }
+      if (thread_suspend(metal_perf_port) != KERN_SUCCESS) {
+        break;
+      }
+      arm_thread_state64_t metal_perf_state;
+      mach_msg_type_number_t metal_perf_state_count = ARM_THREAD_STATE64_COUNT;
+      const bool metal_perf_got =
+          thread_get_state(metal_perf_port, ARM_THREAD_STATE64,
+                           reinterpret_cast<thread_state_t>(&metal_perf_state),
+                           &metal_perf_state_count) == KERN_SUCCESS;
+      thread_resume(metal_perf_port);
+      if (metal_perf_got) {
+        metal_perf_pcs.push_back(
+            uint64_t(arm_thread_state64_get_pc(metal_perf_state)));
+      }
+    }
+    std::map<std::string, uint32_t> metal_perf_places;
+    for (uint64_t metal_perf_pc : metal_perf_pcs) {
+      std::string metal_perf_place = "?";
+      Dl_info metal_perf_symbol;
+      if (dladdr(reinterpret_cast<void*>(metal_perf_pc), &metal_perf_symbol) &&
+          metal_perf_symbol.dli_sname) {
+        int metal_perf_status = -1;
+        char* metal_perf_demangled = abi::__cxa_demangle(
+            metal_perf_symbol.dli_sname, nullptr, nullptr, &metal_perf_status);
+        metal_perf_place = (metal_perf_status == 0 && metal_perf_demangled)
+                               ? metal_perf_demangled
+                               : metal_perf_symbol.dli_sname;
+        std::free(metal_perf_demangled);
+        const size_t metal_perf_paren = metal_perf_place.find('(');
+        if (metal_perf_paren != std::string::npos && metal_perf_paren) {
+          metal_perf_place.resize(metal_perf_paren);
+        }
+        if (metal_perf_place.size() > 90) {
+          metal_perf_place =
+              "..." + metal_perf_place.substr(metal_perf_place.size() - 87);
+        }
+      } else if (metal_perf_symbol.dli_fname) {
+        metal_perf_place = std::string("in ") + metal_perf_symbol.dli_fname;
+        const size_t metal_perf_slash = metal_perf_place.rfind('/');
+        if (metal_perf_slash != std::string::npos) {
+          metal_perf_place = "in " + metal_perf_place.substr(metal_perf_slash + 1);
+        }
+      }
+      ++metal_perf_places[metal_perf_place];
+    }
+    std::vector<std::pair<uint32_t, std::string>> metal_perf_sorted;
+    for (const auto& [metal_perf_place, metal_perf_n] : metal_perf_places) {
+      metal_perf_sorted.emplace_back(metal_perf_n, metal_perf_place);
+    }
+    std::sort(metal_perf_sorted.rbegin(), metal_perf_sorted.rend());
+    std::string metal_perf_where;
+    for (size_t i = 0; i < std::min<size_t>(metal_perf_sorted.size(), 10);
+         ++i) {
+      metal_perf_where += fmt::format("{} {} x{}", i ? ";" : "",
+                                      metal_perf_sorted[i].second,
+                                      metal_perf_sorted[i].first);
+    }
+    metal_perf_text += fmt::format(
+        " | unnamed thread #{:X}{} samples:{}", metal_perf_id & 0xFFFF,
+        metal_perf_id == metal_perf_first_thread_id
+            ? " (the app's first thread, its main thread)"
+                                                : "",
+        metal_perf_where);
+    mach_port_deallocate(mach_task_self(), metal_perf_port);
+  }
+#else
+  for (const auto& metal_perf_unnamed_thread : metal_perf_unnamed) {
+    mach_port_deallocate(mach_task_self(), metal_perf_unnamed_thread.first);
+  }
+#endif  // __aarch64__
 #else
   metal_perf_text = " unavailable";
 #endif  // XE_PLATFORM_APPLE
@@ -1884,6 +1994,8 @@ bool MetalCommandProcessor::SetupContext() {
     XELOGE("Failed to initialize Metal render target cache");
     return false;
   }
+  render_target_cache_->SetStripMerge(&strip_merge_);
+  strip_merge_.SetBackend(this);
 
   // Initialize shader translation pipeline
   if (!InitializeShaderTranslation()) {
@@ -2296,6 +2408,10 @@ void MetalCommandProcessor::WaitForPendingCompletionHandlers() {
 }
 
 void MetalCommandProcessor::ShutdownContext() {
+  strip_merge_.SetBackend(nullptr);
+  if (render_target_cache_) {
+    render_target_cache_->SetStripMerge(nullptr);
+  }
   // End any active render encoder before shutdown
   if (current_render_encoder_) {
     current_render_encoder_->endEncoding();
@@ -3224,6 +3340,15 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
           uint32_t(frame_detail_setting_), std::memory_order_relaxed);
     }
   }
+  // A request from a debug button starts a capture every time, the value
+  // unchanged or not; one asked for during a capture restarts its count.
+  if (uint32_t requested_frames =
+          metal_frame_detail_request.exchange(0, std::memory_order_relaxed)) {
+    XELOGI("Frame detail: logging the next {} frames (requested)",
+           requested_frames);
+    metal_perf_counters.frame_detail_frames.store(requested_frames,
+                                                  std::memory_order_relaxed);
+  }
   frame_detail_passes_ = 0;
   frame_detail_draws_ = 0;
   zpd_frame_query_ends_ = 0;
@@ -3241,10 +3366,25 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       gpu_trace_frames_left_ = 0;
     }
   }
+  // From the setting when its value changed, or from a debug button's
+  // request whatever the setting holds.
+  uint32_t gpu_trace_start_frames = 0;
   if (cvars::metal_gpu_trace_frames != gpu_trace_setting_) {
     gpu_trace_setting_ = cvars::metal_gpu_trace_frames;
-    if (gpu_trace_setting_ > 0 && !gpu_trace_frames_left_ &&
-        trace_state_ == TraceState::kDisabled) {
+    if (gpu_trace_setting_ > 0) {
+      gpu_trace_start_frames = uint32_t(gpu_trace_setting_);
+    }
+  }
+  if (uint32_t requested_frames =
+          metal_gpu_trace_request.exchange(0, std::memory_order_relaxed)) {
+    gpu_trace_start_frames = requested_frames;
+  }
+  if (gpu_trace_start_frames) {
+    if (gpu_trace_frames_left_ || trace_state_ != TraceState::kDisabled) {
+      XELOGW("GPU trace: a recording is still running ({} frames left); the "
+             "new one is ignored",
+             gpu_trace_frames_left_);
+    } else {
       std::filesystem::path trace_path = cvars::trace_gpu_prefix;
       if (trace_path.is_relative() && kernel_state_ &&
           kernel_state_->emulator()) {
@@ -3256,9 +3396,19 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       char trace_folder[32];
       std::strftime(trace_folder, sizeof(trace_folder), "%Y-%m-%d_%H-%M-%S",
                     &trace_local_time);
-      trace_path /= trace_folder;
+      // Recordings asked for within the same second get folders of their own.
+      std::filesystem::path trace_dir = trace_path / trace_folder;
+      std::error_code trace_exists_error;
+      for (int trace_suffix = 2;
+           std::filesystem::exists(trace_dir, trace_exists_error) &&
+           trace_suffix < 100;
+           ++trace_suffix) {
+        trace_dir = trace_path / (std::string(trace_folder) + "_" +
+                                  std::to_string(trace_suffix));
+      }
+      trace_path = trace_dir;
       BeginTracing(trace_path);
-      gpu_trace_frames_left_ = uint32_t(gpu_trace_setting_);
+      gpu_trace_frames_left_ = gpu_trace_start_frames;
       XELOGI("GPU trace: recording the next {} frames into {}",
              gpu_trace_frames_left_, xe::path_to_utf8(trace_path));
     }
@@ -3278,6 +3428,9 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     draw_stats_.frames_over_50ms += metal_perf_frame_us > 50000;
   }
   metal_perf_last_swap_ = metal_perf_swap_time;
+  if (strip_merge_swaps_since_merge_ != UINT32_MAX) {
+    ++strip_merge_swaps_since_merge_;
+  }
   if (++draw_stats_.frames >= kDrawStatsFrames) {
     // "other" is every draw that left the draw path for a reason not counted
     // separately (errors are logged where they happen).
@@ -3354,10 +3507,30 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         metal_perf_footprint_mb, metal_perf_available_mb,
         uint32_t(NS::ProcessInfo::processInfo()->thermalState()));
     XELOGI("Metal perf threads:{}", MetalPerfThreadCpu(metal_perf_window_us));
+    {
+      // Where the GPU command thread's time went when it had nothing to run.
+      const WorkerIdleStats idle = TakeWorkerIdleStats();
+      const double window_ms = metal_perf_window_us / 1000.0;
+      auto pct = [&](uint64_t us) {
+        return window_ms > 0.0 ? us / 10.0 / window_ms : 0.0;
+      };
+      XELOGI(
+          "GPU command thread idle over {:.1f} s: ring empty {} times, "
+          "yield-spinning {:.0f} ms ({:.0f}%, {} yields) then blocked "
+          "{:.0f} ms ({:.0f}%); guest memory polls {}, spinning {:.0f} ms "
+          "({:.0f}%), sleeping {:.0f} ms ({:.0f}%)",
+          window_ms / 1000.0, idle.ring_stalls, idle.ring_spin_us / 1000.0,
+          pct(idle.ring_spin_us), idle.ring_yields,
+          idle.ring_blocked_us / 1000.0, pct(idle.ring_blocked_us),
+          idle.poll_waits, idle.poll_spin_us / 1000.0,
+          pct(idle.poll_spin_us), idle.poll_sleep_us / 1000.0,
+          pct(idle.poll_sleep_us));
+    }
     XELOGI(
         "Metal uniforms over {} frames: draws waited for a free uniform buffer "
         "{} times, {:.1f} ms; command buffers ended for want of one {} times "
-        "(at most {} buffers)",
+        "(at most {} buffers); creating command buffers took {:.1f} ms, {} "
+        "of them 0.5 ms or more (the queue was full)",
         draw_stats_.frames,
         metal_perf_counters.uniform_waits.exchange(0,
                                                    std::memory_order_relaxed),
@@ -3366,7 +3539,12 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             1000.0,
         metal_perf_counters.uniform_rollovers.exchange(
             0, std::memory_order_relaxed),
-        MetalUniformBuffersMax());
+        MetalUniformBuffersMax(),
+        metal_perf_counters.command_buffer_create_us.exchange(
+            0, std::memory_order_relaxed) /
+            1000.0,
+        metal_perf_counters.command_buffer_create_slow.exchange(
+            0, std::memory_order_relaxed));
     {
       auto take = [](std::atomic<uint64_t>& counter) {
         return counter.exchange(0, std::memory_order_relaxed);
@@ -3415,10 +3593,32 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             "Metal clear rectangles over {} frames: {} copies skipped for "
             "tiles a draw overwrote whole (clear_quad_skip_transfers {}), {} "
             "ranges filled with a cleared value instead of copied "
-            "(clear_quad_constant_fills {})",
+            "(clear_quad_constant_fills {}), {} passes begun without loading "
+            "what a rectangle overwrote (clear_quad_dontcare_loads {})",
             draw_stats_.frames, clear_quad_skipped,
             cvars::clear_quad_skip_transfers ? "on" : "off", clear_quad_filled,
-            cvars::clear_quad_constant_fills ? "on" : "off");
+            cvars::clear_quad_constant_fills ? "on" : "off",
+            render_target_cache_->TakeClearQuadDontCarePasses(),
+            cvars::clear_quad_dontcare_loads ? "on" : "off");
+        uint64_t draw_pass_transfers, own_pass_transfers;
+        render_target_cache_->TakeDrawPassTransferCounts(draw_pass_transfers,
+                                                         own_pass_transfers);
+        uint64_t draw_pass_fills, own_pass_fills;
+        render_target_cache_->TakeDrawPassFillCounts(draw_pass_fills,
+                                                     own_pass_fills);
+        XELOGI(
+            "Metal render target transfer passes over {} frames: {} drawn in "
+            "the next draw's pass, {} in passes of their own; constant fills "
+            "{} in the draw's pass, {} in their own; kept out of the draw's "
+            "pass: {} (metal_transfer_in_draw_pass {}); blits instead of "
+            "passes: {} (metal_transfer_blit_msaa {}), not blitted: {}",
+            draw_stats_.frames, draw_pass_transfers, own_pass_transfers,
+            draw_pass_fills, own_pass_fills,
+            render_target_cache_->TakeDrawPassRefusals(),
+            cvars::metal_transfer_in_draw_pass ? "on" : "off",
+            render_target_cache_->TakeBlitTransferCount(),
+            cvars::metal_transfer_blit_msaa ? "on" : "off",
+            render_target_cache_->TakeBlitTransferRefusals());
       }
       if (cvars::occlusion_query_enable) {
         XELOGI(
@@ -3439,6 +3639,8 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     metal_gpu_pass_timer.Log(draw_stats_.frames, metal_perf_window_us);
     metal_compile_stall_tracker.Log(draw_stats_.frames);
     xe::kernel::shim::LogGuestThreadHotspots();
+    xe::kernel::shim::LogGuestFileReads();
+    xe::kernel::shim::LogGuestThreadWaits();
     draw_stats_ = {};
   }
   saw_swap_ = true;
@@ -3717,6 +3919,17 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     }
   }
   ++draw_stats_.issued;
+  // metal_transfer_in_draw_pass: render target transfers that Update left
+  // for this draw's render pass are drawn in a pass of their own if the draw
+  // ends without drawing them (skipped, failed, or a pass they can't go in).
+  struct PendingDrawPassTransfersFlush {
+    MetalRenderTargetCache* cache;
+    ~PendingDrawPassTransfersFlush() {
+      if (cache) {
+        cache->FlushPendingDrawPassTransfers();
+      }
+    }
+  } pending_draw_pass_transfers_flush{render_target_cache_.get()};
   if (edram_mode == xenos::EdramMode::kCopy) {
     ++draw_stats_.copies;
     return IssueCopy();
@@ -3823,6 +4036,34 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     normalized_color_mask = pixel_shader ? draw_util::GetNormalizedColorMask(
                                                regs, ps_writes_color_targets)
                                          : 0;
+    // Strip merge (strip_merge.h): the draw-level checks of a tiling
+    // session's first strip, and how a merged one draws.
+    strip_merge_replicate_draw_ = false;
+    strip_merge_first_band_only_ = false;
+    if (strip_merge_.recording()) {
+      StripMerge::DrawInfo strip_merge_draw;
+      strip_merge_draw.vertex_shader = vertex_shader;
+      strip_merge_draw.pixel_shader = pixel_shader;
+      strip_merge_draw.banded =
+          is_rasterization_done && strip_merge_.IsSurfaceBanded();
+      strip_merge_draw.frame_space = strip_merge_.IsFrameSpace();
+      strip_merge_draw.memexport = memexport_used;
+      strip_merge_draw.pixel_position =
+          pixel_shader && regs.Get<reg::SQ_PROGRAM_CNTL>().param_gen;
+      strip_merge_draw.tessellated =
+          primitive_processing_result.IsTessellated();
+      strip_merge_.CheckDraw(strip_merge_draw);
+      if (strip_merge_.merging() && !strip_merge_.failed() &&
+          render_target_cache_->strip_merge_active()) {
+        // A draw only the first strip does goes into its band alone, as that
+        // strip draws it. One addressing the strip's band (not the frame) is
+        // drawn in every band.
+        strip_merge_first_band_only_ = strip_merge_.first_strip_only_draw();
+        strip_merge_replicate_draw_ =
+            strip_merge_draw.banded &&
+            (!strip_merge_draw.frame_space || strip_merge_first_band_only_);
+      }
+    }
     // clear_quad_skip_transfers: a rectangle whose pixels may all be written.
     render_target_cache_->SetClearQuadCandidate(
         is_rasterization_done && !memexport_used &&
@@ -3839,6 +4080,8 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
         !use_tessellation_emulation && !zpd_query_active_ &&
         regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type ==
             xenos::PrimitiveType::kRectangleList);
+    render_target_cache_->SetDrawPassTransfersAllowed(UseSpirvCrossPath() &&
+                                                      !zpd_query_active_);
     if (!render_target_cache_->Update(is_rasterization_done,
                                       normalized_depth_control,
                                       normalized_color_mask, *vertex_shader)) {
@@ -3886,6 +4129,27 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     render_area_needed_height_ =
         std::max(area_bottom * area_scale_y, uint32_t(1));
   }
+  // Strip merge: a merged first strip draws in every band of the strip-merged
+  // render targets (drawing resolution scaling is off while merging).
+  if (render_area_needed_height_ && render_target_cache_ &&
+      render_target_cache_->strip_merge_active() && strip_merge_.merging() &&
+      strip_merge_.IsSurfaceBanded()) {
+    const StripMerge::Layout& layout = strip_merge_.layout();
+    render_area_needed_height_ = std::max(
+        render_area_needed_height_, layout.strip_count * layout.band_rows);
+  }
+  // metal_transfer_in_draw_pass: the transfers drawn before this draw in its
+  // pass need their area too.
+  if (render_area_needed_width_ && render_area_needed_height_ &&
+      render_target_cache_ &&
+      render_target_cache_->HasPendingDrawPassTransfers()) {
+    render_area_needed_width_ =
+        std::max(render_area_needed_width_,
+                 render_target_cache_->pending_draw_pass_transfers_right());
+    render_area_needed_height_ =
+        std::max(render_area_needed_height_,
+                 render_target_cache_->pending_draw_pass_transfers_bottom());
+  }
 
   // A draw reading what a resolve in the open command buffer wrote is split
   // from it (IssueDrawMsl). Done before the render pass begins where the
@@ -3906,9 +4170,41 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     }
   }
 
+  // clear_quad_dontcare_loads: a render pass this rectangle would begin is
+  // begun in IssueDrawMsl once nothing is left that may skip the draw (a
+  // shader still compiling), as the pass may then not load what the
+  // rectangle overwrites.
+  //
+  // Only a pass that will get a DontCare load is deferred. Deferring the
+  // others gains nothing and garbled GTA IV's loading screen: its clear
+  // rectangle (a 4x 640-pitch view over 1280x2048 render targets) never
+  // qualified for a DontCare load, yet the loading screen was right only with
+  // the deferral off (owner's 9746 captures, same draws in both).
+  bool defer_pass_begin = false;
+  if (UseSpirvCrossPath() && render_target_cache_ &&
+      cvars::clear_quad_dontcare_loads && !StripMergeRecent() &&
+      render_target_cache_->ClearQuadDontCareCandidate()) {
+    // BeginCommandBuffer would restart the pass for a new descriptor anyway.
+    // The descriptor isn't built here to check: building it takes the render
+    // targets' first-use clears into its load actions and marks them done, so
+    // the descriptor BeginCommandBuffer builds next would load them uncleared
+    // (garbage, GTA IV's purple loading screen).
+    if (current_render_encoder_ &&
+        (render_target_cache_->IsRenderPassDescriptorDirty() ||
+         current_render_pass_descriptor_ !=
+             render_target_cache_->cached_render_pass_descriptor())) {
+      EndRenderEncoder();
+    }
+    defer_pass_begin = !current_render_encoder_;
+  }
   // Begin command buffer if needed (will use cache-provided render targets).
-  BeginCommandBuffer();
-  if (!current_command_buffer_ || !current_render_encoder_) {
+  if (defer_pass_begin) {
+    EnsureCommandBuffer();
+  } else {
+    BeginCommandBuffer();
+  }
+  if (!current_command_buffer_ ||
+      (!current_render_encoder_ && !defer_pass_begin)) {
     static bool spirv_no_command_buffer_logged = false;
     if (!spirv_no_command_buffer_logged) {
       spirv_no_command_buffer_logged = true;
@@ -3941,10 +4237,20 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // SPIRV-Cross (MSL) draw path — bypasses the entire MSC / IRRuntime flow.
   // =========================================================================
   if (UseSpirvCrossPath()) {
-    return IssueDrawMsl(vertex_shader, pixel_shader,
-                        primitive_processing_result, primitive_polygonal,
-                        is_rasterization_done, memexport_used,
-                        normalized_color_mask, regs);
+    bool msl_result =
+        IssueDrawMsl(vertex_shader, pixel_shader, primitive_processing_result,
+                     primitive_polygonal, is_rasterization_done, memexport_used,
+                     normalized_color_mask, regs);
+    // A deferred pass the draw didn't begin (skipped for a pending compile,
+    // or failed) is begun now, as without clear_quad_dontcare_loads: its
+    // render targets' initial clears are its load actions, and a render
+    // target left uncleared is garbage when it's later read (a transfer
+    // source or a resolve; GTA IV's loading screen).
+    if (defer_pass_begin && !current_render_encoder_ &&
+        current_command_buffer_) {
+      BeginCommandBuffer();
+    }
+    return msl_result;
   }
 
 #if METAL_SHADER_CONVERTER_AVAILABLE
@@ -5543,6 +5849,39 @@ bool MetalCommandProcessor::IssueDrawMsl(
     }
   }
 
+  // The render pass, if IssueDraw left it to begin here or something since
+  // ended it: this draw is the first in it (clear_quad_dontcare_loads).
+  if (!current_render_encoder_) {
+    clear_quad_pass_begin_ = true;
+    BeginCommandBuffer();
+    clear_quad_pass_begin_ = false;
+    if (!current_command_buffer_ || !current_render_encoder_) {
+      XELOGE("SPIRV-Cross: failed to begin the render pass for a draw");
+      return true;
+    }
+  }
+  // metal_transfer_in_draw_pass: render target transfers Update left for this
+  // pass are drawn first in it, instead of in passes of their own.
+  if (render_target_cache_ &&
+      render_target_cache_->HasPendingDrawPassTransfers()) {
+    if (!render_target_cache_->EncodePendingDrawPassTransfers(
+            current_render_encoder_, current_render_pass_descriptor_,
+            current_render_area_width_, current_render_area_height_)) {
+      // Drawn in their own passes, which end this one.
+      render_target_cache_->FlushPendingDrawPassTransfers();
+      if (!current_render_encoder_) {
+        clear_quad_pass_begin_ = true;
+        BeginCommandBuffer();
+        clear_quad_pass_begin_ = false;
+        if (!current_command_buffer_ || !current_render_encoder_) {
+          XELOGE("SPIRV-Cross: failed to begin the render pass for a draw");
+          return true;
+        }
+      }
+    }
+    ResetMslRenderEncoderStateCache();
+  }
+
   // Viewport info for system constants (same as the MSC path).
   draw_util::ViewportInfo viewport_info;
   constexpr uint32_t kViewportBoundsMax = 32767;
@@ -5609,6 +5948,8 @@ bool MetalCommandProcessor::IssueDrawMsl(
     mtl_viewport.znear = viewport_info.z_min;
     mtl_viewport.zfar = viewport_info.z_max;
     current_render_encoder_->setViewport(mtl_viewport);
+    msl_viewport_ = mtl_viewport;
+    msl_render_height_ = rt_height;
 
     MTL::ScissorRect mtl_scissor;
     mtl_scissor.x = scissor.offset[0];
@@ -7022,12 +7363,15 @@ bool MetalCommandProcessor::IssueDrawMsl(
     //   instanceCount, baseInstance
     // patchIndexBuffer = nullptr since patches are not indexed (the domain
     // shader reads control points from shared memory via vertex ID).
-    current_render_encoder_->drawPatches(
-        NS::UInteger(cp_per_patch), NS::UInteger(0), NS::UInteger(patch_count),
-        nullptr,           // patchIndexBuffer (non-indexed patches)
-        0,                 // patchIndexBufferOffset
-        NS::UInteger(1),   // instanceCount
-        NS::UInteger(0));  // baseInstance
+    DrawStripMergeBands([&]() {
+      current_render_encoder_->drawPatches(
+          NS::UInteger(cp_per_patch), NS::UInteger(0),
+          NS::UInteger(patch_count),
+          nullptr,           // patchIndexBuffer (non-indexed patches)
+          0,                 // patchIndexBufferOffset
+          NS::UInteger(1),   // instanceCount
+          NS::UInteger(0));  // baseInstance
+    });
   } else {
     // ---------------------------------------------------------------
     // Non-tessellated draw: standard primitives.
@@ -7109,9 +7453,11 @@ bool MetalCommandProcessor::IssueDrawMsl(
     if (primitive_processing_result.index_buffer_type ==
         PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
       // Non-indexed draw.
-      current_render_encoder_->drawPrimitives(
-          mtl_primitive, NS::UInteger(0),
-          NS::UInteger(primitive_processing_result.host_draw_vertex_count));
+      DrawStripMergeBands([&]() {
+        current_render_encoder_->drawPrimitives(
+            mtl_primitive, NS::UInteger(0),
+            NS::UInteger(primitive_processing_result.host_draw_vertex_count));
+      });
     } else {
       // Indexed draw.
       MTL::IndexType index_type =
@@ -7163,9 +7509,11 @@ bool MetalCommandProcessor::IssueDrawMsl(
         return false;
       }
       UseRenderEncoderResource(index_buffer, MTL::ResourceUsageRead);
-      current_render_encoder_->drawIndexedPrimitives(
-          mtl_primitive, NS::UInteger(draw_index_count), index_type,
-          index_buffer, NS::UInteger(index_offset));
+      DrawStripMergeBands([&]() {
+        current_render_encoder_->drawIndexedPrimitives(
+            mtl_primitive, NS::UInteger(draw_index_count), index_type,
+            index_buffer, NS::UInteger(index_offset));
+      });
     }
   }
   ++draw_stats_.encoded;
@@ -7187,6 +7535,107 @@ bool MetalCommandProcessor::IssueDrawMsl(
   return true;
 }
 
+const char* MetalCommandProcessor::StripMergeBegin(
+    const StripMerge::Layout& layout) {
+  if (!UseSpirvCrossPath()) {
+    return "the shaders aren't translated through SPIR-V";
+  }
+  if (!render_target_cache_) {
+    return "no render target cache";
+  }
+  // The strip-merged render targets start in a pass of their own.
+  EndRenderEncoder();
+  const char* refusal = render_target_cache_->BeginStripMerge(
+      layout.strip_count, layout.band_tile_rows(), layout.pitch_tiles_at_32bpp,
+      layout.msaa_samples, layout.frame_rows);
+  if (!refusal) {
+    strip_merge_swaps_since_merge_ = 0;
+  }
+  if (!refusal && cvars::strip_merge_log) {
+    XELOGI(
+        "Strip merge: merging {} strips of {} rows ({} frame rows), pitch {} "
+        "tiles, {}x MSAA",
+        layout.strip_count, layout.band_rows, layout.frame_rows,
+        layout.pitch_tiles_at_32bpp, 1u << uint32_t(layout.msaa_samples));
+  }
+  return refusal;
+}
+
+bool MetalCommandProcessor::StripMergeSeedCarry(
+    const StripMerge::Layout& layout, uint32_t band) {
+  if (band == 0 &&
+      (strip_merge_logged_layout_.strip_count != layout.strip_count ||
+       strip_merge_logged_layout_.band_rows != layout.band_rows ||
+       strip_merge_logged_layout_.pitch_tiles_at_32bpp !=
+           layout.pitch_tiles_at_32bpp ||
+       strip_merge_logged_layout_.msaa_samples != layout.msaa_samples)) {
+    strip_merge_logged_layout_ = layout;
+    XELOGI(
+        "Strip merge: tiling verified: {} strips of {} rows ({} frame rows), "
+        "pitch {} tiles, {}x MSAA, {} first-strip-only draws, {} strip-own "
+        "resolves",
+        layout.strip_count, layout.band_rows, layout.frame_rows,
+        layout.pitch_tiles_at_32bpp, 1u << uint32_t(layout.msaa_samples),
+        layout.first_strip_draws.size(), layout.resolve_bottoms.size());
+  }
+  if (!render_target_cache_) {
+    return false;
+  }
+  // The copies read what the pass wrote.
+  EndRenderEncoder();
+  return render_target_cache_->SeedStripMergeCarry(
+      band, layout.strip_count, layout.band_tile_rows(),
+      layout.pitch_tiles_at_32bpp, layout.msaa_samples);
+}
+
+void MetalCommandProcessor::StripMergeEnd(uint32_t band, bool carry,
+                                          uint32_t band_tile_rows) {
+  // Every band stays in the strip-merged render targets anyway (carry).
+  strip_merge_replicate_draw_ = false;
+  strip_merge_first_band_only_ = false;
+  if (!render_target_cache_) {
+    return;
+  }
+  // The copies out of the strip-merged render targets read what the pass
+  // wrote.
+  EndRenderEncoder();
+  render_target_cache_->EndStripMerge(band, band_tile_rows);
+}
+
+void MetalCommandProcessor::DrawStripMergeBands(
+    const std::function<void()>& draw) {
+  if (!strip_merge_replicate_draw_ || !current_render_encoder_) {
+    draw();
+    return;
+  }
+  // Drawing resolution scaling is off while merging (BeginStripMerge).
+  const StripMerge::Layout& layout = strip_merge_.layout();
+  MTL::Viewport viewport = msl_viewport_;
+  MTL::ScissorRect scissor = msl_scissor_;
+  uint32_t band_count = strip_merge_first_band_only_ ? 1 : layout.strip_count;
+  for (uint32_t band = 0; band < band_count; ++band) {
+    uint64_t band_top = uint64_t(band) * layout.band_rows;
+    uint64_t band_bottom =
+        std::min(band_top + layout.band_rows, uint64_t(msl_render_height_));
+    uint64_t top = uint64_t(scissor.y) + band_top;
+    uint64_t bottom = std::min(
+        uint64_t(scissor.y) + uint64_t(scissor.height) + band_top, band_bottom);
+    if (bottom <= top) {
+      continue;
+    }
+    MTL::Viewport band_viewport = viewport;
+    band_viewport.originY += double(band_top);
+    MTL::ScissorRect band_scissor = scissor;
+    band_scissor.y = NS::UInteger(top);
+    band_scissor.height = NS::UInteger(bottom - top);
+    current_render_encoder_->setViewport(band_viewport);
+    current_render_encoder_->setScissorRect(band_scissor);
+    draw();
+  }
+  current_render_encoder_->setViewport(viewport);
+  current_render_encoder_->setScissorRect(scissor);
+}
+
 bool MetalCommandProcessor::IssueCopy() {
   // Finish any in-flight rendering so render target contents are visible to
   // resolve logic.
@@ -7202,11 +7651,29 @@ bool MetalCommandProcessor::IssueCopy() {
     return true;
   }
 
+  // Strip merge (strip_merge.h): learning records the strip-own resolves; a
+  // strip-own resolve of a merged first strip covers every strip's rows down
+  // to the bottom it returns.
+  uint32_t strip_merge_resolve_bottom = 0;
+  uint32_t strip_merge_resolve_clear_bottom = 0;
+  if (strip_merge_.recording()) {
+    strip_merge_resolve_bottom = strip_merge_.NoteResolve(
+        trace_writer_, strip_merge_resolve_clear_bottom);
+  }
+  if (!render_target_cache_->strip_merge_active()) {
+    strip_merge_resolve_bottom = 0;
+  }
+  render_target_cache_->SetStripMergeResolveBottom(
+      strip_merge_resolve_bottom,
+      strip_merge_resolve_bottom ? strip_merge_resolve_clear_bottom : 0);
+
   uint32_t written_address = 0;
   uint32_t written_length = 0;
 
-  if (!render_target_cache_->Resolve(*memory_, written_address, written_length,
-                                     copy_command_buffer)) {
+  bool resolved = render_target_cache_->Resolve(
+      *memory_, written_address, written_length, copy_command_buffer);
+  render_target_cache_->SetStripMergeResolveBottom(0, 0);
+  if (!resolved) {
     XELOGE("MetalCommandProcessor::IssueCopy - Resolve failed");
     return false;
   }
@@ -7500,7 +7967,20 @@ MTL::CommandBuffer* MetalCommandProcessor::EnsureCommandBuffer() {
   EnsureCommandBufferAutoreleasePool();
 
   // Note: commandBuffer() returns an autoreleased object, we must retain it.
+  const auto create_start = std::chrono::steady_clock::now();
   current_command_buffer_ = command_queue_->commandBuffer();
+  {
+    const uint64_t create_us = uint64_t(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - create_start)
+            .count());
+    metal_perf_counters.command_buffer_create_us.fetch_add(
+        create_us, std::memory_order_relaxed);
+    if (create_us >= 500) {
+      metal_perf_counters.command_buffer_create_slow.fetch_add(
+          1, std::memory_order_relaxed);
+    }
+  }
   if (!current_command_buffer_) {
     XELOGE("EnsureCommandBuffer: failed to create command buffer");
     DrainCommandBufferAutoreleasePool();
@@ -8644,11 +9124,25 @@ void MetalCommandProcessor::BeginCommandBuffer() {
         }
       }
     }
+    // clear_quad_dontcare_loads: a rectangle beginning the pass may
+    // overwrite all it would load.
+    const bool strip_merge_recent = StripMergeRecent();
+    const uint32_t clear_quad_dontcare_mask =
+        clear_quad_pass_begin_ && !strip_merge_recent && render_target_cache_
+            ? render_target_cache_->SetClearQuadLoadActions(
+                  pass_descriptor, area_width, area_height)
+            : 0;
     // Note: renderCommandEncoder() returns an autoreleased object, we must
     // retain it.
     current_render_encoder_ = metal_gpu_pass_timer.RenderEncoder(
         current_command_buffer_, pass_descriptor, "draws",
         &metal_gpu_pass_record_);
+    // The descriptor is the render target cache's, reused for passes that
+    // have to load.
+    if (clear_quad_dontcare_mask) {
+      render_target_cache_->RestoreClearQuadLoadActions(
+          pass_descriptor, clear_quad_dontcare_mask);
+    }
     if (area_width) {
       // The descriptor is the render target cache's, reused for other passes.
       pass_descriptor->setRenderTargetWidth(0);

@@ -556,6 +556,27 @@ void LogKernelCallThreads();
 // each one that isn't only waiting spends its time (log_guest_thread_hotspots;
 // Apple ARM64 only).
 void LogGuestThreadHotspots();
+// Notes a guest file read (NtReadFile, NtReadFileScatter) or write
+// (NtWriteFile) that took |us| microseconds, and logs it at once if it took
+// 20 ms or more. |device| is the mount path of the file's device: the title's
+// disc (\\Device\\Cdrom0), its cache partitions (\\CACHE, \\CACHE0,
+// \\CACHE1) and the rest are counted apart.
+void NoteGuestFileIo(const std::string& device, const std::string& path,
+                     uint64_t offset, uint32_t bytes, uint64_t us, bool write);
+// Notes a file or folder a guest open created, overwrote or replaced, and
+// logs the first ones of each report window with their paths.
+void NoteGuestFileCreated(const std::string& device, const std::string& path,
+                          uint32_t file_action);
+// Logs the reads and writes noted since the last call, per device kind, and
+// how many files were created or overwritten.
+void LogGuestFileReads();
+// Notes time the calling guest thread spent in XThread::Delay (a sleep or a
+// yield), for LogGuestThreadWaits. Defined in xobject.cc.
+void NoteGuestThreadSleep(uint64_t us);
+// Logs how much of the time since its last call each guest thread spent
+// blocked in object waits (XObject::Wait and the others that go through
+// WaitEnter/WaitExit), and how many waits. Defined in xobject.cc.
+void LogGuestThreadWaits();
 // debug_watch_guest_addresses: starts the thread that samples those guest
 // values and logs their range every 2 seconds (once per run; no-op if empty).
 void StartGuestValueWatch();
@@ -592,7 +613,14 @@ struct ExportRegistrerHelper {
         new cpu::Export(ORDINAL, xe::cpu::Export::Type::kFunction, name, TAGS);
     struct X {
       static void Trampoline(PPCContext* ppc_context) {
-        const bool kernel_call_noted = cvars::kernel_call_repeat_threshold != 0;
+        // High-frequency calls (IRQL, spin locks, critical sections, TLS) are
+        // made hundreds of thousands of times a second by some games' audio
+        // threads; watching them cost two clock reads and several
+        // thread-local lookups each (kernel_call_watch_high_frequency).
+        const bool kernel_call_noted =
+            cvars::kernel_call_repeat_threshold != 0 &&
+            (!(TAGS & xe::cpu::ExportTag::kHighFrequency) ||
+             cvars::kernel_call_watch_high_frequency);
         if (kernel_call_noted) {
           NoteKernelCall(export_entry, ppc_context);
         }
@@ -605,9 +633,15 @@ struct ExportRegistrerHelper {
         // The make_tuple order is undefined per the C++ standard and
         // cause inconsitencies between msvc and clang.
         std::tuple<Ps...> params = {Ps(init)...};
+        // The call's text is built only when the log keeps it: formatting
+        // every wait and event call just to drop the line cost real time.
         if (TAGS & xe::cpu::ExportTag::kLog &&
             (!(TAGS & xe::cpu::ExportTag::kHighFrequency) ||
-             cvars::log_high_frequency_kernel_calls)) {
+             cvars::log_high_frequency_kernel_calls) &&
+            xe::logging::ShouldLog((TAGS & xe::cpu::ExportTag::kImportant)
+                                       ? xe::LogLevel::Info
+                                       : xe::LogLevel::Debug,
+                                   xe::LogSrc::Kernel)) {
           PrintKernelCall(export_entry, params);
         }
         if constexpr (std::is_void<R>::value) {

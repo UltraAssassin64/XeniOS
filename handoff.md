@@ -4187,6 +4187,650 @@ The fix (one PR, two settings, default on, Settings > Performance):
   clear rules (b1af182eb, efdafb9a6, 89f45b9a8, fab185b54, cfc731fca,
   8b5dacc83) on top of this.
 
+## Strip merge and DontCare loads (owner asked for all three steps in one build, 2026-12-03)
+
+Three commits, each revertible on its own (`git revert <sha>`):
+- Step 1, "Strip merge step 1: watch and verify predicated tiling, no
+  merging": upstream's StripMerge (strip_merge.h/.cc, verbatim from
+  xenios-jp but clang-formatted, `strip_merge` default changed to false) and
+  its PM4 hooks in pm4_command_processor_implement.h and CommandProcessor
+  (type 0/1/3 packets, bin select, BeforeDraw, OnSwap), Shader
+  `float_constants_with_effect` (from upstream 9f46abb35).
+  MetalCommandProcessor is the StripMerge::Backend: CheckDraw in IssueDraw,
+  NoteResolve in IssueCopy; StripMergeSeedCarry always returns false, so no
+  session ever plans to merge, and it logs "Strip merge: tiling verified,
+  would merge: ..." once per layout and a count every 600 verified sessions.
+  RenderTargetCache::Update has upstream's learning checks (a draw past the
+  strip's rows, NoteDrawTiles); the window offset stays in the host viewport,
+  so there is no window_offset_tiles. StripMergeMemoryUnfinished returns
+  false (no per-range tracking of in-flight GPU writes here; only learning
+  could be affected). Settings: "Check Tiled Strips" (`strip_merge`) and
+  "Log Every Tiled Strip Check" (`strip_merge_log`), both off. GTA IV is
+  expected to show 3 strips of 256 rows at 2x MSAA.
+- Step 3, "Don't load render targets a clear rectangle beginning a pass
+  overwrites": `clear_quad_dontcare_loads` ("Skip Loads Under Clears",
+  default on, needs `clear_quad_skip_transfers`). GetClearQuadOverwrite also
+  returns the pixel rows; Update keeps last_update_clear_quad_overwrites/rows.
+  IssueDraw doesn't begin the render pass for such a draw (SPIR-V path,
+  no open encoder or one for another descriptor): IssueDrawMsl begins it
+  just before the viewport setup, after the compile-pending skips and the
+  resolve-output split, with `clear_quad_pass_begin_` set, and
+  BeginCommandBuffer asks MetalRenderTargetCache::SetClearQuadLoadActions
+  for DontCare on the overwritten attachments (same texture as the current
+  target's draw_texture, load action Load, depth only with its stencil,
+  rectangle covering the render area, area ending on 32-pixel edges or the
+  attachments' edges); Load is restored right after the encoder is
+  created. Counted in the "Metal clear rectangles" perf line.
+- Step 2, "Strip merge step 2: draw every strip in the first one" (branch
+  claude/project-thread-kod6qk-all3 only; PR 15 has steps 1 and 3 alone).
+  Not upstream's banded transfers: RenderTargetKey gains `strip_merged`
+  (bit 27), selecting separate render targets that hold strip k in rows
+  [k*band_rows, (k+1)*band_rows) and own only the first strip's tiles in the
+  EDRAM ownership, so ordinary transfers in and out move band 0 alone.
+  render_target_cache_strip_merge.cc: BeginStripMerge (refuses scaled
+  resolution, bands taller than the render target, frames bigger than the
+  EDRAM), SeedStripMergeCarry (an unmerged session's strip k end state is
+  blitted into band k+1 of the merged twins: what strip k+1 starts with),
+  EndStripMerge (band N-1, band N-2 below a clipped last strip, is blitted
+  into the ordinary twin, which replaces the merged key in the ownership).
+  Bands 1+ start each later merged session from their own state a frame
+  before instead of the previous band's (exact when each strip's resolve
+  clears, as GTA IV's do). The blits are MetalRenderTargetCache::
+  PerformStripMergeCopies (copyFromTexture, same format and sample count).
+  Update binds the merged keys on the strip surface (height clamped to a
+  band, no samples-as-pixels, no 4x depth clear retarget). Draws: frame-space
+  ones draw once with the scissor BeforeDraw extends to the frame; ones
+  addressing the band are drawn per band by DrawStripMergeBands (viewport
+  moved down a band, scissor clamped to it; first-strip-only draws in band 0
+  only); the render area grows to strip_count*band_rows. Resolves:
+  NoteResolve's bottom goes through SetStripMergeResolveBottom into
+  GetResolveInfo (the area extended to it) and GetResolveCopyRectanglesToDump
+  (one rectangle of the merged render target, rows 0..bottom); a clearing one
+  clears every band down to clear_bottom. Setting "Merge Tiled Strips"
+  (`strip_merge`, off). Risks to look at first if GTA IV breaks with it on:
+  region blits of MSAA and depth-stencil textures, and the per-band
+  viewport shift.
+  New strip-merged render targets are cleared when created
+  (ClearRenderTargetNow): their bands 1+ held garbage, the purple loading
+  screen the owner saw on PR 16's first build.
+
+## Render target transfers in the draw's pass (PR 16 log, 2026-12-03)
+
+PR 16's GTA IV log (13-22-42): merging works (no failures), 37-39 ms to
+34-35 ms a frame, still GPU bound; ~36 transfer passes a frame cost ~25 ms of
+pass time for ~3.5 ms of fragment work. Owner: "just work on speed for now".
+`metal_transfer_in_draw_pass` (default on, setting "Copy Buffers in the Draw
+Pass"; like upstream's cvar, own code): Update keeps a draw's transfers
+pending (CanDrawTransfersInDrawPass) instead of drawing them in passes of
+their own, and IssueDrawMsl draws them first in the draw's render encoder
+(EncodePendingDrawPassTransfers), with pipelines built for that pass's
+attachments (draw_pass_transfer_pipelines_, only the destination slot
+writable, shader output `[[color(XE_TRANSFER_DEST_COLOR_INDEX)]]`). Left in
+their own passes: the MSC path, occlusion queries, constant fills, depth
+destinations without native stencil output, colour destinations whose
+attachment isn't the transfer format's view, sources attached to the pass
+(including the host depth store into itself), MSAA mismatches, passes too
+small. Anything still pending when the draw ends, or before a resolve or a
+strip-merge copy, is drawn in its own pass (FlushPendingDrawPassTransfers).
+The render area grows to the transfers' extent. The perf line "Metal render
+target transfer passes" counts both kinds.
+
+### PR 17 speed log (owner, 2026-12-03 20-34-30) and the next step
+
+Gameplay: ~15 transfers a frame drawn in draw passes, 9-11 still in passes
+of their own; "rt transfer" passes 36 -> 22 a frame (~22 ms), GPU ~37.5 ms a
+frame, 33 ms frames at thermal 0, 38-44 at thermal 1. Any Update with a
+constant fill (3 a frame in merged frames) kept its transfers out of the
+draw pass, and the fills were passes of their own (the top "rt transfer
+1280x736 x2 RGBA8" entry, ~9 ms for 3 passes). Now fills are drawn in the
+draw's pass too (CanDrawFillsInDrawPass, draw_pass_fills_, draw-pass
+variants of the transfer clear pipelines: transfer_clear_color_float_ps_N
+for color slot N, draw_pass_clear_pipelines_), float color formats and depth
+only. The perf line now also counts fills and the reasons transfers and
+fills were kept out (DrawPassRefusal; frame detail logs each).
+
+## GPU traces: how to read them (2026-12-03)
+
+tools/gpu_trace/xtr_parse.py walks an .xtr (header, commands, snappy register
+blocks, PM4 packets with bin-mask predication applied) and calls back per
+draw with the full register state; tools/gpu_trace/dump_draws.py prints one
+line per draw (EDRAM mode, primitive, pitch/MSAA, color and depth bases,
+scissor, window offset, viewport). Needs `pip install python-snappy`. The
+Metal backend doesn't record memory reads, so vertex data and textures aren't
+in the trace (it can't be replayed to render), but every packet and register
+is. (Older notes mention tools/xtr_parse.py and edram_sim.py: those were
+never committed; this is a rewrite.)
+
+GTA IV frame (PR 16 trace 13-24-43): before the scene strips, four rectangle
+clears through 640-pitch views (color c0@512, then depth-only d@1024, d@1536
+before the first SET_BIN_SELECT, d@0 after it); each strip is then ~460 draws
+at pitch 1280 2x MSAA, scissor (0,256k)-(1280,256k+256), window offset
+-256k; strips 2 and 3 start with only the d@0 clear.
+
+## Skip Loads Under Clears with strip merge (owner's logs, 2026-12-03)
+
+Owner: the purple loading screen comes from "Skip Loads Under Clears"
+(clear_quad_dontcare_loads). Logs "Loading screen logs" (13-45-44 .. 13-53-29):
+DontCare passes happen only in merged frames (3 per frame: 360 per 120
+frames in PR 16's log, 215 in 13-45-44) and never unmerged (0 in every
+unmerged window). Unmerged, the depth clears through the 4x views go to their
+owners (depth_clear_retargets 360 per 120 frames); merged they are drawn
+(retargets 240 with DontCare off, 87 with it on). Exact mechanism not pinned
+down; fix: no DontCare loads while merging, within 2 swaps of a merged
+session, or while strip-merged render targets are bound
+(strip_merge_swaps_since_merge_). GTA IV loses nothing (it had none
+unmerged).
+
+PR 17 build (owner, 2026-12-03 20-34-30): 0 DontCare passes, loading screen
+still garbled, so DontCare loads weren't it. The cvar also defers the draw
+pass's begin into IssueDrawMsl (defer_pass_begin); a draw skipped there (a
+pending compile, 59 in that log) left the pass unbegun, so render targets'
+initial clears (load actions) never ran and they could be read uncleared.
+Now a deferred pass the draw didn't begin is begun right after IssueDrawMsl.
+
+Build 9744 (owner, 2026-12-04): still purple, unmerged too. Real cause: the
+defer block in IssueDraw called GetRenderPassDescriptor(1) to compare
+descriptors. Building the descriptor turns render targets' needs_initial_clear
+into Clear load actions and clears the flag (needs_descriptor_refresh leaves it
+dirty), so BeginCommandBuffer rebuilt it with Load actions and the new render
+targets were never cleared. The block now checks IsRenderPassDescriptorDirty()
+and cached_render_pass_descriptor() instead. Never call GetRenderPassDescriptor
+other than to begin a pass. The strip-merge DontCare gate (f49f9ef87) is kept
+for now; it can likely be lifted once the owner confirms the fix.
+
+Build 9746 captures (owner, 18-00-31 on / 18-07-30 off, per-game override,
+so the config dump says "true" in both; "Settings at launch" is right): the
+same 220 draws and passes, 0 DontCare passes in both, but only "off" right
+(resolve: black, alpha 0.33-1, against red garbage with g = 0). The only path
+that differs is the deferred pass begin. Exact mechanism still unknown; fix:
+defer only when the pass can actually get a DontCare load
+(ClearQuadDontCareCandidate: the rectangle covers an overwritten target's
+whole texture, not cleared on first bind; and not StripMergeRecent()). GTA's
+loading-screen clear (4x 640-pitch view, 1280x720 of 1280x2048 textures)
+never qualifies, so it now runs exactly as with the cvar off.
+
+## GTA IV CPU: the game's audio thread (2026-12-04)
+
+The late-session 7-14 fps dips (all of PR 12/16/17/9744's logs) are CPU-bound
+with the GPU idle half the time: guest thread F8000CD0 (the game's audio
+thread; name differs per run) at 64-83% of a core. With use_dedicated_xma_thread
+the XMA decoder thread takes only 5-13% of a core, so the cost is the game's
+own audio code in the JIT: 828C2D78, 828C6790, 8216DBB0, 8216D7E0, 828C7898,
+828C5AA8, 82188C28 (flat profile, 2-4% each). LogGuestThreadHotspots now dumps
+whole hot functions (>= 12 samples, top 12, up to 768 words) with host code
+bytes per guest instruction, for finding badly translated instructions.
+
+Build 9745 (owner, 2026-12-04 11-45-48): the dumps worked (14 functions). The
+audio thread's hot code is scalar single-precision float (lfs/stfs/fmuls/
+fmadds/fsubs/fsel; 828C2D78 is 176 lfs, 99 stfs of 656 instructions) at 29-71
+host bytes per guest instruction; only 8216DBB0 is VMX (a vmaddfp loop, whose
+loop header starts with the FPCR mode untracked, so each iteration pays an
+ldr + msr FPCR). The hotspot log now also dumps each hot function's host code
+and source map ("Guest hotspot host/map" lines) so the cost per guest
+instruction can be read with an ARM64 disassembler before changing the JIT.
+
+Host code of 9746 (18-00-31, tools: capstone on "Guest hotspot host/map"
+lines): float arithmetic is already lean (fmul + NaN test + round to single,
+no range tests); the cost is memory access. Each lfs/stfs/lwz/stw runs an
+MMIO range test (lsr, cmp, b), the 0xE0000000 remap (cmp, add, csel), the
+load, rev, and for lfs fmov + fcvt + NaN test, with the MMIO call path (~9
+instructions) inline. a64_mmio_call_in_tail (on) moves that call to the
+tail and keeps the FPCR mode across it (inline, it left VMX code Unknown so
+the next vector op reloaded FPCR). Next candidate: skip the MMIO and remap
+tests for accesses off a base value already tested in the block (GTA's audio
+code loads 10-20 floats off one pointer).
+
+## GTA IV long frames are the in-game menu (build 9749 log, 2026-12-04)
+
+7 of the 9 perf windows with a frame over 200 ms (1.2 s, 1.2 s, 0.5 s, 0.8 s,
+9.2 s, 0.5 s, 2.5 s) end right before an XN_SYS_UI "closed" notification: the
+app's in-game menu (or a sheet over the game) was open. While it is open the
+app counts as XAM UI (xenia_main_ios.mm system UI callback), and
+XamInputGetKeystrokeEx returned X_ERROR_SUCCESS with an empty keystroke.
+GTA IV drains keystrokes with `while (XamInputGetKeystrokeEx(0xFF, 2, &k) == 0)`
+(828648EC, caller 8285DB94), so its main thread spun ~190k calls/s until the
+menu closed and the game froze behind it. Fix: return X_ERROR_EMPTY, as
+XamInputGetKeystroke already did. The other two windows: a pipeline compile
+burst (39 pipelines, 3 s compile) and a 4,500 draws/frame scene at thermal 1.
+
+Same build: `a64_loop_header_fpcr` (loop headers start in the mode their
+forward edges agree on, back edges set it before branching; the top audio
+hotspot 8216DBB0 is a VMX loop that reloaded the FPCR every iteration) and
+`a64_stack_skip_mmio_check` (lwz/stw off r1 skip the MMIO test; 345 of 650
+loads/stores in the hot audio functions are off r1). File reads are timed:
+"Slow guest file read" (20 ms+) and "Guest file reads since the last report".
+
+## GTA IV slowdown at ~60 s; render target copies as blits (9751 logs, 2026-12-05)
+
+No-menu runs still slow at ~60 s (~30 s warm): same GPU work goes 37 ->
+45-54 ms/frame at thermal state 0. Present waits 0, main thread ~30% blocked,
+workers ~90% idle. Per frame (slowed): draws 30 ms/43 passes; rt transfer
+27 ms/16 passes with 2.6 ms fragment work (3 "source bound to the pass"
+RGBA8 2x MSAA copies = 12 ms); resolves 9 ms/33 passes (one command buffer
+each); texture load compute + upload blit 8 ms/80 passes; ~650 MB attachment
+traffic. The existing transfer blit path refused every copy (sample count 1
+and same texture size required): `metal_transfer_blit_msaa` (on) allows MSAA
+color and differently sized textures, checks every copy against both textures
+before encoding any, and scales tile sizes by the resolution scale. Log: "blits
+instead of passes: N ..., not blitted: reasons" in the transfer passes line.
+Next candidate: fewer command buffers than one per resolve.
+(The "heat" reading here was wrong: see the 9753 section below.)
+
+## GTA IV slowdown is CPU-side, not the copies (build 9753 log, 2026-12-05)
+
+`metal_transfer_blit_msaa` made 0 blits in GTA IV: its own-pass copies have
+no source texture (host depth source), change format or MSAA, or differ in
+pitch. So 9753 ran the same GPU work as 9751, and its slightly better late
+windows (55-60 ms, then 38-48) are run-to-run differences.
+
+The step from 33 to 62 ms happens within one 120-frame window (~4 s), and every thread's CPU
+time rises together: audio XThreadDF0F (F8000CD0) 45 -> 68-75%, XThread1510F
+(F8000FE0) 16 -> 35-48%, main thread CPU per frame ~13 -> ~26 ms, process
+total 240 -> 310-335%, while GPU pass times grow ~1.3x for the same passes.
+Later windows sit at 55-60 ms with GPU 31 ms/frame (GPU ~55% busy), so the
+frame is bound by the CPU side. iOS thermal state stays 0. Either the
+threads moved to efficiency cores or the SoC lowered clocks (or the game got
+more work, e.g. radio/engine audio): the log could not tell which.
+
+Commit after this section's build: "Guest thread waits" rows now name the
+thread like the perf thread line ("XThreadDF0F (F8000CD0)"; rows had empty
+names before) and add, per thread, CPU share on P and E cores with average
+clock and IPC (thread_selfcounts kind 4, THSC_TIME_CPI_PER_PERF_LEVEL, read
+by each guest thread for itself at most every 250 ms when it enters a wait;
+dlsym'd, skipped when missing). `frame_thread_high_priority` (default off,
+iOS Settings "Prioritize the Game's Frame Thread", applies at the next
+VdSwap either way) keeps the thread that calls VdSwap at host priority
+kHighest through guest priority changes; it helps only if the P/E columns
+show the main thread moving to E cores. If instead the clock column drops on
+every thread at once, the lever is less CPU and GPU work (audio JIT code,
+fewer passes and command buffers), not priorities.
+
+## GTA IV slowdown = the P cores' clock cap (build 9754 logs, 2026-12-05)
+
+The P/E columns of 8bf08f83e answered it, once their labels are read the right
+way round (the kernel's array is efficiency first: entry 0 ran at 2.0 GHz,
+entry 1 at 3.4 GHz; 8bf08f83e printed them swapped). In both runs the
+performance cores drift from 3.42 to ~2.8 GHz over ~40 s of play, then drop
+to 1.18 GHz in one window and stay there; the frame goes 34 -> 57-68 ms at
+that moment. iOS's thermal state stays 0 throughout, which is why the earlier
+"not heat" reading was wrong. After the cap the threads run on the
+efficiency cores (2.0 GHz, now faster), the process uses ~330% of 400%, the
+GPU is ~70% busy: CPU-throughput bound. A warm second run hits the cap after
+~20 s.
+
+Post-cap CPU (of one core): audio thread F8000CD0 70-80% (fixed work per
+second), GPU Commands 45-60%, main F8000008 45-55% (waits ~27%, and ~20% of
+its time ready but not running: host priority 30, below audio's 38),
+F8000FE0 30-40%, render thread F8000C8C (the VdSwap caller) 22-28%. The
+frame thread toggle raised F8000C8C, not the main thread: no clear gain.
+
+Cache: the first run of each session reads ~1.5 GB in its first ~30 s of
+play (9750, 9751, 9753, 9754), second runs don't; reads are quick (<0.1 ms
+average, 30 ms worst) on streaming threads, from the disc's maps .img files
+and the cache's (anim.img, rooftop.img). No deletes logged; writes weren't
+timed.
+
+Commit after this section's build:
+- Wait log: core kinds in the right order (P first), CPU share over the time
+  the readings span (a thread read late no longer shows >100%), time in
+  XThread::Delay ("sleeps"), rows sorted by CPU time.
+- "GPU command thread idle" line: ring-empty stalls split into the 500-yield
+  spin and the blocked event wait, and WAIT_REG_MEM polls split into
+  spinning (short-delay polls spin without yielding) and sleeping.
+- "Guest file I/O" line replaces the reads line: reads and writes (NtWriteFile
+  now timed) per device kind (disc \\Device\\Cdrom*, cache \\CACHE*, other),
+  files created/overwritten per kind, and the first 32 created files of each
+  window by path.
+- `game_main_threads_high_priority` (off; Settings "Prioritize the Game's
+  Main Threads") replaces `frame_thread_high_priority`: the title's main
+  thread and the VdSwap thread run at kHighest, applied at their next wait or
+  VdSwap either way.
+Next: cut CPU work (audio JIT code, GPU command thread spin if the new line
+shows it), judged by post-cap frame time.
+
+## Main threads priority helps; Sleep(0) poller; cache copy seen (9755 logs, 2026-12-05)
+
+Off (23-57-54) vs on (00-03-47, warmer, capped sooner): post-cap 60-71 vs
+52-57 ms/frame; with it on the main thread waits 52% instead of 30% (no
+longer short of a core); audio thread unchanged (64% of an E core). Default
+now on. GPU command thread: yield-spin ~1%, blocked 40-50% after the cap,
+no WAIT_REG_MEM polls, so its spin isn't worth cutting. F8000FE0 calls
+Sleep(0) ~75,000 times a second (sleeps 57-65% of its time, 30% of a core):
+the backoff timed the gap from the previous call's start, so its own 50 us
+sleep ended each run and only 1 call in 65 slept; and an alertable Sleep(0)
+skipped the backoff entirely. sleep_zero_backoff_from_return and
+sleep_zero_backoff_alertable (both on) fix that. Cache: the first run copied
+598 MB disc -> \\CACHE1 (created drums.img, cuts.img, cutsprops.img,
+blocks_3.img) in ~0.9 s of reads + 0.5 s of writes on F8001018; valid.txt in
+CACHE and CACHE1 is rewritten every launch; later runs read from the cache.
+The wait log now adds each thread's average power (thread_selfcounts kind 6,
+falls back to kind 4).
+
+## Kernel call cost, GPU thread profile, who wakes whom (9756 log, 2026-12-05)
+
+9756 (cooled, no menu; main threads priority on): post-cap frames 44-55 ms
+(9755: 52-57), lowest ~15 fps. CPU ~335% of a core; GPU ~35 ms/frame busy at
+~70%, ~30 command buffers/frame. Kernel call counts from the thread dumps:
+audio thread F8000CD0 ~475k kernel calls/s, F8000FDC ~250k/s (a cycle of
+KeRaiseIrqlToDpcLevel, KeAcquireSpinLockAtRaisedIrql, Release, KfLowerIrql,
+RtlEnter/LeaveCriticalSection), main ~70k/s (KeTlsGetValue loops). Every
+call went through NoteKernelCall (two mach_absolute_time reads, several
+thread_local lookups) and, for calls not tagged kHighFrequency,
+PrintKernelCall formatted the whole call even though log_level 2 drops it.
+
+Changes (build after 9756):
+- kernel_call_watch_high_frequency (off): kHighFrequency exports skip
+  NoteKernelCall, so the repeat/storm watch and kernel thread dumps only see
+  the others. PrintKernelCall runs only when ShouldLog keeps its level.
+- Host threads (GPU Commands, XMA Decoder, audio workers) are sampled with the
+  guest hotspots; "Host thread hotspots since launch, <name>" lists demangled
+  host functions by share of samples.
+- XObject::NoteSignaler (events Set/Pulse, semaphores, mutants) records the
+  signaling thread; XObject::Wait charges a woken wait to it, and the wait log
+  adds "woken by N% <thread>" per row (single-object waits only).
+Next: read whom the main and render threads wait for, and what the GPU
+Commands thread spends its ~50% on.
+
+## Multi-object waits polled every 1 ms (9757 logs, 2026-12-05)
+
+9757 (two cooled runs, 01-06-55 and 01-10-33): same shape as every GTA run
+since 9749: ~33 ms until the P-core cap at ~60 s of play, 55-65 ms for about a
+minute (heavier scene there too: draw fragment time 11 -> 21 ms/frame), then
+40-44 ms with the GPU >100% busy (GPU time per frame 36 -> 44 ms after the
+cap). Wait log "woken by": every worker thread (C60, C80/84/88, C8C render
+thread, 1014/1018/101C, FE4) is woken by the main thread F8000008, so the main
+thread is the CPU critical path (E core 2.02 GHz, IPC ~1.27, ~47% CPU, ~50%
+waiting). Its samples: 702 in __semwait_signal (nanosleep) vs 108 in
+__psynch_cvwait: its waits were mostly PosixConditionBase::WaitMultiple, which
+polled with sleep_for(1 ms) because each object has its own condition
+variable. Audio Worker (host) the same.
+
+Fix (build after 9757): multi_wait_event_driven (on, Kernel): WaitMultiple
+sleeps on a shared condition variable that every Signal/Release/thread exit
+bumps (NotifyMultiWaiters, only while a multi-wait is in progress), still
+capped at 1 ms per sleep as a safety net. Also: woken-by slots restart each
+report; the GPU Commands thread (which runs the hotspot logger and so could not
+sample itself) is sampled every 2 ms by a helper thread.
+
+## 9758 (uncooled, 2026-12-05 10-16-48)
+
+First uncooled run. P cores held 2.5 GHz until thermal state 1 (~window 25,
+later than in the cooled runs, where the cap came at ~60 s of play). Before:
+~37 ms/frame, GPU-bound (104% busy; stage times draws ~17.6 ms, resolves ~7,
+texture load + upload blit ~8.5 ms for ~45 loads, rt transfer ~2.4, depth
+stores ~2.7). After thermal 1: 75-83 ms/frame with GPU only ~50% busy and the
+same GPU stage times, main thread 37% CPU and 61% waiting, mostly
+unattributed (multi-object waits weren't charged). GPU Commands thread host
+profile (since launch): 48% cvwait (ring empty), 17% semaphore_wait_trap
+(probably commandBuffer() backpressure), 11% driver, rest spread thin.
+Note: per-pass "total" times include overlap with other passes; vertex +
+fragment stage times add up to GPU busy and are the ones to trust.
+
+Next build: woken-by also charges multi-object waits and timeouts and names
+host threads; GPU Commands profile per report; commandBuffer() blocking time.
+
+## 9759 (uncooled, 2026-12-05 11-49-03)
+
+Same shape as 9758: ~37 ms GPU-bound until thermal 1 (GPU Commands thread
+46-49% in semaphore_wait_trap = commandBuffer() blocking on a full queue, 550
+blocks/report), then 65-82 ms with the queue no longer full and GPU ~60%
+busy. Main thread 53-58% waiting, only ~20% attributed (streaming threads
+F8001014/18/1C); no timeouts. A "?" host thread used 20% of a core before the
+slowdown and ~40% after, first seen in 9758 (the build that added the
+global multi-wait broadcast and the 2 ms GPU-thread sampler).
+
+Changes (build after 9759): multi-object waits register a MultiWaiter with
+each object and a signal wakes only the waiters registered on that object
+(no global broadcast; Linux test: 57 us wake latency vs 430 us polling); the
+GPU-thread sampler is named "Hotspot sampler" and samples every 10 ms;
+waits ended by objects nobody marked are logged as "an unmarked <type>".
+
+## Splinter Cell: Conviction black title screen (owner's trace of build 9737+, 2026-12-03)
+
+- Not a hang: the game suspends its own main thread by design. The Terminate
+  crash was fixed by PR #12.
+- The `.xtr` traces (parsed with the PR 17 `tools/gpu_trace` parser plus
+  LOAD_ALU_CONSTANT 0x2F support) and the color resolve probes (PR #14) show
+  the HDR scene, bloom and downsamples resolved with RB_COPY_DEST_INFO
+  `000A6D02`: k_16_16_16_16, number format 3 (signed integer), exp bias +10.
+  The composite samples them as signed integer textures with exp_adjust -15
+  or -16. Constants and the final pass were valid.
+- The resolve shaders only special-cased number format 2, so these were
+  packed as unorm: every bright value became 0xFFFF, which reads back as -1
+  in a signed texture, so the screen went black.
+- Fix: `resolve.xesli` sets `dest_signed_integer_16` for number format 3 with
+  16-bit formats and scales by 1/32767; the 16/32/64 bpp full resolves then
+  pack with `XePackR16G16(B16A16)SNormRound` (stored int = round(v * 2^bias),
+  clamped to +-32767). 8-bit signed integer destinations are not handled.
+
+## Build 1 overhaul: profiles, achievements, patches, Live, Console theme (owner's go, 2026-12-02)
+
+- Third pass (owner's review, 2026-12-02): the Guide opens like the 360's
+  (dim, an empty panel grows from the middle, title and legend fade in, the
+  page slides in), tabs turn like its blades, pages change while the panel is
+  empty, and it closes by clearing then shrinking. The library takes cues
+  from the Metro dashboard's My Games: game cases with box art (the native
+  library's covers), compatibility badges styled as on native at the end of
+  the title line, an entrance slide, gliding moves, a dip on A. Shelf: the
+  focused game's wide art (x360db background, else the cover) above the grid
+  when upright (three covers across) or beside it when wide, fading in from
+  the foot or the left, with title, details, Play and Game Options over its
+  foot; text wraps by word. Launch: `ios_launch_animation` xbox360 (fade to
+  black, default), art (the library sweeps away to the art, kept for
+  `ios_game_art_delay_ms`) or off. Backgrounds: `ios_library_background`
+  off/single/layout/orientation with bg_* files in Documents/ui/backgrounds
+  (crop or fit per file, dim slider); bundled defaults can go in the app
+  bundle's ui_backgrounds folder. Sounds moved to Documents/ui/sounds.
+  Settings: the UI and theme options moved to their own page, Settings > UI &
+  Theme (owner's pick), grouped Theme, Library, Library Background, Game
+  Launch, Prompts & Keyboard, Sounds, Pop-Ups & Menus.
+- Fourth pass (owner's review, 2026-12-03): the Shelf's art runs edge to
+  edge behind the header and fades into the library (to the foot upright,
+  towards the grid wide); the grid's covers fade out under it as they scroll,
+  and the focused cover grows like the focused case. Game Art launch: the art
+  grows out of its place while the library washes away, settling across the
+  width (upright, its top and bottom fading in, the bottom first) or filling
+  the screen dimmed (wide), drifting larger under the title, a spinner and
+  "Loading…". Leaving a game (Console theme): the game fades to black, the
+  library comes up out of it and the games pop up; the same pop-up plays at
+  start-up once the games are in.
+
+- Plan and mockups: plan doc "Profile overhaul and XeniOS Guide: design",
+  canvas page "Profiles & Guide". Owner's decisions: Live per profile, the
+  .xeniosprofile format, patch download from GitHub, import stays out of the
+  Guide, Native theme must stay reachable, `ios_console_prompts` stays its own
+  switch.
+- Offline Live: an account's Live flag makes `signin_state` SignedInToLive,
+  with online XUIDs, XnAddr/link/QoS/NAT answers and Live sessions allowed.
+  Nothing connects to a server. Follows upstream XeniOS's Live sign-in work
+  (dfded943e and neighbours), cut down.
+- Profile packages (`profile_package.{h,cc}`, from upstream, zstd) back the
+  .xeniosprofile export/import; Xbox 360 STFS profiles import through the
+  existing content install. `IOSProfileService` (windowed_app_context_ios.h)
+  is what the screens call; `ProfileService` in xenia_main_ios.mm implements
+  it and loads a profile that isn't signed in for the call.
+- Patches: `PatchDB` from upstream reads bundled directories (the app's
+  `patches` folder from CI, then `storage_root/game-patches` once downloaded)
+  merged by name with `storage_root/patches`, where switches are kept.
+  `IOSPatchService`; Update Patch Database downloads the game-patches
+  repository zip and swaps it in on the main thread.
+- UI: `ios_app_theme` (native/console). Console draws Profiles, the profile
+  manager, games/achievements, gamer picture, patches and the XeniOS Guide
+  (Game/Profiles/Library/Settings tabs, replacing the in-game menu) with
+  `XeniaConsoleScreenView` (console_screens_ios.{h,mm}, palette shared with
+  the prompts via console_style_ios.h). A page's `reload` rebuilds it when the
+  pages above close. The new achievement pop-up shows in both themes. The
+  library long-press menu opens Game Patches in either theme; the native
+  profile sheet has Live and Sign Out swipe actions.
+- Upstream compatibility batch: only 92e0483a9 (SDL button repeat) applied.
+  The exception dispatch commits (88aa73642, 605666476, 5bd87fd41) sit on
+  about ten earlier upstream kernel commits (our xboxkrnl_debug.cc is 198
+  lines, upstream's 2,000+); DPC queueing (fefed2fd5, 5ca0c0955), disc
+  packages (ea06ec84a, f0d1be636; fits build 2), GameSir rumble (d80df3857,
+  ARC file, SDL driver diverged) and Storage screen (e9d63e21b, iOS 26 UI)
+  need real ports. Frame rate counter (48f658dcb) and snap_vertices
+  (33d4718ac) skipped: Metal HUD covers the first, the second is an off-by-
+  default validation tool. Not yet built on a Mac: Objective-C was only
+  checked by reading.
+
+## Developer Mode and touch debug buttons (owner's request, 2026-12-03)
+
+- Settings > Developer > Developer Mode (`ios_developer_mode`: auto, on,
+  off). Auto follows the Info.plist key `XeniaDeveloperBuild`, which the CI
+  workflow adds (on); release builds lack it (off); Debug builds count as on.
+  Off hides the rows in `IsDeveloperOnlySetting` (frame captures, HUD, device
+  status, the XeniOS performance/accuracy experiments, pass timing,
+  hotspots, and the newer recompiler/Metal cvars in All Options) and forces
+  GPU pass timing, guest thread hotspots, the Metal HUD and device status
+  off at their use sites through `xe::IsDeveloperMode()`. Kept visible:
+  Xenia's own rows plus the per-game fixes Exact 24-bit Float Depth, Xbox 360
+  MSAA Sample Positions and Wait for the GPU at Game Fences. Real Occlusion
+  Queries stays developer-only until upstream's strict mode and per-game
+  checklist are ported.
+- Captures repeat: `RequestFrameDetailLog` / `RequestGpuTrace`
+  (metal_capture_requests.h) are taken by `IssueSwap` with exchange(0), so
+  every request starts a capture; a GPU trace asked for while one records is
+  logged and dropped. Trace folders get _2, _3 suffixes within a second.
+- Edit Touch Controls > "Debug: On/Off" (Developer Mode only): tap an empty
+  spot to add a button, tap a button to set it (Xbox 360 button, Open
+  Settings, Option Macro: Frame Detail Log / GPU Trace with N frames, Test
+  Achievement with name and gamerscore; or Remove), drag to move. In game a
+  tap fires the preset, a 0.5 s hold opens the choices and the pick fires at
+  once. Shown with a controller connected; Xbox 360 buttons on it reach the
+  game only while the on-screen controller is the active pad.
+- Test Achievement… in Settings > Diagnostics and UI & Theme > Pop-Ups:
+  pop-up plus sound, no profile change, and a "Test achievement" log line
+  with the sound file's state, mute, and the audio session category.
+
+## Built-in library backgrounds (owner's request, 2026-12-03)
+
+- assets/ui_backgrounds/bg_cards.jpg (NXE-style wallpaper) and bg_shelf.jpg
+  (Metro dashboard wallpaper remake), both by AutisticDirtVeggie, scaled to
+  2560x1440 JPEG. The iOS postbuild and the CI artifact step copy them into
+  the app's ui_backgrounds/. The user's own art wins over built-in art at
+  every slot; in "single" mode with no art of the user's, the layout's
+  built-in art shows. `ios_library_background` defaults to `layout` (configs
+  saved earlier keep their value).
+- Credit at the bottom of Settings > UI & Theme: "Thanks to
+  AutisticDirtVeggie for the Xbox-style backgrounds!", the name linking to
+  https://www.deviantart.com/autisticdirtveggie.
+
+## Media editor: Shelf art framing, game names, animated gamer pictures and backgrounds (owner's request, 2026-12-03)
+
+- `src/xenia/ui/media_editor_ios.{h,mm}`: a full-screen editor that frames a
+  still, an animated GIF or a video's frame under one frame per shape
+  (segmented when several), with Reset, an optional Whole Image (scale to
+  fit) and a Start/Length trimmer for videos. Crops are rects in 0..1 of the
+  picture; original files are never changed. Helpers decode and crop GIFs,
+  read video frames and make animated GIFs (ImageIO, AVAssetImageGenerator).
+- Game Options gains Rename (console keyboard; Use Original Name undoes it;
+  NSUserDefaults `XeniaGameNames`, keyed by title ID or path) and Frame
+  Shelf Art (only when the game has cached background art; Upright and Wide
+  crops in `XeniaGameArtCrops`).
+- Gamer picture: Photos takes photos, GIFs and videos; every pick (game art
+  too) is framed square. The still goes into the profile as before (a GIF's
+  first frame, a video's frame at the trim start, so trimming picks the
+  frame). A GIF or video (at most 6 s) also becomes a 128x128 15 fps GIF,
+  `XeniOS_gamer_picture.gif`, in the profile folder, which XeniOS shows
+  animated. The .xeniosprofile package exports every file in that folder, so
+  the animation travels with the profile; desktop Xenia ignores it and shows
+  the still. No export warning is needed.
+- Backgrounds: every slot takes photos, GIFs (play animated) and videos
+  (mp4/mov/m4v; muted loop of the trimmed part, at most 30 s, paused while a
+  game runs and in the background). Picking from Photos or Files opens the
+  editor (replacing the old Crop to Fill / Scale to Fit alert); Frame Current
+  reframes the slot's art, built-in art included. Orientation slots get one
+  frame (the screen's upright or wide shape), the others both. Stored per slot
+  in NSUserDefaults `XeniaBackgroundCrop.<slot>` ({vertical, wide}) and
+  `XeniaBackgroundTrim.<slot>` (@[start, end]); a new file or Remove clears
+  them.
+
+## ui folders, ui.toml and packs (owner's request, 2026-12-03)
+
+- Layout (Files > XeniOS > ui): bg_library, bg_cards, bg_shelf,
+  bg_cards_vertical, bg_cards_horizontal, bg_shelf_vertical,
+  bg_shelf_horizontal; sounds/achievement_sounds, open_sound, navigate_sound,
+  input_sound, close_sound, keyboard_sound; ui.toml; packs/<name>.toml.
+  `src/xenia/ui/ui_assets_ios.{h,mm}` owns it.
+- ui.toml (written with comments; arrays of file names per folder, in order):
+  [backgrounds] mode (off/single/layout/orientation) and the bg_* lists;
+  [backgrounds.slideshow] interval_seconds (0: each time the library opens),
+  order (shuffle/in_order), crossfade_seconds, video_loop (loop/boomerang);
+  [sounds] order and the *_sound(s) lists; [framing."<folder>/<file>"] fit,
+  vertical, wide, trim. "builtin:bg_cards.jpg" / "builtin:bg_shelf.jpg" are
+  the AutisticDirtVeggie art, listed but not copied. Without ui.toml: each
+  folder's first file (built-in art for bg_cards/bg_shelf), and the file is
+  written. Edits in Files are picked up when the file's time changes.
+- Migration (once, when there is no ui.toml): ui/backgrounds/bg_*.* and
+  their NSUserDefaults framing (XeniaBackgroundFit/Crop/Trim.<slot>), the
+  flat ui/sounds/<name>[_N].* (or sounds.toml's lists; renamed to
+  "sounds (before ui folders).toml"), and achievement_sound_path's file
+  (cvar cleared) move into the folders.
+- Settings rows stay config variables mirrored to ui.toml (read at launch and
+  whenever a settings page is built, written on save):
+  ios_library_background, ios_background_slideshow_seconds,
+  ios_background_slideshow_order, ios_background_crossfade_ms,
+  ios_background_video_loop, ios_ui_sounds_order.
+- Each folder has a page (`XeniaUIAssetFolderViewController`): tick files
+  (order ticked = slideshow order), ⓘ plays a sound or frames a background,
+  swipe to delete, Import from Files / Photos (the first import is ticked
+  alone). Packs page (`XeniaUIPacksViewController`): import a .zip or folder
+  (any part of the layout, an optional <name>.toml; legacy flat sound names
+  and backgrounds/bg_*.* are recognised; a same-named different file gets
+  " (2)"), use a pack (its choices replace those of the folders it covers),
+  forget it, export (name; everything, backgrounds or sounds; chosen files
+  plus <name>.toml, stored zip) to the share sheet.
+- Sounds: several chosen take turns at random (never the same twice) or in
+  order. Achievement sound plays from its folder (mute still silences it).
+- Library: a timer advances the slideshow (at least one play of a video's
+  trimmed part, twice for boomerang) and crossfades; interval 0 advances on
+  showLauncherOverlay. Boomerang uses forward/reverse end times and
+  AVPlayerItemDidPlayToEndTimeNotification; a video that can't play
+  backward starts over.
+- Removed: Import Sound Pack / Remove All UI Sounds / Remove All Backgrounds
+  / Remove Achievement Sound rows (enum values kept), `XeniaBackgroundSlot`
+  and the slot helpers, `InstallUISound`, `ImportUISoundPack`,
+  `RemoveAllUISounds`, `DescribeUISound`, `UISoundsDirectory`,
+  `frameBackgroundForSlot:source:`, the settings VC's pickers.
+
+## Boot animation (owner's request, 2026-12-05)
+
+- M's videos: assets/boot/boot_light.mp4 (1080p60, 7.1 s, with audio);
+  boot_dark.mp4 to come (until then dark falls back to light). Bundled in
+  ui_boot/ by the postbuild and CI. `boot_video_ios.{h,mm}` plays one full
+  screen once per launch (fit, on black, fades out), muted with `mute`;
+  tap or controller A/B/Start skips; controller navigation waits until the
+  skip button is let go. Cvar `ios_boot_animation` (default on).
+- Commit 0a3b32d97 on branch boot-animation-without-ui (the base branch plus
+  only the boot animation, bundled videos, Settings > UI > Boot Animation).
+  The UI branch has it cherry-picked plus its own commit: ui folders
+  boot_light / boot_dark ([boot] in ui.toml, "builtin:boot_*.mp4" named by
+  default even before boot_dark ships), rows in UI & Theme > Game Launch,
+  the library's entrance after the animation. Branch ui-revamp-without-boot
+  = 60ebf3ff1, the UI work before the boot animation.
+- Planned, not built: theme following the system appearance; the
+  360-style sign-in screen after boot (Always / Until first sign-in / Never).
+
+## M's UI feedback round (2026-12-05)
+
+- Boot video fills the screen (aspect fill, edges cropped), comes up out of
+  black and goes back to black; the library's entrance runs under the black
+  as it fades. Entrance is now a Metro-style left-to-right wave: header and
+  footer pieces, the art and the visible games pop in with a spring overshoot,
+  delayed by their x position.
+- Root cause of "Game Art reverts to native": GetConfigVarString returned
+  string cvars TOML-quoted ('console'), so every string choice row showed its
+  default and Save wrote the default back (ios_app_theme -> native). Now
+  unquoted; and saving writes only rows changed since the page was built
+  (IOSConfigItem has_original/original_*).
+- Update check: ios_app_theme default console, ios_console_prompts default
+  true. First launch of this build (NSUserDefaults XeniaUIDefaultsVersion < 1)
+  sets the new UI defaults (kXeniaUIDefaults), saves the config so it lists
+  every option, keeps earlier values in XeniaUIUpdateBackup, shows a notice
+  once; UI & Theme > Restore Settings From Before the Update puts them back.
+- Console screens' messages sit right of the button legend instead of
+  replacing it.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.
@@ -4271,3 +4915,51 @@ fix. Compare against both upstreams (standing rule 10).
 The owner uploads logs as zip files. They are large (30 to 50 MB); search them
 with `grep -a` rather than reading them whole. Log line prefixes: `i>` info,
 `w>` warning, `G>` GPU debug, `A>` audio debug, `d>` kernel debug.
+
+### GTA IV 9760 log (2026-12-05, d057b07a0, uncooled)
+- M: worst of the slowdown 2-5 ms/frame faster than 9759 (event-driven multi-waits). Before the throttle ~35-37 ms (GPU 105-110% busy); at thermal 2 57-69 ms; recovering to 47-53 ms.
+- Main F8000008 still waits ~50% after the throttle; "woken by" covers only ~20-25% of it, spread over many workers (F8001014/18/1C, "others"), so main is a fork/join hub waiting on E-core workers.
+- Hotspot sampler thread 0%. An unnamed host thread (#A87A, priority 47) uses 19-43% of a core in game.
+- Next build: the "Metal thread CPU" perf line samples up to 2 unnamed threads using 10%+ of a core (32 PCs, 0.25 ms apart, symbolized; marks the app's main thread). iOS Settings toggle "Wake Waiting Threads at Once" (multi_wait_event_driven) for on/off comparison.
+
+## Xbox 360 profile export and Saved Games (owner's request, 2026-12-05)
+
+- `kernel/xam/stfs_writer.{h,cc}` builds CON packages (STFS, two hash-table
+  copies per level like a console writes, copy 0 active, file table first then
+  each file) and signs them: PKCS #1 v1.5 SHA-1 over header 0x22C..0x344,
+  stored byte-reversed at 0x1AC; the header hash at 0x32C covers
+  0x344..0xA000. XeCrypt numbers are big-endian qwords, least significant
+  first. Checked on the owner's profile: its own signature verifies, and a
+  rebuild from its files (with a test key) verifies and reads back file for
+  file with an independent reader. `FindConsoleKey` finds the certificate
+  (0x1A8 bytes, as at header 0x004) and the private key with the same modulus
+  in a decrypted keyvault; an encrypted one is decrypted with the CPU key
+  (HMAC-SHA1 of the first 0x10 bytes keys RC4).
+- `kernel/xam/xbox360_transfer.{h,cc}`: files XeniOS keeps in a profile folder
+  start with `XeniOS_` and never go into a console package:
+  XeniOS_package_header.bin (the imported package's header: names,
+  thumbnails, device ID), XeniOS_original_tile_64/32.png and
+  XeniOS_original_Account (as imported), XeniOS_custom_picture (XeniOS set
+  the picture), XeniOS_gamer_picture.gif. An STFS import, or an unpacked
+  folder import, keeps them; SetGamerPicture first copies the picture there
+  now when it isn't XeniOS's. Export puts back the original picture (or
+  none, when the only picture is XeniOS's), and the original Account with the
+  current gamertag (a profile made here goes without its offline Live).
+- Saves are the emulator's content/<XUID>/<TitleID>/00000001/<name>/ with
+  Headers/00000001/<name>.header; an imported save also keeps
+  <name>.xcontent (its package header) and gets __thumbnail.png. Import uses
+  the content installer with the install path set to the chosen profile.
+  Export: one zip laid out as a drive's Content folder
+  (Content/<XUID>/<TitleID>/<type>/<name>), each save signed to the profile
+  the user picks (header profile ID 0x371, console ID 0x36C from the key).
+  A game that writes the XUID inside its save data can still refuse it.
+- Console key: Profiles > Xbox 360 Console Key (Console theme), Profiles >
+  Actions (Native). Stored decrypted in Library/Application Support/XeniOS/
+  console_key/KV.bin, excluded from backups. Without one, exports can go
+  unsigned (modified consoles, emulators).
+- UI: `ui/xbox360_transfer_ios.{h,mm}` (`XeniaXbox360Transfer`). Console
+  theme profile manager: Saved Games, Restore Original Gamer Picture (when
+  changed), Export for Xbox 360 (profile only or with its saves). Native
+  profile sheet: swipe right for Saves and Xbox 360. Not yet built on a Mac
+  when written: Objective-C checked by reading; the C++ was compiled and
+  tested on Linux.

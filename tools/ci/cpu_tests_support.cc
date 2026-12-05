@@ -16,9 +16,13 @@
 #include <cstdio>
 #include <string>
 
+#include "xenia/base/cvar.h"
 #include "xenia/base/system.h"
 #include "xenia/cpu/function.h"
 #include "xenia/cpu/xex_module.h"
+
+// guest_scheduler, which the CPU reads, is defined in xenia-cpu
+// (src/xenia/cpu/cpu_flags.cc), so it isn't defined here.
 
 namespace xe {
 

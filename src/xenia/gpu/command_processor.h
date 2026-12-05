@@ -11,6 +11,7 @@
 #define XENIA_GPU_COMMAND_PROCESSOR_H_
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -21,6 +22,7 @@
 
 #include "xenia/base/ring_buffer.h"
 #include "xenia/gpu/register_file.h"
+#include "xenia/gpu/strip_merge.h"
 #include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/kernel/xthread.h"
@@ -343,6 +345,28 @@ class CommandProcessor {
   std::atomic<bool> worker_running_;
   kernel::object_ref<kernel::XHostThread> worker_thread_;
 
+  // Where the worker thread's time goes when it has no command to run, for
+  // the perf log (only the worker thread touches these): the ring running
+  // dry (yield-spinning first, then blocked on the write pointer event), and
+  // WAIT_REG_MEM polls (spinning without yielding for a short-delay poll, or
+  // sleeping the guest's delay).
+  struct WorkerIdleStats {
+    uint64_t ring_stalls = 0;
+    uint64_t ring_spin_us = 0;
+    uint64_t ring_yields = 0;
+    uint64_t ring_blocked_us = 0;
+    uint64_t poll_waits = 0;
+    uint64_t poll_spin_us = 0;
+    uint64_t poll_sleep_us = 0;
+  };
+  WorkerIdleStats worker_idle_stats_;
+  // Returns the stats since the last call and clears them.
+  WorkerIdleStats TakeWorkerIdleStats() {
+    WorkerIdleStats stats = worker_idle_stats_;
+    worker_idle_stats_ = {};
+    return stats;
+  }
+
   std::queue<std::function<void()>> pending_fns_;
 
   // MicroEngine binary from PM4_ME_INIT
@@ -362,6 +386,15 @@ class CommandProcessor {
 
   uint64_t bin_select_ = 0xFFFFFFFFull;
   uint64_t bin_mask_ = 0xFFFFFFFFull;
+
+  // Strip merge (strip_merge.h) PM4 hooks, while strip_merge_.recording().
+  void StripMergeNoteType3(uint32_t packet, uint32_t opcode, uint32_t count);
+  void StripMergeNoteType01(uint32_t packet);
+  void StripMergeOnBinSelect() {
+    strip_merge_.OnBinSelect(bin_select_, trace_writer_.is_open());
+  }
+  // Predicated tiling strips drawn as one; backends that can set its backend.
+  StripMerge strip_merge_;
 
   Shader* active_vertex_shader_ = nullptr;
   Shader* active_pixel_shader_ = nullptr;

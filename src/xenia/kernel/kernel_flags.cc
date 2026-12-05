@@ -21,6 +21,14 @@ DEFINE_uint32(
     "kernel calls, this many times in a row. 0 disables it.",
     "Logging");
 DEFINE_bool(
+    kernel_call_watch_high_frequency, false,
+    "Include high-frequency kernel calls (IRQL, spin locks, critical "
+    "sections, TLS) in kernel_call_repeat_threshold's watch and the kernel "
+    "thread dumps. Off: those calls skip the bookkeeping, which cost about "
+    "a tenth of a microsecond each on calls some audio threads make 500,000 "
+    "times a second.",
+    "Logging");
+DEFINE_bool(
     log_guest_thread_hotspots, true,
     "Diagnostics: with the Metal perf lines (every 120 frames), sample every "
     "running guest thread 16 times, 1 ms apart, and log where each one that "
@@ -41,12 +49,8 @@ DEFINE_string(
     "after launch (\"Guest code dump at\" lines), to disassemble a stuck "
     "game offline. Empty: off.",
     "Logging");
-DEFINE_bool(
-    guest_scheduler, false,
-    "Run guest threads as cooperative fibers driven by an in-kernel scheduler "
-    "instead of mapping each to its own host OS thread. Experimental; off by "
-    "default. Requires a restart to take effect.",
-    "Kernel");
+// guest_scheduler is defined in xenia-cpu (cpu_flags.cc): the CPU's preempt
+// check pass reads it, and the CPU tests don't pull this file in.
 DEFINE_uint32(
     guest_scheduler_cpus, 6,
     "Number of host dispatch threads the cooperative scheduler spreads the "

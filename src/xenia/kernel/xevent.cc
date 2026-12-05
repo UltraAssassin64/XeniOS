@@ -118,6 +118,7 @@ std::string XEvent::DescribeLastSignal() const {
 // Returns the signal state before the set, as KeSetEvent does.
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
   NoteSignal();
+  NoteSignaler();
   const int32_t old_signal_state = int32_t(event_->Query().state);
   event_->Set();
   return old_signal_state;
@@ -125,6 +126,7 @@ int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
 
 int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
   NoteSignal();
+  NoteSignaler();
   event_->Pulse();
   return 1;
 }

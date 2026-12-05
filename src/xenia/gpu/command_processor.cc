@@ -9,6 +9,9 @@
 
 #include "xenia/gpu/command_processor.h"
 
+#include <algorithm>
+#include <chrono>
+
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
@@ -139,7 +142,9 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
       trace_writer_(graphics_system->memory()->physical_membase()),
       worker_running_(true),
       write_ptr_index_event_(xe::threading::Event::CreateAutoResetEvent(false)),
-      write_ptr_index_(0) {
+      write_ptr_index_(0),
+      strip_merge_(*graphics_system->register_file(),
+                   graphics_system->memory()) {
   assert_not_null(write_ptr_index_event_);
   // Parse and cache readback resolve mode once
   cached_readback_resolve_mode_ = ParseReadbackResolveMode();
@@ -432,10 +437,15 @@ void CommandProcessor::WorkerThreadMain() {
       // We spin here waiting for new ones, as the overhead of waiting on our
       // event is too high.
       PrepareForWait();
+      const auto stall_start = std::chrono::steady_clock::now();
+      auto block_start = stall_start;
       uint32_t loop_count = 0;
       do {
         // If we spin around too much, revert to a "low-power" state.
         if (loop_count > 500) {
+          if (loop_count == 501) {
+            block_start = std::chrono::steady_clock::now();
+          }
           constexpr int wait_time_ms = 2;
           xe::threading::Wait(write_ptr_index_event_.get(), true,
                               std::chrono::milliseconds(wait_time_ms));
@@ -448,6 +458,22 @@ void CommandProcessor::WorkerThreadMain() {
       } while (
           worker_running_ && pending_fns_.empty() &&
           (write_ptr_index == 0xBAADF00D || read_ptr_index == write_ptr_index));
+      {
+        const auto stall_end = std::chrono::steady_clock::now();
+        const bool blocked = loop_count > 501;
+        auto us = [](auto a, auto b) {
+          return uint64_t(
+              std::chrono::duration_cast<std::chrono::microseconds>(b - a)
+                  .count());
+        };
+        ++worker_idle_stats_.ring_stalls;
+        worker_idle_stats_.ring_yields += std::min<uint32_t>(loop_count, 501);
+        worker_idle_stats_.ring_spin_us +=
+            us(stall_start, blocked ? block_start : stall_end);
+        if (blocked) {
+          worker_idle_stats_.ring_blocked_us += us(block_start, stall_end);
+        }
+      }
       ReturnFromWait();
       if (!worker_running_ || !pending_fns_.empty()) {
         continue;
@@ -791,6 +817,22 @@ void CommandProcessor::HandleSpecialRegisterWrite(uint32_t index,
     }
   }
 }
+void CommandProcessor::StripMergeNoteType3(uint32_t packet, uint32_t opcode,
+                                           uint32_t count) {
+  // The payload stays unread, the packet handler reads it.
+  RingBuffer::ReadRange payload = reader_.BeginRead(count * sizeof(uint32_t));
+  strip_merge_.OnPacketType3(packet, opcode, bin_mask_, bin_select_, payload);
+}
+
+void CommandProcessor::StripMergeNoteType01(uint32_t packet) {
+  uint32_t count = (packet >> 30) ? 2 : ((packet >> 16) & 0x3FFF) + 1;
+  if (GetCurrentRingReadCount() < count * sizeof(uint32_t)) {
+    return;
+  }
+  RingBuffer::ReadRange payload = reader_.BeginRead(count * sizeof(uint32_t));
+  strip_merge_.OnPacketType01(packet, payload);
+}
+
 void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   // chrispy: rearrange check order, place set after checks
 

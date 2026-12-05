@@ -467,6 +467,10 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   // Stores the slots kept outside the callee-saved registers to their homes,
   // or loads them back.
   void MoveCallerSavedSlots(const PromotedLoop& loop, bool store);
+  // The promoted loop being emitted, if any (not in the tail).
+  const PromotedLoop* active_loop() const {
+    return emitting_tail_ ? nullptr : active_loop_;
+  }
 
   // Get or create a pool slot for a v128 constant with no immediate form.
   Xbyak_aarch64::Label& GetV128ConstLabel(const vec128_t& value);
@@ -602,6 +606,11 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   };
   std::unordered_map<const hir::Block*, uint32_t> expected_preds_;
   std::unordered_map<const hir::Block*, IncomingState> incoming_state_;
+  // Edges from a block at or after the target in emission order.
+  std::unordered_map<const hir::Block*, uint32_t> back_preds_;
+  // Loop headers started in a known mode (a64_loop_header_fpcr), which their
+  // back edges set before branching.
+  std::unordered_map<const hir::Block*, FPCRMode> pinned_fpcr_;
   void RecordIncomingState(const hir::Block* target, FPCRMode mode) {
     auto& in = incoming_state_[target];
     if (in.count == 0) {

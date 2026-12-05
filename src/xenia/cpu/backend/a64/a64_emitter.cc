@@ -33,6 +33,7 @@
 
 DECLARE_int64(a64_max_stackpoints);
 DECLARE_bool(a64_enable_host_guest_stack_synchronization);
+DECLARE_bool(a64_loop_header_fpcr);
 
 DECLARE_bool(log_safepoint_pc);
 
@@ -206,13 +207,26 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
   ResetSequenceHandoffs();
   expected_preds_.clear();
   incoming_state_.clear();
+  back_preds_.clear();
+  pinned_fpcr_.clear();
   size_t hir_instr_count = 0;
+  // Each block's place in emission order, to tell back edges.
+  std::unordered_map<const hir::Block*, size_t> block_order;
   for (auto* b = builder->first_block(); b; b = b->next) {
+    block_order.emplace(b, block_order.size());
+  }
+  for (auto* b = builder->first_block(); b; b = b->next) {
+    const size_t b_order = block_order[b];
     // Branches can sit mid-block, so every instruction is scanned.
     for (auto* i = b->instr_head; i; i = i->next) {
       ++hir_instr_count;
       if (const hir::Label* label = i->BranchLabel()) {
         ++expected_preds_[label->block];
+        auto target_order = block_order.find(label->block);
+        if (target_order != block_order.end() &&
+            target_order->second <= b_order) {
+          ++back_preds_[label->block];
+        }
       }
       if (!function_has_stackpoint_ && MakesCall(i)) {
         function_has_stackpoint_ = true;
@@ -358,12 +372,26 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
     // been emitted. A loop header's back edge has not been, so it starts
     // with the FPCR mode untracked.
     FPCRMode incoming_fpcr = FPCRMode::Unknown;
+    bool pin_this_block = false;
     {
       auto exp_it = expected_preds_.find(block);
       auto in_it = incoming_state_.find(block);
       if (exp_it != expected_preds_.end() && in_it != incoming_state_.end() &&
           in_it->second.count == exp_it->second) {
         incoming_fpcr = in_it->second.fpcr_meet;
+      } else if (cvars::a64_loop_header_fpcr &&
+                 exp_it != expected_preds_.end() &&
+                 in_it != incoming_state_.end() && in_it->second.count &&
+                 in_it->second.fpcr_meet != FPCRMode::Unknown) {
+        // a64_loop_header_fpcr: a loop header whose forward edges all agree
+        // starts in their mode, and each back edge sets it before branching
+        // here (see the branch handling below).
+        auto back_it = back_preds_.find(block);
+        if (back_it != back_preds_.end() &&
+            in_it->second.count + back_it->second == exp_it->second) {
+          incoming_fpcr = in_it->second.fpcr_meet;
+          pin_this_block = true;
+        }
       }
     }
     fpcr_mode_ = incoming_fpcr == FPCRMode::Unknown ? UntrackedFpcrMode()
@@ -385,6 +413,9 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
     while (label) {
       L(GetLabel(label->id));
       label = label->next;
+    }
+    if (pin_this_block) {
+      pinned_fpcr_[block] = fpcr_mode_;
     }
 
 #if XE_PLATFORM_IOS && XE_ARCH_ARM64
@@ -431,6 +462,14 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
       bool selected = false;
       const bool handoff_pending = sequence_handoff_pending();
       try {
+        // A back edge to a pinned loop header arrives in the header's mode.
+        // Only ldr, tbnz and msr FPCR: a fused compare's NZCV survives.
+        if (const hir::Label* label = instr->BranchLabel()) {
+          auto pinned = pinned_fpcr_.find(label->block);
+          if (pinned != pinned_fpcr_.end() && fpcr_mode_ != pinned->second) {
+            ChangeFpcrMode(pinned->second);
+          }
+        }
         selected = SelectSequence(this, instr, &new_tail);
         if (const hir::Label* label = instr->BranchLabel()) {
           RecordIncomingState(label->block);
