@@ -259,6 +259,7 @@ project("xenia-app")
       "CoreAudio.framework",
       "AudioToolbox.framework",
       "AVFoundation.framework",
+      "CoreMedia.framework",
       -- SDL input (MFi/GameController backend).
       "GameController.framework",
       "CoreMotion.framework",
