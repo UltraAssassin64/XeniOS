@@ -4212,6 +4212,14 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "itself (GTA IV has about 36 of them a frame). Turn off if "
                  "parts of the screen show old or wrong contents. Applies at once.",
                  true);
+  AddBoolSetting(performance.items, "metal_transfer_blit_msaa",
+                 "Copy Matching Render Targets With Blits",
+                 "Copies between buffers of the same format that can't be drawn "
+                 "in the draw's pass (including MSAA ones) are made as plain GPU "
+                 "copies instead of passes of their own that load and store the "
+                 "whole buffer. Turn off if edges, reflections or the sky show "
+                 "wrong or old contents. Applies at once.",
+                 true);
   AddBoolSetting(performance.items, "strip_merge", "Merge Tiled Strips",
                  "Games that draw a frame too big for the Xbox 360's video memory "
                  "(GTA IV, Halo 3) draw it as two to four strips, running every "
