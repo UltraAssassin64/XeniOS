@@ -733,6 +733,9 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
   thread_act_array_t metal_perf_list = nullptr;
   mach_msg_type_number_t metal_perf_count = 0;
   std::vector<std::pair<thread_act_t, uint64_t>> metal_perf_unnamed;
+  // task_threads lists the threads oldest first, so the first one is the
+  // app's main (UI) thread.
+  uint64_t metal_perf_first_thread_id = 0;
   if (task_threads(mach_task_self(), &metal_perf_list, &metal_perf_count) !=
       KERN_SUCCESS) {
     return " unavailable";
@@ -754,6 +757,9 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
       const uint64_t metal_perf_ns = metal_perf_extended.pth_user_time +
                                      metal_perf_extended.pth_system_time;
       metal_perf_current_ns[metal_perf_identifier.thread_id] = metal_perf_ns;
+      if (!metal_perf_index) {
+        metal_perf_first_thread_id = metal_perf_identifier.thread_id;
+      }
       auto metal_perf_previous =
           metal_perf_previous_ns.find(metal_perf_identifier.thread_id);
       const uint64_t metal_perf_delta =
@@ -813,8 +819,6 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
   // counter 0.25 ms apart (read while it is stopped, looked up after it
   // resumes).
 #if defined(__aarch64__)
-  const mach_port_t metal_perf_main_port =
-      pthread_mach_thread_np(pthread_main_thread_np());
   for (const auto& [metal_perf_port, metal_perf_id] : metal_perf_unnamed) {
     std::vector<uint64_t> metal_perf_pcs;
     for (int metal_perf_sample = 0; metal_perf_sample < 32;
@@ -881,7 +885,8 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
     }
     metal_perf_text += fmt::format(
         " | unnamed thread #{:X}{} samples:{}", metal_perf_id & 0xFFFF,
-        metal_perf_port == metal_perf_main_port ? " (the app's main thread)"
+        metal_perf_id == metal_perf_first_thread_id
+            ? " (the app's first thread, its main thread)"
                                                 : "",
         metal_perf_where);
     mach_port_deallocate(mach_task_self(), metal_perf_port);
