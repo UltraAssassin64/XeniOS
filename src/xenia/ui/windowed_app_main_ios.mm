@@ -67,6 +67,7 @@
 #import "xenia/ui/media_editor_ios.h"
 #include "xenia/ui/ui_assets_ios.h"
 #include "xenia/ui/ui_assets_page_ios.h"
+#include "xenia/ui/boot_video_ios.h"
 #include "xenia/ui/ui_sounds_ios.h"
 #include "xenia/ui/shader_cache_paths_ios.h"
 #include "xenia/ui/surface_ios.h"
@@ -166,6 +167,10 @@ DEFINE_int32(ios_library_background_dim, 35,
              "UI");
 DEFINE_string(ios_prompt_theme, "dark",
               "Look of the console-style prompts: dark or light.", "UI");
+DEFINE_bool(ios_boot_animation, true,
+            "Plays the boot animation when the app starts (the theme's: light or "
+            "dark). A tap or a controller's A, B or Start skips it.",
+            "UI");
 DEFINE_string(ios_prompt_shift_button, "LT",
               "Controller button that shifts the console-style keyboard while "
               "held: LT, RT, L3 or R3.",
@@ -4981,6 +4986,10 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "as console-style menus drawn in the app, navigable with a controller "
                  "or by touch. Off: iOS alerts. Applies to the next prompt.",
                  false);
+  AddBoolSetting(ui.items, "ios_boot_animation", "Boot Animation",
+                 "Plays when XeniOS starts, in the theme's colours (light or dark). A tap or "
+                 "a controller's A, B or Start skips it.",
+                 true);
   const std::vector<std::pair<std::string, std::string>> prompt_buttons = {
       {"LT", "LT"}, {"RT", "RT"}, {"L3", "L3"}, {"R3", "R3"}};
   AddStringChoiceSetting(ui.items, "ios_prompt_shift_button", "Keyboard Shift Button",
@@ -11884,6 +11893,10 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
 @end
 
 @implementation XeniaViewController {
+  // The boot animation is playing (controller navigation waits), or ended
+  // with a skip button still held.
+  BOOL boot_video_active_;
+  BOOL boot_video_wait_release_;
   std::vector<IOSDiscoveredGame> discovered_games_;
   NSDictionary* compat_data_;
   xe::ui::apple::ControllerNavigationMapper controller_navigation_mapper_;
@@ -12066,6 +12079,49 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
                                                             userInfo:nil
                                                              repeats:YES];
   self.controllerNavTimer.tolerance = 0.01;
+  [self playBootAnimation];
+}
+
+// The boot animation, once per launch, over everything the app shows.
+- (void)playBootAnimation {
+  static BOOL played = NO;
+  if (played || !cvars::ios_boot_animation) {
+    return;
+  }
+  played = YES;
+  NSURL* url = [self bootAnimationURL];
+  if (!url) {
+    return;
+  }
+  boot_video_active_ = YES;
+  __block XeniaViewController* weak_self = self;
+  XeniaPlayBootVideo(self.view, url, cvars::mute ? YES : NO, ^{
+    weak_self->boot_video_active_ = NO;
+    weak_self->boot_video_wait_release_ = YES;
+  });
+}
+
+// The theme's boot video.
+- (NSURL*)bootAnimationURL {
+  return XeniaBundledBootVideo(ToLowerAsciiCopy(cvars::ios_prompt_theme) == "light");
+}
+
+// While the boot animation plays (and until a button that skipped it is let
+// go), the controller doesn't move the launcher's focus.
+- (BOOL)bootAnimationHoldsController {
+  if (boot_video_active_) {
+    return YES;
+  }
+  if (boot_video_wait_release_) {
+    for (GCController* controller in [GCController controllers]) {
+      GCExtendedGamepad* pad = controller.extendedGamepad;
+      if (pad && (pad.buttonA.pressed || pad.buttonB.pressed || pad.buttonMenu.pressed)) {
+        return YES;
+      }
+    }
+    boot_video_wait_release_ = NO;
+  }
+  return NO;
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -12833,6 +12889,9 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
 }
 
 - (void)pollControllerNavigation:(NSTimer* __unused)timer {
+  if ([self bootAnimationHoldsController]) {
+    return;
+  }
   const BOOL controller_connected = [GCController controllers].count != 0;
   // A game that ended while its touch layout was being edited ends the edit
   // unsaved.

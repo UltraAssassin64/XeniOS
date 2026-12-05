@@ -74,6 +74,7 @@ project("xenia-app")
       "../ui/media_editor_ios.mm",
       "../ui/ui_assets_ios.mm",
       "../ui/ui_assets_page_ios.mm",
+      "../ui/boot_video_ios.mm",
       "../ui/ui_sounds_ios.mm",
       "../ui/windowed_app_main_ios.mm",
       "xenia_main_ios.mm",
@@ -291,11 +292,15 @@ project("xenia-app")
     -- the bundle's ui_backgrounds folder.
     local ios_ui_backgrounds =
         path.getabsolute(path.join(project_root, "assets", "ui_backgrounds"))
+    -- The boot animations (by M), read from the bundle's ui_boot folder.
+    local ios_ui_boot = path.getabsolute(path.join(project_root, "assets", "boot"))
     postbuildcommands({
       'if [ -z "${XENIA_SKIP_LLDBINIT_INSTALL}" ]; then /bin/bash "'
           .. ios_lldbinit_installer .. '"; fi',
       'mkdir -p "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_backgrounds" && cp -f "'
           .. ios_ui_backgrounds .. '"/*.jpg "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_backgrounds/"',
+      'mkdir -p "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_boot" && cp -f "'
+          .. ios_ui_boot .. '"/*.mp4 "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_boot/"',
     })
   filter({})
 
