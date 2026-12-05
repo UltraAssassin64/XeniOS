@@ -3659,3 +3659,9 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `surface_width`, `tile_rows`, `split_at`, `fill_target`, `fill_key`,
   `fill_is_64bpp`, `kNoTransfers`, `fill_value`, `fill_rectangles`,
   `fill_rectangle_count`, `clear_quad_skipped`, `clear_quad_filled`.
+- Boot animation (owner's request, 2026-12-05): own names
+  `xenia/ui/boot_video_ios.{h,mm}` (`XeniaBootVideoView`, `XeniaPlayBootVideo`,
+  `XeniaBundledBootVideo`), cvar `ios_boot_animation`, bundle folder `ui_boot`
+  (assets/boot/boot_light.mp4, boot_dark.mp4 later), VC `playBootAnimation`,
+  `bootAnimationURL`, `bootAnimationHoldsController`, `boot_video_active_`,
+  `boot_video_wait_release_`.

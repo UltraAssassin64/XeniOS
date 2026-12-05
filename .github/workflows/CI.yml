@@ -651,6 +651,10 @@ jobs:
 
           ./tools/build_apple_release.sh --platform ios --stamp-bundle "$app_bundle"
 
+          # The boot animations (the build copies them too).
+          mkdir -p "$app_bundle/ui_boot"
+          cp -f assets/boot/*.mp4 "$app_bundle/ui_boot/"
+
           xattr -cr "$app_bundle"
           if ! codesign --force --sign - --timestamp=none --entitlements xenia_ios.entitlements "$app_bundle"; then
             echo "::warning::Ad-hoc signing failed; packaging unsigned app bundle"

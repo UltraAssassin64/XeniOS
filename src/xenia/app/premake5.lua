@@ -69,6 +69,7 @@ project("xenia-app")
   filter("system:ios")
     files({
       "../ui/console_prompts_ios.mm",
+      "../ui/boot_video_ios.mm",
       "../ui/ui_sounds_ios.mm",
       "../ui/windowed_app_main_ios.mm",
       "xenia_main_ios.mm",
@@ -280,9 +281,13 @@ project("xenia-app")
     })
     local ios_lldbinit_installer =
         path.getabsolute(path.join(project_root, "tools", "ios", "install_lldbinit_xenios_jit.sh"))
+    -- The boot animations (by M), read from the bundle's ui_boot folder.
+    local ios_ui_boot = path.getabsolute(path.join(project_root, "assets", "boot"))
     postbuildcommands({
       'if [ -z "${XENIA_SKIP_LLDBINIT_INSTALL}" ]; then /bin/bash "'
           .. ios_lldbinit_installer .. '"; fi',
+      'mkdir -p "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_boot" && cp -f "'
+          .. ios_ui_boot .. '"/*.mp4 "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/ui_boot/"',
     })
   filter({})
 
