@@ -556,6 +556,12 @@ void LogKernelCallThreads();
 // each one that isn't only waiting spends its time (log_guest_thread_hotspots;
 // Apple ARM64 only).
 void LogGuestThreadHotspots();
+// Notes a guest file read (NtReadFile, NtReadFileScatter) that took |us|
+// microseconds, and logs it at once if it took 20 ms or more.
+void NoteGuestFileRead(const std::string& path, uint64_t offset,
+                       uint32_t bytes, uint64_t us);
+// Logs the reads noted since the last call: count, bytes, time, slowest.
+void LogGuestFileReads();
 // debug_watch_guest_addresses: starts the thread that samples those guest
 // values and logs their range every 2 seconds (once per run; no-op if empty).
 void StartGuestValueWatch();

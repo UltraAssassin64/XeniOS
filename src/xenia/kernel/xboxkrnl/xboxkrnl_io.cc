@@ -7,6 +7,8 @@
  ******************************************************************************
  */
 
+#include <chrono>
+
 #include "xenia/base/logging.h"
 #include "xenia/kernel/info/file.h"
 #include "xenia/kernel/kernel_state.h"
@@ -145,10 +147,16 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
     if (true || file->is_synchronous()) {
       // Synchronous.
       uint32_t bytes_read = 0;
-      result = file->Read(
-          buffer.guest_address(), buffer_length,
-          byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
-          &bytes_read, apc_context);
+      const uint64_t read_offset =
+          byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1;
+      const auto read_start = std::chrono::steady_clock::now();
+      result = file->Read(buffer.guest_address(), buffer_length, read_offset,
+                          &bytes_read, apc_context);
+      shim::NoteGuestFileRead(
+          file->path(), read_offset, bytes_read,
+          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - read_start)
+                       .count()));
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
@@ -238,10 +246,16 @@ dword_result_t NtReadFileScatter_entry(
     if (true || file->is_synchronous()) {
       // Synchronous.
       uint32_t bytes_read = 0;
-      result = file->ReadScatter(
-          segment_array.guest_address(), length,
-          byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
-          &bytes_read, apc_context);
+      const uint64_t read_offset =
+          byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1;
+      const auto read_start = std::chrono::steady_clock::now();
+      result = file->ReadScatter(segment_array.guest_address(), length,
+                                 read_offset, &bytes_read, apc_context);
+      shim::NoteGuestFileRead(
+          file->path(), read_offset, bytes_read,
+          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - read_start)
+                       .count()));
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;

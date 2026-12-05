@@ -606,6 +606,45 @@ void StartGuestValueWatch() {
   }).detach();
 }
 
+namespace {
+std::atomic<uint64_t> guest_file_reads{0};
+std::atomic<uint64_t> guest_file_read_bytes{0};
+std::atomic<uint64_t> guest_file_read_us{0};
+std::atomic<uint64_t> guest_file_read_max_us{0};
+std::atomic<uint64_t> guest_file_reads_slow{0};
+}  // namespace
+
+void NoteGuestFileRead(const std::string& path, uint64_t offset,
+                       uint32_t bytes, uint64_t us) {
+  guest_file_reads.fetch_add(1, std::memory_order_relaxed);
+  guest_file_read_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  guest_file_read_us.fetch_add(us, std::memory_order_relaxed);
+  uint64_t max_us = guest_file_read_max_us.load(std::memory_order_relaxed);
+  while (us > max_us && !guest_file_read_max_us.compare_exchange_weak(
+                            max_us, us, std::memory_order_relaxed)) {
+  }
+  if (us >= 20000) {
+    guest_file_reads_slow.fetch_add(1, std::memory_order_relaxed);
+    XELOGW("Slow guest file read: {} at offset {:X}, {} bytes, {:.1f} ms",
+           path, offset, bytes, us / 1000.0);
+  }
+}
+
+void LogGuestFileReads() {
+  const uint64_t reads = guest_file_reads.exchange(0);
+  const uint64_t bytes = guest_file_read_bytes.exchange(0);
+  const uint64_t us = guest_file_read_us.exchange(0);
+  const uint64_t max_us = guest_file_read_max_us.exchange(0);
+  const uint64_t slow = guest_file_reads_slow.exchange(0);
+  if (!reads) {
+    return;
+  }
+  XELOGI(
+      "Guest file reads since the last report: {} reads, {:.1f} MB, {:.1f} ms "
+      "in all, slowest {:.1f} ms, {} took 20 ms or more",
+      reads, bytes / (1024.0 * 1024.0), us / 1000.0, max_us / 1000.0, slow);
+}
+
 void LogGuestThreadHotspots() {
   if (!cvars::log_guest_thread_hotspots) {
     return;

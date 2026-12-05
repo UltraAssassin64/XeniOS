@@ -4380,6 +4380,26 @@ the next vector op reloaded FPCR). Next candidate: skip the MMIO and remap
 tests for accesses off a base value already tested in the block (GTA's audio
 code loads 10-20 floats off one pointer).
 
+## GTA IV long frames are the in-game menu (build 9749 log, 2026-12-04)
+
+7 of the 9 perf windows with a frame over 200 ms (1.2 s, 1.2 s, 0.5 s, 0.8 s,
+9.2 s, 0.5 s, 2.5 s) end right before an XN_SYS_UI "closed" notification: the
+app's in-game menu (or a sheet over the game) was open. While it is open the
+app counts as XAM UI (xenia_main_ios.mm system UI callback), and
+XamInputGetKeystrokeEx returned X_ERROR_SUCCESS with an empty keystroke.
+GTA IV drains keystrokes with `while (XamInputGetKeystrokeEx(0xFF, 2, &k) == 0)`
+(828648EC, caller 8285DB94), so its main thread spun ~190k calls/s until the
+menu closed and the game froze behind it. Fix: return X_ERROR_EMPTY, as
+XamInputGetKeystroke already did. The other two windows: a pipeline compile
+burst (39 pipelines, 3 s compile) and a 4,500 draws/frame scene at thermal 1.
+
+Same build: `a64_loop_header_fpcr` (loop headers start in the mode their
+forward edges agree on, back edges set it before branching; the top audio
+hotspot 8216DBB0 is a VMX loop that reloaded the FPCR every iteration) and
+`a64_stack_skip_mmio_check` (lwz/stw off r1 skip the MMIO test; 345 of 650
+loads/stores in the hot audio functions are off r1). File reads are timed:
+"Slow guest file read" (20 ms+) and "Guest file reads since the last report".
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

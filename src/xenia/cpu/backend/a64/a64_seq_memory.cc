@@ -30,6 +30,7 @@
 DECLARE_bool(emit_mmio_aware_stores_for_recorded_exception_addresses);
 DECLARE_bool(emit_inline_mmio_checks);
 DECLARE_bool(a64_mmio_call_in_tail);
+DECLARE_bool(a64_stack_skip_mmio_check);
 DECLARE_bool(release_core_in_spin_waits);
 
 DEFINE_bool(inline_loadclock, false,
@@ -387,6 +388,55 @@ static void MoveGuestAddressToW(A64Emitter& e, const WReg& dst,
   }
 }
 
+// a64_stack_skip_mmio_check: whether the address is the guest stack pointer
+// r1, possibly plus small constants (a frame pushed by stwu, or a local's
+// offset). Stacks sit far below the MMIO range at 0x7FC00000.
+static bool IsGuestStackValue(const hir::Value* value, int depth = 0) {
+  if (!value || value->IsConstant() || depth > 4) {
+    return false;
+  }
+  const hir::Instr* def = value->def;
+  if (!def) {
+    return false;
+  }
+  switch (def->GetOpcodeNum()) {
+    case hir::OPCODE_LOAD_CONTEXT:
+      return def->src1.offset == offsetof(ppc::PPCContext, r[1]);
+    case hir::OPCODE_ASSIGN:
+      return IsGuestStackValue(def->src1.value, depth + 1);
+    case hir::OPCODE_ADD:
+    case hir::OPCODE_SUB: {
+      const hir::Value* other = def->src2.value;
+      if (!other || !other->IsConstant()) {
+        return false;
+      }
+      const int64_t c = other->constant.i64;
+      if (c < -0x10000 || c > 0x10000) {
+        return false;
+      }
+      return IsGuestStackValue(def->src1.value, depth + 1);
+    }
+    default:
+      return false;
+  }
+}
+
+static bool IsGuestStackAddress(const GuestAddress& addr) {
+  if (!cvars::a64_stack_skip_mmio_check) {
+    return false;
+  }
+  if (addr.displacement) {
+    if (!addr.displacement->is_constant) {
+      return false;
+    }
+    const int64_t c = addr.displacement->constant();
+    if (c < -0x10000 || c > 0x10000) {
+      return false;
+    }
+  }
+  return IsGuestStackValue(addr.base.value);
+}
+
 static void* MmioAwareLoad32(const hir::Instr* instr) {
   return (instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP)
              ? (void*)&MMIOAwareLoad<uint32_t, true>
@@ -523,7 +573,8 @@ static void EmitLoadI32(A64Emitter& e, const hir::Instr* instr,
       e.rev(dest, dest);
     }
   };
-  if (cvars::emit_inline_mmio_checks && !IsTracingData()) {
+  if (cvars::emit_inline_mmio_checks && !IsTracingData() &&
+      !IsGuestStackAddress(addr)) {
     MoveGuestAddressToW(e, e.w17, addr);
     MmioTailCall tail_call;
     tail_call.fn = mmio_fn;
@@ -617,7 +668,8 @@ static void EmitStoreI32(A64Emitter& e, const hir::Instr* instr,
           [&](const auto& reg) { e.str(reg, adr); });
     });
   };
-  if (cvars::emit_inline_mmio_checks && !IsTracingData()) {
+  if (cvars::emit_inline_mmio_checks && !IsTracingData() &&
+      !IsGuestStackAddress(addr)) {
     MoveGuestAddressToW(e, e.w17, addr);
     MmioTailCall tail_call;
     tail_call.fn = mmio_fn;

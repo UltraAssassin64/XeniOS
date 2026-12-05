@@ -3469,6 +3469,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     metal_gpu_pass_timer.Log(draw_stats_.frames, metal_perf_window_us);
     metal_compile_stall_tracker.Log(draw_stats_.frames);
     xe::kernel::shim::LogGuestThreadHotspots();
+    xe::kernel::shim::LogGuestFileReads();
     draw_stats_ = {};
   }
   saw_swap_ = true;

@@ -216,7 +216,11 @@ dword_result_t XamInputGetKeystrokeEx_entry(
   UIInputFilter& filter = kernel_state()->xam_state()->ui_input_filter();
   if (filter.OnUIState(kernel_state()->xam_state()->IsUIActive(),
                        input_system)) {
-    return X_ERROR_SUCCESS;
+    // No keystrokes while XAM UI holds the input, as XamInputGetKeystroke
+    // does. Success here made GTA IV's drain loop ("while a keystroke comes
+    // back") spin on the main thread until the UI closed, freezing the game
+    // behind the in-game menu.
+    return X_ERROR_EMPTY;
   }
 
   uint32_t user_index = *user_index_ptr;
