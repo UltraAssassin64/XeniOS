@@ -100,6 +100,11 @@ dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
 
     // Handle ref is incremented, so return that.
     handle = file->handle();
+
+    // For the perf log: when a title rebuilds files (a cache partition).
+    shim::NoteGuestFileCreated(vfs_file->entry()->device()->mount_path(),
+                               vfs_file->entry()->path(),
+                               uint32_t(file_action));
   }
 
   if (io_status_block) {
@@ -152,11 +157,12 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
       const auto read_start = std::chrono::steady_clock::now();
       result = file->Read(buffer.guest_address(), buffer_length, read_offset,
                           &bytes_read, apc_context);
-      shim::NoteGuestFileRead(
-          file->path(), read_offset, bytes_read,
+      shim::NoteGuestFileIo(
+          file->device()->mount_path(), file->path(), read_offset, bytes_read,
           uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                        std::chrono::steady_clock::now() - read_start)
-                       .count()));
+                       .count()),
+          false);
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
@@ -251,11 +257,12 @@ dword_result_t NtReadFileScatter_entry(
       const auto read_start = std::chrono::steady_clock::now();
       result = file->ReadScatter(segment_array.guest_address(), length,
                                  read_offset, &bytes_read, apc_context);
-      shim::NoteGuestFileRead(
-          file->path(), read_offset, bytes_read,
+      shim::NoteGuestFileIo(
+          file->device()->mount_path(), file->path(), read_offset, bytes_read,
           uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                        std::chrono::steady_clock::now() - read_start)
-                       .count()));
+                       .count()),
+          false);
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
@@ -351,10 +358,18 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
     if (true || file->is_synchronous()) {
       // Synchronous request.
       uint32_t bytes_written = 0;
-      result = file->Write(
-          buffer.guest_address(), buffer_length,
-          byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
-          &bytes_written, apc_context);
+      const uint64_t write_offset =
+          byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1;
+      const auto write_start = std::chrono::steady_clock::now();
+      result = file->Write(buffer.guest_address(), buffer_length, write_offset,
+                           &bytes_written, apc_context);
+      shim::NoteGuestFileIo(
+          file->device()->mount_path(), file->path(), write_offset,
+          bytes_written,
+          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - write_start)
+                       .count()),
+          true);
 
       if (io_status_block) {
         io_status_block->status = result;

@@ -3367,6 +3367,25 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         metal_perf_footprint_mb, metal_perf_available_mb,
         uint32_t(NS::ProcessInfo::processInfo()->thermalState()));
     XELOGI("Metal perf threads:{}", MetalPerfThreadCpu(metal_perf_window_us));
+    {
+      // Where the GPU command thread's time went when it had nothing to run.
+      const WorkerIdleStats idle = TakeWorkerIdleStats();
+      const double window_ms = metal_perf_window_us / 1000.0;
+      auto pct = [&](uint64_t us) {
+        return window_ms > 0.0 ? us / 10.0 / window_ms : 0.0;
+      };
+      XELOGI(
+          "GPU command thread idle over {:.1f} s: ring empty {} times, "
+          "yield-spinning {:.0f} ms ({:.0f}%, {} yields) then blocked "
+          "{:.0f} ms ({:.0f}%); guest memory polls {}, spinning {:.0f} ms "
+          "({:.0f}%), sleeping {:.0f} ms ({:.0f}%)",
+          window_ms / 1000.0, idle.ring_stalls, idle.ring_spin_us / 1000.0,
+          pct(idle.ring_spin_us), idle.ring_yields,
+          idle.ring_blocked_us / 1000.0, pct(idle.ring_blocked_us),
+          idle.poll_waits, idle.poll_spin_us / 1000.0,
+          pct(idle.poll_spin_us), idle.poll_sleep_us / 1000.0,
+          pct(idle.poll_sleep_us));
+    }
     XELOGI(
         "Metal uniforms over {} frames: draws waited for a free uniform buffer "
         "{} times, {:.1f} ms; command buffers ended for want of one {} times "

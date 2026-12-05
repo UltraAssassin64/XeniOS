@@ -9,6 +9,9 @@
 
 #include "xenia/gpu/command_processor.h"
 
+#include <algorithm>
+#include <chrono>
+
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
@@ -434,10 +437,15 @@ void CommandProcessor::WorkerThreadMain() {
       // We spin here waiting for new ones, as the overhead of waiting on our
       // event is too high.
       PrepareForWait();
+      const auto stall_start = std::chrono::steady_clock::now();
+      auto block_start = stall_start;
       uint32_t loop_count = 0;
       do {
         // If we spin around too much, revert to a "low-power" state.
         if (loop_count > 500) {
+          if (loop_count == 501) {
+            block_start = std::chrono::steady_clock::now();
+          }
           constexpr int wait_time_ms = 2;
           xe::threading::Wait(write_ptr_index_event_.get(), true,
                               std::chrono::milliseconds(wait_time_ms));
@@ -450,6 +458,22 @@ void CommandProcessor::WorkerThreadMain() {
       } while (
           worker_running_ && pending_fns_.empty() &&
           (write_ptr_index == 0xBAADF00D || read_ptr_index == write_ptr_index));
+      {
+        const auto stall_end = std::chrono::steady_clock::now();
+        const bool blocked = loop_count > 501;
+        auto us = [](auto a, auto b) {
+          return uint64_t(
+              std::chrono::duration_cast<std::chrono::microseconds>(b - a)
+                  .count());
+        };
+        ++worker_idle_stats_.ring_stalls;
+        worker_idle_stats_.ring_yields += std::min<uint32_t>(loop_count, 501);
+        worker_idle_stats_.ring_spin_us +=
+            us(stall_start, blocked ? block_start : stall_end);
+        if (blocked) {
+          worker_idle_stats_.ring_blocked_us += us(block_start, stall_end);
+        }
+      }
       ReturnFromWait();
       if (!worker_running_ || !pending_fns_.empty()) {
         continue;

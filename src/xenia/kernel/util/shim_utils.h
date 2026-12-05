@@ -556,12 +556,23 @@ void LogKernelCallThreads();
 // each one that isn't only waiting spends its time (log_guest_thread_hotspots;
 // Apple ARM64 only).
 void LogGuestThreadHotspots();
-// Notes a guest file read (NtReadFile, NtReadFileScatter) that took |us|
-// microseconds, and logs it at once if it took 20 ms or more.
-void NoteGuestFileRead(const std::string& path, uint64_t offset,
-                       uint32_t bytes, uint64_t us);
-// Logs the reads noted since the last call: count, bytes, time, slowest.
+// Notes a guest file read (NtReadFile, NtReadFileScatter) or write
+// (NtWriteFile) that took |us| microseconds, and logs it at once if it took
+// 20 ms or more. |device| is the mount path of the file's device: the title's
+// disc (\\Device\\Cdrom0), its cache partitions (\\CACHE, \\CACHE0,
+// \\CACHE1) and the rest are counted apart.
+void NoteGuestFileIo(const std::string& device, const std::string& path,
+                     uint64_t offset, uint32_t bytes, uint64_t us, bool write);
+// Notes a file or folder a guest open created, overwrote or replaced, and
+// logs the first ones of each report window with their paths.
+void NoteGuestFileCreated(const std::string& device, const std::string& path,
+                          uint32_t file_action);
+// Logs the reads and writes noted since the last call, per device kind, and
+// how many files were created or overwritten.
 void LogGuestFileReads();
+// Notes time the calling guest thread spent in XThread::Delay (a sleep or a
+// yield), for LogGuestThreadWaits. Defined in xobject.cc.
+void NoteGuestThreadSleep(uint64_t us);
 // Logs how much of the time since its last call each guest thread spent
 // blocked in object waits (XObject::Wait and the others that go through
 // WaitEnter/WaitExit), and how many waits. Defined in xobject.cc.

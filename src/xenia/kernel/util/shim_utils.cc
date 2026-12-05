@@ -42,6 +42,7 @@
 #include "xenia/kernel/xevent.h"
 #include "xenia/kernel/xobject.h"
 #include "xenia/kernel/xthread.h"
+#include "xenia/vfs/entry.h"
 namespace xe {
 namespace kernel {
 namespace shim {
@@ -607,42 +608,134 @@ void StartGuestValueWatch() {
 }
 
 namespace {
-std::atomic<uint64_t> guest_file_reads{0};
-std::atomic<uint64_t> guest_file_read_bytes{0};
-std::atomic<uint64_t> guest_file_read_us{0};
-std::atomic<uint64_t> guest_file_read_max_us{0};
-std::atomic<uint64_t> guest_file_reads_slow{0};
+// Guest file I/O by the kind of device the file is on.
+enum GuestFileDeviceKind : uint32_t {
+  kGuestFileDisc,
+  kGuestFileCache,
+  kGuestFileOther,
+  kGuestFileDeviceKindCount,
+};
+const char* const kGuestFileDeviceKindNames[kGuestFileDeviceKindCount] = {
+    "disc", "cache", "other"};
+struct GuestFileIoCounters {
+  std::atomic<uint64_t> count{0};
+  std::atomic<uint64_t> bytes{0};
+  std::atomic<uint64_t> us{0};
+};
+// [device kind][0 read, 1 write]
+GuestFileIoCounters guest_file_io[kGuestFileDeviceKindCount][2];
+std::atomic<uint64_t> guest_file_io_max_us[2];
+std::atomic<uint64_t> guest_file_io_slow[2];
+std::atomic<uint64_t> guest_file_creates[kGuestFileDeviceKindCount];
+std::atomic<uint32_t> guest_file_create_logs{0};
+
+GuestFileDeviceKind GuestFileDeviceKindOf(const std::string& device) {
+  if (device.rfind("\\CACHE", 0) == 0) {
+    return kGuestFileCache;
+  }
+  if (device.rfind("\\Device\\Cdrom", 0) == 0) {
+    return kGuestFileDisc;
+  }
+  return kGuestFileOther;
+}
+
+const char* GuestFileActionName(uint32_t file_action) {
+  switch (vfs::FileAction(file_action)) {
+    case vfs::FileAction::kSuperseded:
+      return "replaced";
+    case vfs::FileAction::kCreated:
+      return "created";
+    case vfs::FileAction::kOverwritten:
+      return "overwritten";
+    default:
+      return "opened";
+  }
+}
 }  // namespace
 
-void NoteGuestFileRead(const std::string& path, uint64_t offset,
-                       uint32_t bytes, uint64_t us) {
-  guest_file_reads.fetch_add(1, std::memory_order_relaxed);
-  guest_file_read_bytes.fetch_add(bytes, std::memory_order_relaxed);
-  guest_file_read_us.fetch_add(us, std::memory_order_relaxed);
-  uint64_t max_us = guest_file_read_max_us.load(std::memory_order_relaxed);
-  while (us > max_us && !guest_file_read_max_us.compare_exchange_weak(
-                            max_us, us, std::memory_order_relaxed)) {
+void NoteGuestFileIo(const std::string& device, const std::string& path,
+                     uint64_t offset, uint32_t bytes, uint64_t us,
+                     bool write) {
+  GuestFileIoCounters& counters =
+      guest_file_io[GuestFileDeviceKindOf(device)][write ? 1 : 0];
+  counters.count.fetch_add(1, std::memory_order_relaxed);
+  counters.bytes.fetch_add(bytes, std::memory_order_relaxed);
+  counters.us.fetch_add(us, std::memory_order_relaxed);
+  std::atomic<uint64_t>& max = guest_file_io_max_us[write ? 1 : 0];
+  uint64_t max_us = max.load(std::memory_order_relaxed);
+  while (us > max_us &&
+         !max.compare_exchange_weak(max_us, us, std::memory_order_relaxed)) {
   }
   if (us >= 20000) {
-    guest_file_reads_slow.fetch_add(1, std::memory_order_relaxed);
-    XELOGW("Slow guest file read: {} at offset {:X}, {} bytes, {:.1f} ms",
-           path, offset, bytes, us / 1000.0);
+    guest_file_io_slow[write ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+    XELOGW("Slow guest file {}: {}\\{} at offset {:X}, {} bytes, {:.1f} ms",
+           write ? "write" : "read", device, path, offset, bytes,
+           us / 1000.0);
+  }
+}
+
+void NoteGuestFileCreated(const std::string& device, const std::string& path,
+                          uint32_t file_action) {
+  const vfs::FileAction action = vfs::FileAction(file_action);
+  if (action != vfs::FileAction::kSuperseded &&
+      action != vfs::FileAction::kCreated &&
+      action != vfs::FileAction::kOverwritten) {
+    return;
+  }
+  guest_file_creates[GuestFileDeviceKindOf(device)].fetch_add(
+      1, std::memory_order_relaxed);
+  // The first 32 of each report window, with their paths.
+  if (guest_file_create_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+    XELOGI("Guest file {}: {}\\{}", GuestFileActionName(file_action), device,
+           path);
   }
 }
 
 void LogGuestFileReads() {
-  const uint64_t reads = guest_file_reads.exchange(0);
-  const uint64_t bytes = guest_file_read_bytes.exchange(0);
-  const uint64_t us = guest_file_read_us.exchange(0);
-  const uint64_t max_us = guest_file_read_max_us.exchange(0);
-  const uint64_t slow = guest_file_reads_slow.exchange(0);
-  if (!reads) {
+  std::string text;
+  uint64_t total = 0;
+  for (uint32_t kind = 0; kind < kGuestFileDeviceKindCount; ++kind) {
+    std::string kind_text;
+    for (uint32_t write = 0; write < 2; ++write) {
+      GuestFileIoCounters& counters = guest_file_io[kind][write];
+      const uint64_t count = counters.count.exchange(0);
+      const uint64_t bytes = counters.bytes.exchange(0);
+      const uint64_t us = counters.us.exchange(0);
+      if (!count) {
+        continue;
+      }
+      total += count;
+      kind_text += fmt::format("{}{} {}, {:.1f} MB, {:.1f} ms",
+                               kind_text.empty() ? "" : "; ", count,
+                               write ? "writes" : "reads",
+                               bytes / (1024.0 * 1024.0), us / 1000.0);
+    }
+    const uint64_t creates = guest_file_creates[kind].exchange(0);
+    if (creates) {
+      kind_text += fmt::format("{}{} files created or overwritten",
+                               kind_text.empty() ? "" : "; ", creates);
+    }
+    if (!kind_text.empty()) {
+      text += fmt::format("{}{}: {}", text.empty() ? "" : " | ",
+                          kGuestFileDeviceKindNames[kind], kind_text);
+    }
+  }
+  const uint64_t max_read_us = guest_file_io_max_us[0].exchange(0);
+  const uint64_t max_write_us = guest_file_io_max_us[1].exchange(0);
+  const uint64_t slow_reads = guest_file_io_slow[0].exchange(0);
+  const uint64_t slow_writes = guest_file_io_slow[1].exchange(0);
+  const uint32_t create_logs = guest_file_create_logs.exchange(0);
+  if (text.empty()) {
     return;
   }
   XELOGI(
-      "Guest file reads since the last report: {} reads, {:.1f} MB, {:.1f} ms "
-      "in all, slowest {:.1f} ms, {} took 20 ms or more",
-      reads, bytes / (1024.0 * 1024.0), us / 1000.0, max_us / 1000.0, slow);
+      "Guest file I/O since the last report: {}; slowest read {:.1f} ms, "
+      "slowest write {:.1f} ms, {} reads and {} writes took 20 ms or more{}",
+      text, max_read_us / 1000.0, max_write_us / 1000.0, slow_reads,
+      slow_writes,
+      create_logs > 32
+          ? fmt::format(" ({} more created files not listed)", create_logs - 32)
+          : std::string());
 }
 
 void LogGuestThreadHotspots() {

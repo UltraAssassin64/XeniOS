@@ -31,6 +31,7 @@
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 
 DEFINE_bool(ignore_thread_priorities, false,
@@ -42,12 +43,11 @@ DEFINE_bool(accurate_base_priority, true,
             "increment is used as the absolute priority (older behaviour, "
             "which put threads like audio mixers in the lowest host band).",
             "Kernel");
-DEFINE_bool(frame_thread_high_priority, false,
-            "Run the guest thread that presents frames (the one calling "
-            "VdSwap, usually the game's main thread) at the highest host "
-            "priority, the band of the GPU command thread, so the scheduler "
-            "keeps it on a performance core when other guest threads such as "
-            "audio get busy.",
+DEFINE_bool(game_main_threads_high_priority, false,
+            "Run the title's main thread and the thread that presents frames "
+            "(the one calling VdSwap) at the highest host priority, the band "
+            "of the GPU command thread and above the title's audio threads, "
+            "so they get a core first when the CPU is short of cores.",
             "Kernel");
 DEFINE_bool(ignore_thread_affinities, true,
             "Ignores game-specified thread affinities.", "Kernel");
@@ -908,19 +908,27 @@ static int32_t GuestPriorityToHost(int32_t guest_priority) {
 }
 
 int32_t XThread::HostPriorityFor(int32_t guest_priority) const {
-  if (frame_thread_.load(std::memory_order_relaxed)) {
+  if (high_priority_.load(std::memory_order_relaxed)) {
     return xe::threading::ThreadPriority::kHighest;
   }
   return GuestPriorityToHost(guest_priority);
 }
 
-void XThread::UpdateFrameThreadPriority() {
-  // Once per presented frame: only a bool compare unless the option changed.
-  bool want = cvars::frame_thread_high_priority;
-  if (frame_thread_.load(std::memory_order_relaxed) == want || !thread_) {
+void XThread::NoteFrameThread() {
+  frame_thread_seen_ = true;
+  UpdateHighPriority();
+}
+
+void XThread::UpdateHighPriority() {
+  // At every wait of every guest thread: cheap unless the option changed.
+  if (!main_thread_ && !frame_thread_seen_) {
     return;
   }
-  frame_thread_.store(want, std::memory_order_relaxed);
+  const bool want = cvars::game_main_threads_high_priority;
+  if (high_priority_.load(std::memory_order_relaxed) == want || !thread_) {
+    return;
+  }
+  high_priority_.store(want, std::memory_order_relaxed);
   if (want) {
     thread_->set_priority(xe::threading::ThreadPriority::kHighest);
   } else if (!cvars::ignore_thread_priorities) {
@@ -928,8 +936,8 @@ void XThread::UpdateFrameThreadPriority() {
   } else {
     thread_->set_priority(xe::threading::ThreadPriority::kNormal);
   }
-  XELOGI("Frame thread {:08X} ({}) {} (frame_thread_high_priority)", handle(),
-         thread_name_,
+  XELOGI("{} thread {:08X} ({}) {} (game_main_threads_high_priority)",
+         main_thread_ ? "Main" : "Frame", handle(), thread_name_,
          want ? "moved to the highest host priority"
               : "back at its guest priority");
 }
@@ -1331,6 +1339,17 @@ X_STATUS XThread::SelfSuspend(uint32_t* out_suspend_count) {
 
 X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
                         uint64_t interval) {
+  // Sleep time per thread for the perf log (shim::LogGuestThreadWaits).
+  struct SleepTimer {
+    std::chrono::steady_clock::time_point start =
+        std::chrono::steady_clock::now();
+    ~SleepTimer() {
+      xe::kernel::shim::NoteGuestThreadSleep(uint64_t(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - start)
+              .count()));
+    }
+  } sleep_timer;
   int64_t timeout_ticks = interval;
   uint32_t timeout_ms;
   if (timeout_ticks > 0) {

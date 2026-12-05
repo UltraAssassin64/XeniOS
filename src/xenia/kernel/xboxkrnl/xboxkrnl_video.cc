@@ -457,7 +457,7 @@ void VdSwap_entry(
   namespace xenos = xe::gpu::xenos;
 
   if (XThread::IsInThread()) {
-    XThread::GetCurrentThread()->UpdateFrameThreadPriority();
+    XThread::GetCurrentThread()->NoteFrameThread();
   }
 
   xenos::xe_gpu_texture_fetch_t gpu_fetch;

@@ -11,6 +11,7 @@
 #define XENIA_GPU_COMMAND_PROCESSOR_H_
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -343,6 +344,28 @@ class CommandProcessor {
 
   std::atomic<bool> worker_running_;
   kernel::object_ref<kernel::XHostThread> worker_thread_;
+
+  // Where the worker thread's time goes when it has no command to run, for
+  // the perf log (only the worker thread touches these): the ring running
+  // dry (yield-spinning first, then blocked on the write pointer event), and
+  // WAIT_REG_MEM polls (spinning without yielding for a short-delay poll, or
+  // sleeping the guest's delay).
+  struct WorkerIdleStats {
+    uint64_t ring_stalls = 0;
+    uint64_t ring_spin_us = 0;
+    uint64_t ring_yields = 0;
+    uint64_t ring_blocked_us = 0;
+    uint64_t poll_waits = 0;
+    uint64_t poll_spin_us = 0;
+    uint64_t poll_sleep_us = 0;
+  };
+  WorkerIdleStats worker_idle_stats_;
+  // Returns the stats since the last call and clears them.
+  WorkerIdleStats TakeWorkerIdleStats() {
+    WorkerIdleStats stats = worker_idle_stats_;
+    worker_idle_stats_ = {};
+    return stats;
+  }
 
   std::queue<std::function<void()>> pending_fns_;
 

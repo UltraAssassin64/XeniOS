@@ -469,11 +469,13 @@ class XThread : public XObject, public cpu::Thread {
 
   int32_t priority() const { return priority_; }
   int32_t QueryPriority();
-  // Called by VdSwap on the thread that presents frames: while
-  // frame_thread_high_priority is on, its host thread runs at the highest host
-  // priority, kept through later guest priority changes; turning the option
-  // off restores the guest's priority at the next VdSwap.
-  void UpdateFrameThreadPriority();
+  // game_main_threads_high_priority: VdSwap calls NoteFrameThread on the
+  // thread that presents frames; that thread and the title's main thread run
+  // at the highest host priority while the option is on, kept through later
+  // guest priority changes. UpdateHighPriority (on the thread itself, at
+  // VdSwap and at each wait) applies a change of the option.
+  void NoteFrameThread();
+  void UpdateHighPriority();
   // KeQueryBasePriorityThread: the base priority as a signed increment relative
   // to the priority-class base, NOT the absolute priority.
   int32_t QueryBasePriority();
@@ -601,11 +603,11 @@ class XThread : public XObject, public cpu::Thread {
   bool main_thread_ = false;  // Entry-point thread
   bool running_ = false;
 
-  // frame_thread_high_priority: the host thread keeps the highest host
-  // priority whatever the guest sets (see UpdateFrameThreadPriority).
-  // Written by the thread itself in VdSwap, read by threads that change its
-  // priority.
-  std::atomic<bool> frame_thread_{false};
+  // game_main_threads_high_priority: the host thread keeps the highest host
+  // priority whatever the guest sets (see UpdateHighPriority). Written by the
+  // thread itself, read by threads that change its priority.
+  bool frame_thread_seen_ = false;
+  std::atomic<bool> high_priority_{false};
   int32_t HostPriorityFor(int32_t guest_priority) const;
 
   int32_t priority_ = 0;       // current effective priority (may be decayed)

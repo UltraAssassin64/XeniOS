@@ -868,6 +868,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
 
   bool matched = false;
   bool submitted_memory_producers = false;
+  // For the perf log: time until the value matched, split into spinning and
+  // the guest-delay sleeps.
+  std::chrono::steady_clock::time_point poll_start;
+  bool poll_timed = false;
+  uint64_t poll_sleep_us = 0;
 
   do {
     uint32_t value = value_ref;
@@ -884,6 +889,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
     }
     matched = MatchValueAndRef(value & mask, ref, wait_info);
 
+    if (!matched && !poll_timed) {
+      poll_timed = true;
+      poll_start = std::chrono::steady_clock::now();
+    }
     if (!matched) {
       // A short-delay memory poll must also submit queued GPU producers (long
       // waits do in PrepareForWait), as in XeniOS.
@@ -894,6 +903,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
       }
       // Wait using the duration specified by the guest.
       if (wait >= 0x100) {
+        const auto sleep_start = std::chrono::steady_clock::now();
         PrepareForWait();
         if (cvars::guest_display_refresh_cap) {
           // Fixed rate vblank mode - sleep since counter updates at 50/60Hz
@@ -910,6 +920,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
         // Unlimited vblank mode (guest_display_refresh_cap=false) - spin since
         // counter updates rapidly
         ReturnFromWait();
+        poll_sleep_us += uint64_t(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - sleep_start)
+                .count());
 
         if (!worker_running_) {
           // Short-circuited exit.
@@ -919,6 +933,16 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
     }
   } while (!matched);
 
+  if (poll_timed) {
+    const uint64_t poll_us = uint64_t(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - poll_start)
+            .count());
+    ++worker_idle_stats_.poll_waits;
+    worker_idle_stats_.poll_sleep_us += poll_sleep_us;
+    worker_idle_stats_.poll_spin_us +=
+        poll_us > poll_sleep_us ? poll_us - poll_sleep_us : 0;
+  }
   return true;
 }
 XE_NOINLINE

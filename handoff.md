@@ -4445,6 +4445,49 @@ show the main thread moving to E cores. If instead the clock column drops on
 every thread at once, the lever is less CPU and GPU work (audio JIT code,
 fewer passes and command buffers), not priorities.
 
+## GTA IV slowdown = the P cores' clock cap (build 9754 logs, 2026-12-05)
+
+The P/E columns of 8bf08f83e answered it, once their labels are read the right
+way round (the kernel's array is efficiency first: entry 0 ran at 2.0 GHz,
+entry 1 at 3.4 GHz; 8bf08f83e printed them swapped). In both runs the
+performance cores drift from 3.42 to ~2.8 GHz over ~40 s of play, then drop
+to 1.18 GHz in one window and stay there; the frame goes 34 -> 57-68 ms at
+that moment. iOS's thermal state stays 0 throughout, which is why the earlier
+"not heat" reading was wrong. After the cap the threads run on the
+efficiency cores (2.0 GHz, now faster), the process uses ~330% of 400%, the
+GPU is ~70% busy: CPU-throughput bound. A warm second run hits the cap after
+~20 s.
+
+Post-cap CPU (of one core): audio thread F8000CD0 70-80% (fixed work per
+second), GPU Commands 45-60%, main F8000008 45-55% (waits ~27%, and ~20% of
+its time ready but not running: host priority 30, below audio's 38),
+F8000FE0 30-40%, render thread F8000C8C (the VdSwap caller) 22-28%. The
+frame thread toggle raised F8000C8C, not the main thread: no clear gain.
+
+Cache: the first run of each session reads ~1.5 GB in its first ~30 s of
+play (9750, 9751, 9753, 9754), second runs don't; reads are quick (<0.1 ms
+average, 30 ms worst) on streaming threads, from the disc's maps .img files
+and the cache's (anim.img, rooftop.img). No deletes logged; writes weren't
+timed.
+
+Commit after this section's build:
+- Wait log: core kinds in the right order (P first), CPU share over the time
+  the readings span (a thread read late no longer shows >100%), time in
+  XThread::Delay ("sleeps"), rows sorted by CPU time.
+- "GPU command thread idle" line: ring-empty stalls split into the 500-yield
+  spin and the blocked event wait, and WAIT_REG_MEM polls split into
+  spinning (short-delay polls spin without yielding) and sleeping.
+- "Guest file I/O" line replaces the reads line: reads and writes (NtWriteFile
+  now timed) per device kind (disc \\Device\\Cdrom*, cache \\CACHE*, other),
+  files created/overwritten per kind, and the first 32 created files of each
+  window by path.
+- `game_main_threads_high_priority` (off; Settings "Prioritize the Game's
+  Main Threads") replaces `frame_thread_high_priority`: the title's main
+  thread and the VdSwap thread run at kHighest, applied at their next wait or
+  VdSwap either way.
+Next: cut CPU work (audio JIT code, GPU command thread spin if the new line
+shows it), judged by post-cap frame time.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

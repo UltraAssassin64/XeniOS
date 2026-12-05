@@ -345,12 +345,15 @@ namespace {
 // shim::LogGuestThreadWaits: with a thread's CPU time it tells waiting on
 // another thread apart from being ready to run without a core.
 //
-// Apple: the thread also reads its own CPU time and cycles per CPU perf level
-// (thread_selfcounts, THSC_TIME_CPI_PER_PERF_LEVEL; level 0 is the
-// performance cores) every 250 ms at a wait, so the log can tell a thread
-// that got slower because it ran on the efficiency cores, or at a lower
-// clock, from one that got more work.
+// Apple: the thread also reads its own CPU time and cycles per CPU kind
+// (thread_selfcounts, THSC_TIME_CPI_PER_PERF_LEVEL) at most every 250 ms when
+// it waits or sleeps, so the log can tell a thread that got slower because it
+// ran on the efficiency cores, or at a lower clock, from one that got more
+// work. The kernel's array is indexed by its CPU kind, efficiency first: on an
+// A16 entry 0 ran at 2.0 GHz and entry 1 at 3.4 GHz.
 constexpr uint32_t kGuestCoreLevels = 2;
+constexpr uint32_t kGuestCoreEfficiency = 0;
+constexpr uint32_t kGuestCorePerformance = 1;
 struct GuestCoreCounts {
   uint64_t instructions = 0;
   uint64_t cycles = 0;
@@ -363,8 +366,15 @@ struct GuestWaitStats {
   std::atomic<uint64_t> us{0};
   std::atomic<uint64_t> count{0};
   std::atomic<uint64_t> max_us{0};
-  // Per perf level since the last report (guest_wait_stats_mutex).
+  // Time in XThread::Delay (guest sleeps and yields).
+  std::atomic<uint64_t> sleep_us{0};
+  std::atomic<uint64_t> sleep_count{0};
+  // Per CPU kind since the last report, and the time between the readings
+  // they came from (guest_wait_stats_mutex).
   GuestCoreCounts core_delta[kGuestCoreLevels] = {};
+  uint64_t core_span_us = 0;
+  // CPU kinds the kernel reports (1 on a CPU with one kind).
+  uint32_t core_levels = 0;
   // The thread's own last reading (only it touches these).
   GuestCoreCounts core_last[kGuestCoreLevels] = {};
   bool core_last_valid = false;
@@ -414,7 +424,8 @@ void SampleGuestCoreCounts(GuestWaitStats* stats, XThread* self) {
   if (fn(kThscTimeCpiPerPerfLevel, counts, sizeof(GuestCoreCounts) * levels)) {
     return;
   }
-  // Fold every level past the first into the second (efficiency).
+  // Entry 0 is the efficiency kind; fold any further kinds into the
+  // performance one.
   GuestCoreCounts folded[kGuestCoreLevels] = {counts[0], {}};
   for (uint32_t i = 1; i < levels; ++i) {
     folded[1].instructions += counts[i].instructions;
@@ -423,7 +434,12 @@ void SampleGuestCoreCounts(GuestWaitStats* stats, XThread* self) {
     folded[1].system_time_mach += counts[i].system_time_mach;
   }
   std::lock_guard<std::mutex> lock(guest_wait_stats_mutex);
+  stats->core_levels = levels;
   if (stats->core_last_valid) {
+    stats->core_span_us += uint64_t(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            now - stats->core_last_time)
+            .count());
     for (uint32_t i = 0; i < kGuestCoreLevels; ++i) {
       stats->core_delta[i].instructions +=
           folded[i].instructions - stats->core_last[i].instructions;
@@ -445,6 +461,19 @@ void SampleGuestCoreCounts(GuestWaitStats* stats, XThread* self) {
 #endif  // XE_PLATFORM_APPLE
 }
 
+// The calling guest thread's stats, created on first use.
+GuestWaitStats* GuestWaitSelf(XThread* self) {
+  if (!guest_wait_self) {
+    auto* stats = new GuestWaitStats();
+    stats->thread_id = self->thread_id();
+    stats->name = self->thread_name();
+    std::lock_guard<std::mutex> lock(guest_wait_stats_mutex);
+    guest_wait_stats.push_back(stats);
+    guest_wait_self = stats;
+  }
+  return guest_wait_self;
+}
+
 X_KTHREAD* WaitEnter(uint32_t wait_reason, uint32_t processor_mode,
                      uint32_t alertable) {
   // Waits can come from non-guest host threads (e.g. waiting on a thread object
@@ -461,15 +490,8 @@ X_KTHREAD* WaitEnter(uint32_t wait_reason, uint32_t processor_mode,
   kthread->wait_reason = static_cast<uint8_t>(wait_reason);
   kthread->processor_mode = static_cast<uint8_t>(processor_mode);
   kthread->alertable = alertable ? 1 : 0;
-  if (!guest_wait_self) {
-    auto* stats = new GuestWaitStats();
-    stats->thread_id = self->thread_id();
-    stats->name = self->thread_name();
-    std::lock_guard<std::mutex> lock(guest_wait_stats_mutex);
-    guest_wait_stats.push_back(stats);
-    guest_wait_self = stats;
-  }
-  SampleGuestCoreCounts(guest_wait_self, self);
+  SampleGuestCoreCounts(GuestWaitSelf(self), self);
+  self->UpdateHighPriority();
   guest_wait_start = std::chrono::steady_clock::now();
   guest_wait_timing = true;
   return kthread;
@@ -1093,6 +1115,17 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
 }
 
 namespace shim {
+void NoteGuestThreadSleep(uint64_t us) {
+  if (!XThread::IsInThread()) {
+    return;
+  }
+  XThread* self = XThread::GetCurrentThread();
+  GuestWaitStats* stats = GuestWaitSelf(self);
+  stats->sleep_us.fetch_add(us, std::memory_order_relaxed);
+  stats->sleep_count.fetch_add(1, std::memory_order_relaxed);
+  SampleGuestCoreCounts(stats, self);
+}
+
 void LogGuestThreadWaits() {
   static auto last = std::chrono::steady_clock::now();
   const auto now = std::chrono::steady_clock::now();
@@ -1102,25 +1135,6 @@ void LogGuestThreadWaits() {
   last = now;
   if (!window_us) {
     return;
-  }
-  struct Row {
-    uint64_t us, count, max_us;
-    const GuestWaitStats* stats;
-    std::string name;
-    GuestCoreCounts core[kGuestCoreLevels];
-  };
-  std::vector<Row> rows;
-  {
-    std::lock_guard<std::mutex> lock(guest_wait_stats_mutex);
-    for (GuestWaitStats* stats : guest_wait_stats) {
-      Row row{stats->us.exchange(0), stats->count.exchange(0),
-              stats->max_us.exchange(0), stats, stats->name, {}};
-      std::memcpy(row.core, stats->core_delta, sizeof(row.core));
-      std::memset(stats->core_delta, 0, sizeof(stats->core_delta));
-      if (row.count) {
-        rows.push_back(row);
-      }
-    }
   }
 #if XE_PLATFORM_APPLE
   static const double mach_to_us = []() {
@@ -1132,38 +1146,88 @@ void LogGuestThreadWaits() {
 #else
   const double mach_to_us = 1.0 / 1000.0;
 #endif
+  struct Row {
+    uint64_t us, count, max_us, sleep_us, sleep_count;
+    uint32_t thread_id;
+    std::string name;
+    GuestCoreCounts core[kGuestCoreLevels];
+    uint64_t core_span_us;
+    uint32_t core_levels;
+    double cpu_us;
+  };
+  std::vector<Row> rows;
+  {
+    std::lock_guard<std::mutex> lock(guest_wait_stats_mutex);
+    for (GuestWaitStats* stats : guest_wait_stats) {
+      Row row{stats->us.exchange(0),
+              stats->count.exchange(0),
+              stats->max_us.exchange(0),
+              stats->sleep_us.exchange(0),
+              stats->sleep_count.exchange(0),
+              stats->thread_id,
+              stats->name,
+              {},
+              stats->core_span_us,
+              stats->core_levels,
+              0.0};
+      std::memcpy(row.core, stats->core_delta, sizeof(row.core));
+      std::memset(stats->core_delta, 0, sizeof(stats->core_delta));
+      stats->core_span_us = 0;
+      for (const GuestCoreCounts& core : row.core) {
+        row.cpu_us +=
+            (core.user_time_mach + core.system_time_mach) * mach_to_us;
+      }
+      if (row.count || row.sleep_count) {
+        rows.push_back(std::move(row));
+      }
+    }
+  }
   if (rows.empty()) {
     return;
   }
-  std::sort(rows.begin(), rows.end(),
-            [](const Row& a, const Row& b) { return a.count > b.count; });
+  // Busiest on the CPU first, then by waits.
+  std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+    if (a.cpu_us != b.cpu_us) {
+      return a.cpu_us > b.cpu_us;
+    }
+    return a.count + a.sleep_count > b.count + b.sleep_count;
+  });
   std::string text;
   for (size_t i = 0; i < std::min<size_t>(rows.size(), 12); ++i) {
     const Row& row = rows[i];
-    text += fmt::format("; {:08X} {} {}% in {} waits, longest {:.1f} ms",
-                        row.stats->thread_id, row.name,
-                        row.us * 100 / window_us, row.count,
-                        row.max_us / 1000.0);
-    // CPU time on each kind of core as a share of the window, and its clock.
-    static const char* const kLevelNames[kGuestCoreLevels] = {"P", "E"};
-    for (uint32_t level = 0; level < kGuestCoreLevels; ++level) {
+    text += fmt::format(
+        "; {:08X} {}: waits {}% ({}, longest {:.1f} ms), sleeps {}% ({})",
+        row.thread_id, row.name, row.us * 100 / window_us, row.count,
+        row.max_us / 1000.0, row.sleep_us * 100 / window_us, row.sleep_count);
+    // CPU time on each kind of core, as a share of the time the readings
+    // span (a thread that went long without waiting or sleeping is read
+    // late), with its clock and instructions per cycle.
+    const double span_us =
+        double(row.core_span_us ? row.core_span_us : window_us);
+    static const uint32_t kOrder[kGuestCoreLevels] = {kGuestCorePerformance,
+                                                     kGuestCoreEfficiency};
+    for (uint32_t level : kOrder) {
       const GuestCoreCounts& core = row.core[level];
       const double cpu_us =
           (core.user_time_mach + core.system_time_mach) * mach_to_us;
       if (cpu_us < 1000.0) {
         continue;
       }
-      text += fmt::format(", {} {:.0f}% at {:.2f} GHz IPC {:.2f}",
-                          kLevelNames[level], cpu_us * 100.0 / window_us,
+      const char* kind = row.core_levels < 2 ? "CPU"
+                         : level == kGuestCorePerformance ? "P"
+                                                          : "E";
+      text += fmt::format(", {} {:.0f}% at {:.2f} GHz IPC {:.2f}", kind,
+                          cpu_us * 100.0 / span_us,
                           core.cycles / (cpu_us * 1000.0),
                           core.cycles ? double(core.instructions) / core.cycles
                                       : 0.0);
     }
   }
   XELOGI(
-      "Guest thread waits over {:.1f} s (time blocked in object waits, busiest "
-      "waiters first; then CPU time on performance (P) and efficiency (E) "
-      "cores, with clock and instructions per cycle){}",
+      "Guest thread waits over {:.1f} s (busiest on the CPU first: time "
+      "blocked in object waits and in sleeps or yields, then CPU time on "
+      "performance (P) and efficiency (E) cores, with clock and instructions "
+      "per cycle){}",
       window_us / 1e6, text);
 }
 }  // namespace shim
