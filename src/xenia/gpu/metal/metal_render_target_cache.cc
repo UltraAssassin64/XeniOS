@@ -81,6 +81,14 @@ DEFINE_bool(
     "still get their own pass.",
     "Metal");
 DEFINE_bool(
+    metal_transfer_blit_msaa, true,
+    "Copy EDRAM contents between color render targets of the same format and "
+    "MSAA with a blit (also for MSAA, and between render targets of different "
+    "sizes when the copy fits both), instead of a render pass of their own "
+    "that loads and stores the whole render target. Only for copies that "
+    "can't be drawn in the draw's pass.",
+    "Metal");
+DEFINE_bool(
     metal_resolve_single_encoder, true,
     "Encode a resolve's EDRAM dump and its copy to memory as one compute pass "
     "instead of two (one GPU pass fewer per resolve).",
@@ -5727,6 +5735,25 @@ const char* MetalRenderTargetCache::GetDrawPassRefusalName(
              : "unknown";
 }
 
+std::string MetalRenderTargetCache::TakeBlitTransferRefusals() {
+  static const char* const kNames[kBlitRefusalCount] = {
+      "no source texture", "format or MSAA differs", "pitch differs",
+      "depth at another base", "MSAA not allowed", "outside a texture",
+      "not tile-aligned",
+  };
+  std::string text;
+  for (uint32_t i = 0; i < kBlitRefusalCount; ++i) {
+    if (blit_transfer_refusals_[i]) {
+      if (!text.empty()) {
+        text += ", ";
+      }
+      text += fmt::format("{} {}", kNames[i], blit_transfer_refusals_[i]);
+      blit_transfer_refusals_[i] = 0;
+    }
+  }
+  return text.empty() ? std::string("none") : text;
+}
+
 std::string MetalRenderTargetCache::TakeDrawPassRefusals() {
   std::string result;
   for (size_t i = 0; i < size_t(DrawPassRefusal::kCount); ++i) {
@@ -6572,28 +6599,36 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
       auto try_blit_transfer = [&](const Transfer& transfer) -> bool {
         auto* source_rt = static_cast<MetalRenderTarget*>(transfer.source);
         if (!source_rt || transfer.host_depth_source) {
+          ++blit_transfer_refusals_[kBlitRefusalSource];
           return false;
         }
 
         RenderTargetKey source_key = source_rt->key();
         if (dest_is_depth != source_key.is_depth) {
+          ++blit_transfer_refusals_[kBlitRefusalFormat];
           return false;
         }
         if (source_key.resource_format != dest_key.resource_format ||
-            source_key.msaa_samples != dest_key.msaa_samples ||
-            source_key.pitch_tiles_at_32bpp != dest_key.pitch_tiles_at_32bpp) {
+            source_key.msaa_samples != dest_key.msaa_samples) {
+          ++blit_transfer_refusals_[kBlitRefusalFormat];
+          return false;
+        }
+        if (source_key.pitch_tiles_at_32bpp != dest_key.pitch_tiles_at_32bpp) {
+          ++blit_transfer_refusals_[kBlitRefusalPitch];
           return false;
         }
 
         bool base_tiles_match = source_key.base_tiles == dest_key.base_tiles;
         if (dest_is_depth && !base_tiles_match) {
+          ++blit_transfer_refusals_[kBlitRefusalDepth];
           return false;
         }
 
         MTL::Texture* source_texture = dest_is_depth
                                            ? source_rt->texture()
                                            : source_rt->transfer_texture();
-        if (!source_texture) {
+        if (!source_texture || source_texture == dest_texture) {
+          ++blit_transfer_refusals_[kBlitRefusalSource];
           return false;
         }
         if (!dest_is_depth) {
@@ -6604,10 +6639,24 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
                       "Transfer source must use ownership pixel format");
         }
         if (source_texture->pixelFormat() != dest_texture->pixelFormat() ||
-            source_texture->sampleCount() != dest_texture->sampleCount() ||
-            source_texture->sampleCount() != 1 ||
-            source_texture->width() != dest_width ||
-            source_texture->height() != dest_height) {
+            source_texture->sampleCount() != dest_texture->sampleCount()) {
+          ++blit_transfer_refusals_[kBlitRefusalFormat];
+          return false;
+        }
+        // metal_transfer_blit_msaa: MSAA color (a blit copies every sample
+        // of matching sample counts) and textures of other sizes, each copy
+        // checked against both below. Depth stays 1x and same-size.
+        const bool relaxed = ::cvars::metal_transfer_blit_msaa;
+        if (source_texture->sampleCount() != 1 &&
+            (!relaxed || dest_is_depth)) {
+          ++blit_transfer_refusals_[kBlitRefusalMsaa];
+          return false;
+        }
+        const uint32_t source_width = uint32_t(source_texture->width());
+        const uint32_t source_height = uint32_t(source_texture->height());
+        if ((source_width != dest_width || source_height != dest_height) &&
+            (!relaxed || dest_is_depth)) {
+          ++blit_transfer_refusals_[kBlitRefusalBounds];
           return false;
         }
 
@@ -6617,13 +6666,17 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
             dest_key.msaa_samples, IsKey64bpp(dest_key), rectangles,
             resolve_clear_rectangle);
         if (!rectangle_count) {
+          ++blit_transfer_refusals_[kBlitRefusalBounds];
           return false;
         }
 
-        MTL::BlitCommandEncoder* blit = ensure_blit_encoder();
-        if (!blit) {
-          return false;
-        }
+        // Every copy is worked out and checked before any is encoded, so a
+        // refused transfer leaves nothing half done.
+        struct BlitCopy {
+          uint32_t source_x, source_y, dest_x, dest_y, width, height;
+        };
+        std::vector<BlitCopy> copies;
+        copies.reserve(rectangle_count * 4);
 
         if (base_tiles_match || dest_is_depth) {
           for (uint32_t rect_index = 0; rect_index < rectangle_count;
@@ -6636,25 +6689,29 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
                                  scaled_width, scaled_height)) {
               continue;
             }
-            MTL::Origin origin = MTL::Origin::Make(scaled_x, scaled_y, 0);
-            MTL::Size size = MTL::Size::Make(scaled_width, scaled_height, 1);
-            blit->copyFromTexture(source_texture, 0, 0, origin, size,
-                                  dest_texture, 0, 0, origin);
+            copies.push_back({scaled_x, scaled_y, scaled_x, scaled_y,
+                              scaled_width, scaled_height});
           }
         } else {
-          // Base-tile offset blit (color only, non-MSAA, tile-aligned).
+          // Base-tile offset blit (color only, tile-aligned).
           uint32_t pitch_tiles = dest_key.pitch_tiles_at_32bpp;
           if (!pitch_tiles) {
+            ++blit_transfer_refusals_[kBlitRefusalPitch];
             return false;
           }
+          // Tiles in host pixels: the guest tile in samples, less the
+          // samples kept per pixel, at the resolution scale.
           uint32_t tile_width_pixels =
-              tile_width_samples >>
-              ((IsKey64bpp(dest_key) ? 1u : 0u) +
-               uint32_t(dest_key.msaa_samples >= xenos::MsaaSamples::k4X));
+              (tile_width_samples >>
+               ((IsKey64bpp(dest_key) ? 1u : 0u) +
+                uint32_t(dest_key.msaa_samples >= xenos::MsaaSamples::k4X))) *
+              scale_x;
           uint32_t tile_height_pixels =
-              tile_height_samples >>
-              uint32_t(dest_key.msaa_samples >= xenos::MsaaSamples::k2X);
+              (tile_height_samples >>
+               uint32_t(dest_key.msaa_samples >= xenos::MsaaSamples::k2X)) *
+              scale_y;
           if (!tile_width_pixels || !tile_height_pixels) {
+            ++blit_transfer_refusals_[kBlitRefusalBounds];
             return false;
           }
           uint32_t delta_tiles = (dest_key.base_tiles - source_key.base_tiles) &
@@ -6664,14 +6721,6 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
           uint32_t total_rows =
               (xenos::kEdramTileCount + pitch_tiles - 1u) / pitch_tiles;
 
-          struct ScaledRect {
-            uint32_t x;
-            uint32_t y;
-            uint32_t width;
-            uint32_t height;
-          };
-          std::vector<ScaledRect> scaled_rects;
-          scaled_rects.reserve(rectangle_count);
           for (uint32_t rect_index = 0; rect_index < rectangle_count;
                ++rect_index) {
             uint32_t scaled_x = 0;
@@ -6686,23 +6735,13 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
                 (scaled_y % tile_height_pixels) ||
                 (scaled_width % tile_width_pixels) ||
                 (scaled_height % tile_height_pixels)) {
+              ++blit_transfer_refusals_[kBlitRefusalAlignment];
               return false;
             }
-            if (!scaled_width || !scaled_height) {
-              continue;
-            }
-            scaled_rects.push_back(
-                {scaled_x, scaled_y, scaled_width, scaled_height});
-          }
-          if (scaled_rects.empty()) {
-            return false;
-          }
-
-          for (const auto& rect : scaled_rects) {
-            uint32_t tile_x = rect.x / tile_width_pixels;
-            uint32_t tile_y = rect.y / tile_height_pixels;
-            uint32_t tiles_w = rect.width / tile_width_pixels;
-            uint32_t tiles_h = rect.height / tile_height_pixels;
+            uint32_t tile_x = scaled_x / tile_width_pixels;
+            uint32_t tile_y = scaled_y / tile_height_pixels;
+            uint32_t tiles_w = scaled_width / tile_width_pixels;
+            uint32_t tiles_h = scaled_height / tile_height_pixels;
             if (!tiles_w || !tiles_h) {
               continue;
             }
@@ -6733,44 +6772,53 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
                 continue;
               }
               uint32_t dest_y_pixels =
-                  rect.y + y_offset_tiles * tile_height_pixels;
+                  scaled_y + y_offset_tiles * tile_height_pixels;
               uint32_t source_y_tiles = wrap_y ? 0u : source_tile_y;
               uint32_t source_y_pixels = source_y_tiles * tile_height_pixels;
               uint32_t height_pixels = rows * tile_height_pixels;
-
-              // X segment 0.
               if (tiles_before_wrap_x) {
-                uint32_t dest_x_pixels = rect.x;
-                uint32_t source_x_pixels = source_tile_x * tile_width_pixels;
-                uint32_t width_pixels = tiles_before_wrap_x * tile_width_pixels;
-                MTL::Origin src_origin =
-                    MTL::Origin::Make(source_x_pixels, source_y_pixels, 0);
-                MTL::Origin dst_origin =
-                    MTL::Origin::Make(dest_x_pixels, dest_y_pixels, 0);
-                MTL::Size size =
-                    MTL::Size::Make(width_pixels, height_pixels, 1);
-                blit->copyFromTexture(source_texture, 0, 0, src_origin, size,
-                                      dest_texture, 0, 0, dst_origin);
+                copies.push_back({source_tile_x * tile_width_pixels,
+                                  source_y_pixels, scaled_x, dest_y_pixels,
+                                  tiles_before_wrap_x * tile_width_pixels,
+                                  height_pixels});
               }
-
-              // X segment 1 (wrap).
               if (tiles_after_wrap_x) {
-                uint32_t dest_x_pixels =
-                    rect.x + tiles_before_wrap_x * tile_width_pixels;
-                uint32_t source_x_pixels = 0;
-                uint32_t width_pixels = tiles_after_wrap_x * tile_width_pixels;
-                MTL::Origin src_origin =
-                    MTL::Origin::Make(source_x_pixels, source_y_pixels, 0);
-                MTL::Origin dst_origin =
-                    MTL::Origin::Make(dest_x_pixels, dest_y_pixels, 0);
-                MTL::Size size =
-                    MTL::Size::Make(width_pixels, height_pixels, 1);
-                blit->copyFromTexture(source_texture, 0, 0, src_origin, size,
-                                      dest_texture, 0, 0, dst_origin);
+                copies.push_back(
+                    {0, source_y_pixels,
+                     scaled_x + tiles_before_wrap_x * tile_width_pixels,
+                     dest_y_pixels, tiles_after_wrap_x * tile_width_pixels,
+                     height_pixels});
               }
             }
           }
         }
+        if (copies.empty()) {
+          ++blit_transfer_refusals_[kBlitRefusalBounds];
+          return false;
+        }
+        for (const BlitCopy& copy : copies) {
+          if (!copy.width || !copy.height ||
+              copy.source_x + copy.width > source_width ||
+              copy.source_y + copy.height > source_height ||
+              copy.dest_x + copy.width > dest_width ||
+              copy.dest_y + copy.height > dest_height) {
+            ++blit_transfer_refusals_[kBlitRefusalBounds];
+            return false;
+          }
+        }
+
+        MTL::BlitCommandEncoder* blit = ensure_blit_encoder();
+        if (!blit) {
+          return false;
+        }
+        for (const BlitCopy& copy : copies) {
+          blit->copyFromTexture(
+              source_texture, 0, 0,
+              MTL::Origin::Make(copy.source_x, copy.source_y, 0),
+              MTL::Size::Make(copy.width, copy.height, 1), dest_texture, 0, 0,
+              MTL::Origin::Make(copy.dest_x, copy.dest_y, 0));
+        }
+        ++blit_transfer_count_;
 
         used_blit = true;
         any_transfers_done = true;

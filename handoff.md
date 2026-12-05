@@ -4400,6 +4400,21 @@ hotspot 8216DBB0 is a VMX loop that reloaded the FPCR every iteration) and
 loads/stores in the hot audio functions are off r1). File reads are timed:
 "Slow guest file read" (20 ms+) and "Guest file reads since the last report".
 
+## GTA IV slowdown is heat; render target copies as blits (9751 logs, 2026-12-05)
+
+No-menu runs still slow at ~60 s (~30 s warm): same GPU work goes 37 ->
+45-54 ms/frame at thermal state 0. Present waits 0, main thread ~30% blocked,
+workers ~90% idle. Per frame (slowed): draws 30 ms/43 passes; rt transfer
+27 ms/16 passes with 2.6 ms fragment work (3 "source bound to the pass"
+RGBA8 2x MSAA copies = 12 ms); resolves 9 ms/33 passes (one command buffer
+each); texture load compute + upload blit 8 ms/80 passes; ~650 MB attachment
+traffic. The existing transfer blit path refused every copy (sample count 1
+and same texture size required): `metal_transfer_blit_msaa` (on) allows MSAA
+color and differently sized textures, checks every copy against both textures
+before encoding any, and scales tile sizes by the resolution scale. Log: "blits
+instead of passes: N ..., not blitted: reasons" in the transfer passes line.
+Next candidate: fewer command buffers than one per resolve.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

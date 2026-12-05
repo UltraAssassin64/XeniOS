@@ -99,6 +99,7 @@ DECLARE_bool(clear_quad_skip_transfers);
 DECLARE_bool(clear_quad_constant_fills);
 DECLARE_bool(clear_quad_dontcare_loads);
 DECLARE_bool(metal_transfer_in_draw_pass);
+DECLARE_bool(metal_transfer_blit_msaa);
 DECLARE_bool(strip_merge_log);
 DECLARE_bool(metal_spirv2air_self_test);
 DEFINE_bool(
@@ -3444,11 +3445,15 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             "Metal render target transfer passes over {} frames: {} drawn in "
             "the next draw's pass, {} in passes of their own; constant fills "
             "{} in the draw's pass, {} in their own; kept out of the draw's "
-            "pass: {} (metal_transfer_in_draw_pass {})",
+            "pass: {} (metal_transfer_in_draw_pass {}); blits instead of "
+            "passes: {} (metal_transfer_blit_msaa {}), not blitted: {}",
             draw_stats_.frames, draw_pass_transfers, own_pass_transfers,
             draw_pass_fills, own_pass_fills,
             render_target_cache_->TakeDrawPassRefusals(),
-            cvars::metal_transfer_in_draw_pass ? "on" : "off");
+            cvars::metal_transfer_in_draw_pass ? "on" : "off",
+            render_target_cache_->TakeBlitTransferCount(),
+            cvars::metal_transfer_blit_msaa ? "on" : "off",
+            render_target_cache_->TakeBlitTransferRefusals());
       }
       if (cvars::occlusion_query_enable) {
         XELOGI(

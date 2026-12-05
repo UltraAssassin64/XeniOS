@@ -232,6 +232,14 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   // Why transfers and fills went to passes of their own, since the last call:
   // "reason count, ..." for the reasons counted.
   std::string TakeDrawPassRefusals();
+  // Transfers outside draw passes done as blits since the last call.
+  uint64_t TakeBlitTransferCount() {
+    uint64_t count = blit_transfer_count_;
+    blit_transfer_count_ = 0;
+    return count;
+  }
+  // Why the others weren't: "reason count, ..." or "none".
+  std::string TakeBlitTransferRefusals();
 
   bool IsRenderPassDescriptorDirty() const {
     return render_pass_descriptor_dirty_;
@@ -671,6 +679,18 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   std::vector<DrawPassFill> draw_pass_fills_;
   uint64_t draw_pass_fill_count_ = 0;
   uint64_t own_pass_fill_count_ = 0;
+  enum BlitRefusal : uint32_t {
+    kBlitRefusalSource,
+    kBlitRefusalFormat,
+    kBlitRefusalPitch,
+    kBlitRefusalDepth,
+    kBlitRefusalMsaa,
+    kBlitRefusalBounds,
+    kBlitRefusalAlignment,
+    kBlitRefusalCount,
+  };
+  uint64_t blit_transfer_count_ = 0;
+  uint64_t blit_transfer_refusals_[kBlitRefusalCount] = {};
   // Whether the constant fills can be drawn in the draw's pass, extending the
   // right and bottom edges of what it draws before the draw.
   bool CanDrawFillsInDrawPass(RenderTarget* const* render_targets,
