@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <ctime>
 #include <filesystem>
 #include <limits>
@@ -720,6 +721,185 @@ void ApplyFixed16SourceFactorPremult(MTL::PixelFormat format,
   }
 }
 
+#if XE_PLATFORM_APPLE && defined(__aarch64__)
+// Short name of the code at a host address: demangled function name without
+// parameters, or the library it is in when it has no public symbol.
+static std::string MetalPerfPlace(uint64_t address, bool* in_app) {
+  static const void* metal_perf_app_base = []() {
+    Dl_info metal_perf_self;
+    return dladdr(reinterpret_cast<const void*>(&MetalPerfPlace),
+                  &metal_perf_self)
+               ? metal_perf_self.dli_fbase
+               : nullptr;
+  }();
+  Dl_info metal_perf_symbol;
+  if (!dladdr(reinterpret_cast<void*>(address), &metal_perf_symbol)) {
+    if (in_app) {
+      *in_app = false;
+    }
+    return "?";
+  }
+  if (in_app) {
+    *in_app = metal_perf_symbol.dli_fbase == metal_perf_app_base;
+  }
+  std::string metal_perf_place;
+  if (metal_perf_symbol.dli_sname &&
+      std::strcmp(metal_perf_symbol.dli_sname, "<redacted>")) {
+    int metal_perf_status = -1;
+    char* metal_perf_demangled = abi::__cxa_demangle(
+        metal_perf_symbol.dli_sname, nullptr, nullptr, &metal_perf_status);
+    metal_perf_place = (metal_perf_status == 0 && metal_perf_demangled)
+                           ? metal_perf_demangled
+                           : metal_perf_symbol.dli_sname;
+    std::free(metal_perf_demangled);
+    const size_t metal_perf_paren = metal_perf_place.find('(');
+    if (metal_perf_paren != std::string::npos && metal_perf_paren) {
+      metal_perf_place.resize(metal_perf_paren);
+    }
+    if (metal_perf_place.size() > 70) {
+      metal_perf_place =
+          "..." + metal_perf_place.substr(metal_perf_place.size() - 67);
+    }
+  } else if (metal_perf_symbol.dli_fname) {
+    metal_perf_place = metal_perf_symbol.dli_fname;
+    const size_t metal_perf_slash = metal_perf_place.rfind('/');
+    if (metal_perf_slash != std::string::npos) {
+      metal_perf_place = metal_perf_place.substr(metal_perf_slash + 1);
+    }
+    metal_perf_place = "in " + metal_perf_place;
+  } else {
+    metal_perf_place = "?";
+  }
+  return metal_perf_place;
+}
+
+// Samples each thread (port, system thread ID; bit 63 marks the app's main
+// thread) 64 times 30 ms apart. Each sample is the code it was running, the
+// library or function that called it, and the nearest caller in the app
+// itself (walking the frame pointer chain while the thread is stopped), then
+// logs the most common ones. Takes ownership of the ports.
+static void MetalPerfSampleUnnamedThreads(
+    const std::vector<std::pair<thread_act_t, uint64_t>>& targets) {
+  constexpr int kSamples = 64;
+  constexpr int kFrames = 24;
+  struct Sample {
+    uint64_t pcs[kFrames + 1];
+    int count;
+  };
+  std::vector<std::vector<Sample>> metal_perf_samples(targets.size());
+  for (int metal_perf_round = 0; metal_perf_round < kSamples;
+       ++metal_perf_round) {
+    if (metal_perf_round) {
+      usleep(30000);
+    }
+    for (size_t t = 0; t < targets.size(); ++t) {
+      const thread_act_t metal_perf_port = targets[t].first;
+      Sample metal_perf_sample = {};
+      if (thread_suspend(metal_perf_port) != KERN_SUCCESS) {
+        continue;
+      }
+      arm_thread_state64_t metal_perf_state;
+      mach_msg_type_number_t metal_perf_state_count = ARM_THREAD_STATE64_COUNT;
+      if (thread_get_state(metal_perf_port, ARM_THREAD_STATE64,
+                           reinterpret_cast<thread_state_t>(&metal_perf_state),
+                           &metal_perf_state_count) == KERN_SUCCESS) {
+        // No allocation while the thread is stopped (it may hold the malloc
+        // lock). Frame records are read only inside the 8 MB above the stack
+        // pointer, 16-byte aligned and strictly increasing.
+        metal_perf_sample.pcs[metal_perf_sample.count++] =
+            uint64_t(arm_thread_state64_get_pc(metal_perf_state)) &
+            0x0000000FFFFFFFFFull;
+        metal_perf_sample.pcs[metal_perf_sample.count++] =
+            uint64_t(arm_thread_state64_get_lr(metal_perf_state)) &
+            0x0000000FFFFFFFFFull;
+        const uint64_t metal_perf_sp =
+            uint64_t(arm_thread_state64_get_sp(metal_perf_state));
+        uint64_t metal_perf_fp =
+            uint64_t(arm_thread_state64_get_fp(metal_perf_state));
+        uint64_t metal_perf_previous_fp = metal_perf_sp;
+        while (metal_perf_sample.count < kFrames + 1 &&
+               metal_perf_fp >= metal_perf_previous_fp &&
+               metal_perf_fp < metal_perf_sp + (8u << 20) &&
+               !(metal_perf_fp & 15)) {
+          const uint64_t* metal_perf_record =
+              reinterpret_cast<const uint64_t*>(metal_perf_fp);
+          const uint64_t metal_perf_return =
+              metal_perf_record[1] & 0x0000000FFFFFFFFFull;
+          if (!metal_perf_return) {
+            break;
+          }
+          metal_perf_sample.pcs[metal_perf_sample.count++] = metal_perf_return;
+          metal_perf_previous_fp = metal_perf_fp + 16;
+          metal_perf_fp = metal_perf_record[0];
+        }
+      }
+      thread_resume(metal_perf_port);
+      if (metal_perf_sample.count) {
+        metal_perf_samples[t].push_back(metal_perf_sample);
+      }
+    }
+  }
+  for (size_t t = 0; t < targets.size(); ++t) {
+    std::map<std::string, uint32_t> metal_perf_places;
+    uint32_t metal_perf_idle = 0;
+    for (const Sample& metal_perf_sample : metal_perf_samples[t]) {
+      const std::string metal_perf_leaf =
+          MetalPerfPlace(metal_perf_sample.pcs[0], nullptr);
+      // Waiting in the run loop or on a semaphore: the thread is idle.
+      if (metal_perf_leaf == "mach_msg2_trap" ||
+          metal_perf_leaf == "mach_msg_trap" ||
+          metal_perf_leaf == "semaphore_timedwait_trap" ||
+          metal_perf_leaf == "semaphore_wait_trap" ||
+          metal_perf_leaf == "__semwait_signal" ||
+          metal_perf_leaf == "__psynch_cvwait") {
+        ++metal_perf_idle;
+        continue;
+      }
+      std::string metal_perf_caller;
+      std::string metal_perf_app;
+      for (int f = 1; f < metal_perf_sample.count; ++f) {
+        bool metal_perf_in_app = false;
+        const std::string metal_perf_frame =
+            MetalPerfPlace(metal_perf_sample.pcs[f], &metal_perf_in_app);
+        if (metal_perf_caller.empty() && metal_perf_frame != metal_perf_leaf) {
+          metal_perf_caller = metal_perf_frame;
+        }
+        if (metal_perf_in_app) {
+          metal_perf_app = metal_perf_frame;
+          break;
+        }
+      }
+      ++metal_perf_places[metal_perf_leaf + " < " +
+                          (metal_perf_caller.empty() ? "?"
+                                                     : metal_perf_caller) +
+                          " << " +
+                          (metal_perf_app.empty() ? "(no app caller)"
+                                                  : metal_perf_app)];
+    }
+    std::vector<std::pair<uint32_t, std::string>> metal_perf_sorted;
+    for (const auto& [metal_perf_place, metal_perf_n] : metal_perf_places) {
+      metal_perf_sorted.emplace_back(metal_perf_n, metal_perf_place);
+    }
+    std::sort(metal_perf_sorted.rbegin(), metal_perf_sorted.rend());
+    std::string metal_perf_where;
+    for (size_t i = 0; i < std::min<size_t>(metal_perf_sorted.size(), 12);
+         ++i) {
+      metal_perf_where += fmt::format("{} {} x{}", i ? ";" : "",
+                                      metal_perf_sorted[i].second,
+                                      metal_perf_sorted[i].first);
+    }
+    XELOGI(
+        "Unnamed thread #{:X}{}: {} samples over 2 s, idle (run loop or "
+        "semaphore) in {}; busy in (code < its caller << nearest app "
+        "caller):{}",
+        targets[t].second & 0xFFFF,
+        (targets[t].second >> 63) ? " (the app's main thread)" : "",
+        metal_perf_samples[t].size(), metal_perf_idle, metal_perf_where);
+    mach_port_deallocate(mach_task_self(), targets[t].first);
+  }
+}
+#endif  // XE_PLATFORM_APPLE && __aarch64__
+
 // Performance diagnostics: host CPU time of every thread in the process
 // since the previous call, as a share of window_us of wall time, busiest
 // first. Each entry is "name#id/priority=percent" (thread name, low bits of
@@ -816,81 +996,31 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
                     metal_perf_threads[metal_perf_index].first * 100.0 /
                         metal_perf_window_ns);
   }
-  // Where the busy unnamed threads are: 32 samples of each one's program
-  // counter 0.25 ms apart (read while it is stopped, looked up after it
-  // resumes).
+  // Where the busy unnamed threads are: sampled with their callers on a
+  // helper thread over about two seconds (see MetalPerfSampleUnnamedThreads),
+  // so the report thread isn't held up and the samples cover more than a
+  // moment.
 #if defined(__aarch64__)
-  for (const auto& [metal_perf_port, metal_perf_id] : metal_perf_unnamed) {
-    std::vector<uint64_t> metal_perf_pcs;
-    for (int metal_perf_sample = 0; metal_perf_sample < 32;
-         ++metal_perf_sample) {
-      if (metal_perf_sample) {
-        usleep(250);
-      }
-      if (thread_suspend(metal_perf_port) != KERN_SUCCESS) {
-        break;
-      }
-      arm_thread_state64_t metal_perf_state;
-      mach_msg_type_number_t metal_perf_state_count = ARM_THREAD_STATE64_COUNT;
-      const bool metal_perf_got =
-          thread_get_state(metal_perf_port, ARM_THREAD_STATE64,
-                           reinterpret_cast<thread_state_t>(&metal_perf_state),
-                           &metal_perf_state_count) == KERN_SUCCESS;
-      thread_resume(metal_perf_port);
-      if (metal_perf_got) {
-        metal_perf_pcs.push_back(
-            uint64_t(arm_thread_state64_get_pc(metal_perf_state)));
-      }
+  static std::atomic<bool> metal_perf_sampling{false};
+  if (!metal_perf_unnamed.empty() && !metal_perf_sampling.exchange(true)) {
+    std::vector<std::pair<thread_act_t, uint64_t>> metal_perf_targets;
+    for (const auto& metal_perf_unnamed_thread : metal_perf_unnamed) {
+      metal_perf_targets.emplace_back(
+          metal_perf_unnamed_thread.first,
+          metal_perf_unnamed_thread.second |
+              (metal_perf_unnamed_thread.second == metal_perf_first_thread_id
+                   ? (uint64_t(1) << 63)
+                   : 0));
     }
-    std::map<std::string, uint32_t> metal_perf_places;
-    for (uint64_t metal_perf_pc : metal_perf_pcs) {
-      std::string metal_perf_place = "?";
-      Dl_info metal_perf_symbol;
-      if (dladdr(reinterpret_cast<void*>(metal_perf_pc), &metal_perf_symbol) &&
-          metal_perf_symbol.dli_sname) {
-        int metal_perf_status = -1;
-        char* metal_perf_demangled = abi::__cxa_demangle(
-            metal_perf_symbol.dli_sname, nullptr, nullptr, &metal_perf_status);
-        metal_perf_place = (metal_perf_status == 0 && metal_perf_demangled)
-                               ? metal_perf_demangled
-                               : metal_perf_symbol.dli_sname;
-        std::free(metal_perf_demangled);
-        const size_t metal_perf_paren = metal_perf_place.find('(');
-        if (metal_perf_paren != std::string::npos && metal_perf_paren) {
-          metal_perf_place.resize(metal_perf_paren);
-        }
-        if (metal_perf_place.size() > 90) {
-          metal_perf_place =
-              "..." + metal_perf_place.substr(metal_perf_place.size() - 87);
-        }
-      } else if (metal_perf_symbol.dli_fname) {
-        metal_perf_place = std::string("in ") + metal_perf_symbol.dli_fname;
-        const size_t metal_perf_slash = metal_perf_place.rfind('/');
-        if (metal_perf_slash != std::string::npos) {
-          metal_perf_place = "in " + metal_perf_place.substr(metal_perf_slash + 1);
-        }
-      }
-      ++metal_perf_places[metal_perf_place];
+    std::thread([metal_perf_targets]() {
+      pthread_setname_np("Unnamed thread sampler");
+      MetalPerfSampleUnnamedThreads(metal_perf_targets);
+      metal_perf_sampling.store(false);
+    }).detach();
+  } else {
+    for (const auto& metal_perf_unnamed_thread : metal_perf_unnamed) {
+      mach_port_deallocate(mach_task_self(), metal_perf_unnamed_thread.first);
     }
-    std::vector<std::pair<uint32_t, std::string>> metal_perf_sorted;
-    for (const auto& [metal_perf_place, metal_perf_n] : metal_perf_places) {
-      metal_perf_sorted.emplace_back(metal_perf_n, metal_perf_place);
-    }
-    std::sort(metal_perf_sorted.rbegin(), metal_perf_sorted.rend());
-    std::string metal_perf_where;
-    for (size_t i = 0; i < std::min<size_t>(metal_perf_sorted.size(), 10);
-         ++i) {
-      metal_perf_where += fmt::format("{} {} x{}", i ? ";" : "",
-                                      metal_perf_sorted[i].second,
-                                      metal_perf_sorted[i].first);
-    }
-    metal_perf_text += fmt::format(
-        " | unnamed thread #{:X}{} samples:{}", metal_perf_id & 0xFFFF,
-        metal_perf_id == metal_perf_first_thread_id
-            ? " (the app's first thread, its main thread)"
-                                                : "",
-        metal_perf_where);
-    mach_port_deallocate(mach_task_self(), metal_perf_port);
   }
 #else
   for (const auto& metal_perf_unnamed_thread : metal_perf_unnamed) {
