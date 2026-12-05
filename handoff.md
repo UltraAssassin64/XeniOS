@@ -4669,3 +4669,9 @@ fix. Compare against both upstreams (standing rule 10).
 The owner uploads logs as zip files. They are large (30 to 50 MB); search them
 with `grep -a` rather than reading them whole. Log line prefixes: `i>` info,
 `w>` warning, `G>` GPU debug, `A>` audio debug, `d>` kernel debug.
+
+### GTA IV 9760 log (2026-12-05, d057b07a0, uncooled)
+- M: worst of the slowdown 2-5 ms/frame faster than 9759 (event-driven multi-waits). Before the throttle ~35-37 ms (GPU 105-110% busy); at thermal 2 57-69 ms; recovering to 47-53 ms.
+- Main F8000008 still waits ~50% after the throttle; "woken by" covers only ~20-25% of it, spread over many workers (F8001014/18/1C, "others"), so main is a fork/join hub waiting on E-core workers.
+- Hotspot sampler thread 0%. An unnamed host thread (#A87A, priority 47) uses 19-43% of a core in game.
+- Next build: the "Metal thread CPU" perf line samples up to 2 unnamed threads using 10%+ of a core (32 PCs, 0.25 ms apart, symbolized; marks the app's main thread). iOS Settings toggle "Wake Waiting Threads at Once" (multi_wait_event_driven) for on/off comparison.

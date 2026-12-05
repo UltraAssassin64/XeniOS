@@ -81,7 +81,12 @@ using BYTE = uint8_t;
 #endif  // METAL_SHADER_CONVERTER_AVAILABLE
 
 #if XE_PLATFORM_APPLE
+#include <cxxabi.h>
+#include <dlfcn.h>
 #include <mach/mach.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <map>
 #include <unordered_map>
 #endif  // XE_PLATFORM_APPLE
 #if XE_PLATFORM_IOS
@@ -727,6 +732,7 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
   std::vector<std::pair<uint64_t, std::string>> metal_perf_threads;
   thread_act_array_t metal_perf_list = nullptr;
   mach_msg_type_number_t metal_perf_count = 0;
+  std::vector<std::pair<thread_act_t, uint64_t>> metal_perf_unnamed;
   if (task_threads(mach_task_self(), &metal_perf_list, &metal_perf_count) !=
       KERN_SUCCESS) {
     return " unavailable";
@@ -756,6 +762,18 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
                     std::min(metal_perf_ns, metal_perf_previous->second)
               : metal_perf_ns;
       metal_perf_total_ns += metal_perf_delta;
+      // Unnamed threads using a tenth of a core or more are sampled below
+      // (their port is kept until then).
+      if (!metal_perf_extended.pth_name[0] &&
+          metal_perf_list[metal_perf_index] !=
+              pthread_mach_thread_np(pthread_self()) &&
+          metal_perf_delta * 10 >= uint64_t(window_us) * 1000 &&
+          metal_perf_unnamed.size() < 2) {
+        metal_perf_unnamed.emplace_back(metal_perf_list[metal_perf_index],
+                                        metal_perf_identifier.thread_id);
+        mach_port_mod_refs(mach_task_self(), metal_perf_list[metal_perf_index],
+                           MACH_PORT_RIGHT_SEND, 1);
+      }
       if (metal_perf_delta) {
         metal_perf_extended.pth_name[sizeof(metal_perf_extended.pth_name) - 1] =
             '\0';
@@ -791,6 +809,88 @@ std::string MetalPerfThreadCpu(uint64_t window_us) {
                     metal_perf_threads[metal_perf_index].first * 100.0 /
                         metal_perf_window_ns);
   }
+  // Where the busy unnamed threads are: 32 samples of each one's program
+  // counter 0.25 ms apart (read while it is stopped, looked up after it
+  // resumes).
+#if defined(__aarch64__)
+  const mach_port_t metal_perf_main_port =
+      pthread_mach_thread_np(pthread_main_thread_np());
+  for (const auto& [metal_perf_port, metal_perf_id] : metal_perf_unnamed) {
+    std::vector<uint64_t> metal_perf_pcs;
+    for (int metal_perf_sample = 0; metal_perf_sample < 32;
+         ++metal_perf_sample) {
+      if (metal_perf_sample) {
+        usleep(250);
+      }
+      if (thread_suspend(metal_perf_port) != KERN_SUCCESS) {
+        break;
+      }
+      arm_thread_state64_t metal_perf_state;
+      mach_msg_type_number_t metal_perf_state_count = ARM_THREAD_STATE64_COUNT;
+      const bool metal_perf_got =
+          thread_get_state(metal_perf_port, ARM_THREAD_STATE64,
+                           reinterpret_cast<thread_state_t>(&metal_perf_state),
+                           &metal_perf_state_count) == KERN_SUCCESS;
+      thread_resume(metal_perf_port);
+      if (metal_perf_got) {
+        metal_perf_pcs.push_back(
+            uint64_t(arm_thread_state64_get_pc(metal_perf_state)));
+      }
+    }
+    std::map<std::string, uint32_t> metal_perf_places;
+    for (uint64_t metal_perf_pc : metal_perf_pcs) {
+      std::string metal_perf_place = "?";
+      Dl_info metal_perf_symbol;
+      if (dladdr(reinterpret_cast<void*>(metal_perf_pc), &metal_perf_symbol) &&
+          metal_perf_symbol.dli_sname) {
+        int metal_perf_status = -1;
+        char* metal_perf_demangled = abi::__cxa_demangle(
+            metal_perf_symbol.dli_sname, nullptr, nullptr, &metal_perf_status);
+        metal_perf_place = (metal_perf_status == 0 && metal_perf_demangled)
+                               ? metal_perf_demangled
+                               : metal_perf_symbol.dli_sname;
+        std::free(metal_perf_demangled);
+        const size_t metal_perf_paren = metal_perf_place.find('(');
+        if (metal_perf_paren != std::string::npos && metal_perf_paren) {
+          metal_perf_place.resize(metal_perf_paren);
+        }
+        if (metal_perf_place.size() > 90) {
+          metal_perf_place =
+              "..." + metal_perf_place.substr(metal_perf_place.size() - 87);
+        }
+      } else if (metal_perf_symbol.dli_fname) {
+        metal_perf_place = std::string("in ") + metal_perf_symbol.dli_fname;
+        const size_t metal_perf_slash = metal_perf_place.rfind('/');
+        if (metal_perf_slash != std::string::npos) {
+          metal_perf_place = "in " + metal_perf_place.substr(metal_perf_slash + 1);
+        }
+      }
+      ++metal_perf_places[metal_perf_place];
+    }
+    std::vector<std::pair<uint32_t, std::string>> metal_perf_sorted;
+    for (const auto& [metal_perf_place, metal_perf_n] : metal_perf_places) {
+      metal_perf_sorted.emplace_back(metal_perf_n, metal_perf_place);
+    }
+    std::sort(metal_perf_sorted.rbegin(), metal_perf_sorted.rend());
+    std::string metal_perf_where;
+    for (size_t i = 0; i < std::min<size_t>(metal_perf_sorted.size(), 10);
+         ++i) {
+      metal_perf_where += fmt::format("{} {} x{}", i ? ";" : "",
+                                      metal_perf_sorted[i].second,
+                                      metal_perf_sorted[i].first);
+    }
+    metal_perf_text += fmt::format(
+        " | unnamed thread #{:X}{} samples:{}", metal_perf_id & 0xFFFF,
+        metal_perf_port == metal_perf_main_port ? " (the app's main thread)"
+                                                : "",
+        metal_perf_where);
+    mach_port_deallocate(mach_task_self(), metal_perf_port);
+  }
+#else
+  for (const auto& metal_perf_unnamed_thread : metal_perf_unnamed) {
+    mach_port_deallocate(mach_task_self(), metal_perf_unnamed_thread.first);
+  }
+#endif  // __aarch64__
 #else
   metal_perf_text = " unavailable";
 #endif  // XE_PLATFORM_APPLE
