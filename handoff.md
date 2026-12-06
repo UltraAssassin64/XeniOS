@@ -4831,6 +4831,27 @@ waits ended by objects nobody marked are logged as "an unmarked <type>".
 - Console screens' messages sit right of the button legend instead of
   replacing it.
 
+## Arkham Asylum repeating audio with the dedicated XMA thread (9791 logs, 2026-12-06)
+
+Owner: Arkham Asylum's audio repeats the same bit of sound until a new sound
+starts; Arkham City fine. The 12-01 Asylum log (build 9707, audio fine) had
+use_dedicated_xma_thread = false; 9791 has it on in the global config. Asylum
+(Wwise) drives XMA through the kernel calls (XMAInitializeContext,
+XMASet*Valid, XMASetOutputBufferReadOffset...), which store the whole context;
+Arkham City only imports XMACreateContext/XMAReleaseContext.
+Cause: a dedicated-thread kick waited on a per-context auto-reset event with a
+1 ms poll whose fallback (`!is_enabled() && Block(true)`) could return in the
+gap between Work() unlocking and SignalWorkDone(); the event then stayed set,
+so the next kick returned before its decode, and every later kick too (each
+completion set the event for the next). The game's kernel calls then stored
+contexts read before the decode finished, putting the input read offset and
+write offset back: the same audio decoded again and again.
+Fix: kicks take a number (XmaContext::NoteKick), Work() records the newest
+number it took under lock_ (TakeKick), and WaitForWorkDone(kick) returns only
+once it owns lock_ and the kick was taken (or a disable/release took it); the
+event is just a wake-up. Kernel XMA setters hold the context's lock_
+(XmaDecoder::LockContextData) around their read-modify-store.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

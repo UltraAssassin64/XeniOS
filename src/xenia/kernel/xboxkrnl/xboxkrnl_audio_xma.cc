@@ -8,6 +8,7 @@
  */
 
 #include <atomic>
+#include <mutex>
 #include <string>
 
 #include "third_party/fmt/include/fmt/format.h"
@@ -147,6 +148,18 @@ dword_result_t XMAReleaseContext_entry(lpvoid_t context_ptr) {
 DECLARE_XBOXKRNL_EXPORT2(XMAReleaseContext, kAudio, kImplemented,
                          kHighFrequency);
 
+// Kernel calls that change a context store the whole context they read. With
+// use_dedicated_xma_thread the decoder may be working on it from another
+// thread meanwhile, and the store would put its progress (read offset, write
+// offset) back, so the same audio would be decoded again: hold the context.
+static std::unique_lock<xe_mutex> LockXmaContextData(uint32_t context_ptr) {
+  return kernel_state()
+      ->emulator()
+      ->audio_system()
+      ->xma_decoder()
+      ->LockContextData(context_ptr);
+}
+
 void StoreXmaContextIndexedRegister(KernelState* kernel_state,
                                     uint32_t base_reg, uint32_t context_ptr) {
   uint32_t context_physical_address =
@@ -232,6 +245,7 @@ dword_result_t XMAInitializeContext_entry(
   // the read offset, which comes from the init struct.
   StoreXmaContextIndexedRegister(kernel_state(), 0x1A80, context_ptr);
 
+  auto context_lock = LockXmaContextData(context_ptr.guest_address());
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
 
   XMA_CONTEXT_DATA context(context_ptr);
@@ -274,6 +288,7 @@ DECLARE_XBOXKRNL_EXPORT2(XMAInitializeContext, kAudio, kImplemented,
 
 dword_result_t XMASetLoopData_entry(lpvoid_t context_ptr,
                                     pointer_t<XMA_LOOP_DATA> loop_data) {
+  auto context_lock = LockXmaContextData(context_ptr.guest_address());
   XMA_CONTEXT_DATA context(context_ptr);
 
   context.loop_start = loop_data->loop_start;
@@ -297,6 +312,7 @@ DECLARE_XBOXKRNL_EXPORT2(XMAGetInputBufferReadOffset, kAudio, kImplemented,
 
 dword_result_t XMASetInputBufferReadOffset_entry(lpvoid_t context_ptr,
                                                  dword_t value) {
+  auto context_lock = LockXmaContextData(context_ptr.guest_address());
   XMA_CONTEXT_DATA context(context_ptr);
   context.input_buffer_read_offset = value;
   context.Store(context_ptr);
@@ -318,6 +334,7 @@ dword_result_t XMASetInputBuffer0_entry(lpvoid_t context_ptr, lpvoid_t buffer,
     return X_E_FALSE;
   }
 
+  auto context_lock = LockXmaContextData(context_ptr.guest_address());
   XMA_CONTEXT_DATA context(context_ptr);
 
   context.input_buffer_0_ptr = buffer_physical_address;
@@ -338,9 +355,11 @@ DECLARE_XBOXKRNL_EXPORT2(XMAIsInputBuffer0Valid, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMASetInputBuffer0Valid_entry(lpvoid_t context_ptr) {
+  auto context_lock = LockXmaContextData(context_ptr.guest_address());
   XMA_CONTEXT_DATA context(context_ptr);
   context.input_buffer_0_valid = 1;
   context.Store(context_ptr);
+  context_lock.unlock();
 
   // Wake up the worker thread so it can process the new input data. Without
   // the dedicated thread, kicks decode on the kicking thread, and the worker
@@ -367,6 +386,7 @@ dword_result_t XMASetInputBuffer1_entry(lpvoid_t context_ptr, lpvoid_t buffer,
     return X_E_FALSE;
   }
 
+  auto context_lock = LockXmaContextData(context_ptr.guest_address());
   XMA_CONTEXT_DATA context(context_ptr);
 
   context.input_buffer_1_ptr = buffer_physical_address;
@@ -387,9 +407,11 @@ DECLARE_XBOXKRNL_EXPORT2(XMAIsInputBuffer1Valid, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMASetInputBuffer1Valid_entry(lpvoid_t context_ptr) {
+  auto context_lock = LockXmaContextData(context_ptr.guest_address());
   XMA_CONTEXT_DATA context(context_ptr);
   context.input_buffer_1_valid = 1;
   context.Store(context_ptr);
+  context_lock.unlock();
 
   // Wake up the worker thread so it can process the new input data. Without
   // the dedicated thread, kicks decode on the kicking thread, and the worker
@@ -412,6 +434,7 @@ DECLARE_XBOXKRNL_EXPORT2(XMAIsOutputBufferValid, kAudio, kImplemented,
                          kHighFrequency);
 
 dword_result_t XMASetOutputBufferValid_entry(lpvoid_t context_ptr) {
+  auto context_lock = LockXmaContextData(context_ptr.guest_address());
   XMA_CONTEXT_DATA context(context_ptr);
   context.output_buffer_valid = 1;
   context.Store(context_ptr);
@@ -430,6 +453,7 @@ DECLARE_XBOXKRNL_EXPORT2(XMAGetOutputBufferReadOffset, kAudio, kImplemented,
 
 dword_result_t XMASetOutputBufferReadOffset_entry(lpvoid_t context_ptr,
                                                   dword_t value) {
+  auto context_lock = LockXmaContextData(context_ptr.guest_address());
   XMA_CONTEXT_DATA context(context_ptr);
   context.output_buffer_read_offset = value;
   context.Store(context_ptr);

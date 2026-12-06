@@ -70,7 +70,7 @@ bool XmaContextFake::Work() {
   }
 
   std::lock_guard<xe_mutex> lock(lock_);
-  set_is_enabled(false);
+  TakeKick();
 
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   XMA_CONTEXT_DATA data(context_ptr);
