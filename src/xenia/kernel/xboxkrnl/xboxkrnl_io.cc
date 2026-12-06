@@ -42,6 +42,28 @@ struct CreateOptions {
 };
 
 namespace {
+// For the file operation ring logged when a game is stopped (LogGuestFileOps).
+void NoteFileOp(const char* op, uint32_t handle, const object_ref<XFile>& file,
+                const uint64_t* offset, uint32_t length, X_STATUS status,
+                const X_IO_STATUS_BLOCK* io_status_block, uint32_t event,
+                uint32_t apc_routine, uint32_t apc_context) {
+  shim::GuestFileOp file_op;
+  file_op.op = op;
+  file_op.handle = handle;
+  if (file) {
+    file_op.path = file->path();
+    file_op.synchronous = file->is_synchronous() ? 1 : 0;
+  }
+  file_op.offset = offset ? *offset : ~uint64_t(0);
+  file_op.length = length;
+  file_op.status = uint32_t(status);
+  file_op.bytes = io_status_block ? uint32_t(io_status_block->information) : 0;
+  file_op.event = event;
+  file_op.apc_routine = apc_routine;
+  file_op.apc_context = apc_context;
+  shim::NoteGuestFileOp(std::move(file_op));
+}
+
 // Opens, reads and writes off the game disc (saves, the cache partition,
 // title storage), for the log: when a game calls a save corrupted, which file
 // it opened and what it read. The first 96 of each kind in a session.
@@ -157,6 +179,20 @@ dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
   }
 
   *handle_out = handle;
+
+  {
+    shim::GuestFileOp file_op;
+    file_op.op = "open";
+    file_op.handle = handle;
+    file_op.path = target_path;
+    file_op.status = uint32_t(result);
+    file_op.bytes = uint32_t(file_action);
+    file_op.length = uint32_t(create_options);
+    if (file) {
+      file_op.synchronous = file->is_synchronous() ? 1 : 0;
+    }
+    shim::NoteGuestFileOp(std::move(file_op));
+  }
 
   return result;
 }
@@ -277,6 +313,15 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
     ev->Set(0, false);
   }
 
+  {
+    const uint64_t read_offset_value =
+        byte_offset_ptr ? uint64_t(*byte_offset_ptr) : ~uint64_t(0);
+    NoteFileOp("read", file_handle, file, &read_offset_value, buffer_length,
+               result, static_cast<X_IO_STATUS_BLOCK*>(io_status_block),
+               event_handle, apc_routine_ptr.guest_address(),
+               apc_context.guest_address());
+  }
+
   return result;
 }
 DECLARE_XBOXKRNL_EXPORT2(NtReadFile, kFileSystem, kImplemented, kHighFrequency);
@@ -378,6 +423,15 @@ dword_result_t NtReadFileScatter_entry(
     ev->Set(0, false);
   }
 
+  {
+    const uint64_t read_offset_value =
+        byte_offset_ptr ? uint64_t(*byte_offset_ptr) : ~uint64_t(0);
+    NoteFileOp("read scatter", file_handle, file, &read_offset_value, length,
+               result, static_cast<X_IO_STATUS_BLOCK*>(io_status_block),
+               event_handle, apc_routine_ptr.guest_address(),
+               apc_context.guest_address());
+  }
+
   return result;
 }
 DECLARE_XBOXKRNL_EXPORT1(NtReadFileScatter, kFileSystem, kImplemented);
@@ -470,6 +524,15 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
     ev->Set(0, false);
   }
 
+  {
+    const uint64_t write_offset_value =
+        byte_offset_ptr ? uint64_t(*byte_offset_ptr) : ~uint64_t(0);
+    NoteFileOp("write", file_handle, file, &write_offset_value, buffer_length,
+               result, static_cast<X_IO_STATUS_BLOCK*>(io_status_block),
+               event_handle, uint32_t(apc_routine),
+               apc_context.guest_address());
+  }
+
   return result;
 }
 DECLARE_XBOXKRNL_EXPORT1(NtWriteFile, kFileSystem, kImplemented);
@@ -504,6 +567,16 @@ dword_result_t NtSetIoCompletion_entry(dword_t handle, dword_t key_context,
   notification.status = completion_status;
 
   port->QueueNotification(notification);
+  {
+    shim::GuestFileOp file_op;
+    file_op.op = "port post";
+    file_op.handle = handle;
+    file_op.status = completion_status;
+    file_op.bytes = num_bytes;
+    file_op.event = key_context;
+    file_op.apc_context = apc_context;
+    shim::NoteGuestFileOp(std::move(file_op));
+  }
   return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT2(NtSetIoCompletion, kFileSystem, kImplemented,
@@ -540,6 +613,15 @@ dword_result_t NtRemoveIoCompletion_entry(
       io_status_block->status = notification.status;
       io_status_block->information = notification.num_bytes;
     }
+    // Only packets taken: a polling loop's timeouts would flood the ring.
+    shim::GuestFileOp file_op;
+    file_op.op = "port take";
+    file_op.handle = handle;
+    file_op.status = notification.status;
+    file_op.bytes = notification.num_bytes;
+    file_op.event = notification.key_context;
+    file_op.apc_context = notification.apc_context;
+    shim::NoteGuestFileOp(std::move(file_op));
   } else {
     status = X_STATUS_TIMEOUT;
   }

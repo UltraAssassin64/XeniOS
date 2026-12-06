@@ -592,8 +592,28 @@ void StartGuestValueWatch();
 // Whether guest memory [address, address + size) is committed and readable.
 // The caller holds the global critical region.
 bool KernelCallReadable(uint32_t address, uint32_t size);
+// The last 128 guest file operations (opens, reads, writes, completion port
+// links and waits), kept in a ring and logged by LogGuestFileOps: a loader
+// that waits forever for a read shows the read it last issued and how that
+// read completed. |op| must be a string literal.
+struct GuestFileOp {
+  const char* op = nullptr;
+  uint32_t handle = 0;
+  std::string path;
+  uint64_t offset = 0;
+  uint32_t length = 0;
+  uint32_t status = 0;
+  uint32_t bytes = 0;
+  uint32_t event = 0;
+  uint32_t apc_routine = 0;
+  uint32_t apc_context = 0;
+  // 1 synchronous handle, 0 asynchronous, -1 not a file operation.
+  int synchronous = -1;
+};
+void NoteGuestFileOp(GuestFileOp op);
+void LogGuestFileOps();
 // Guest return addresses up the stack from the frame at |kernel_call_frame|
-// (a guest r1), 12 at most, each with a leading space.
+// (a guest r1), 24 at most, each with a leading space.
 std::string LogKernelCallStack(uint32_t kernel_call_frame);
 // Logs the guest code around the caller and each return address up the stack
 // (each address once per run), for disassembling what a stuck loop waits on.
