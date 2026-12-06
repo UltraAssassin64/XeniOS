@@ -269,11 +269,6 @@ struct BuiltInTitleSetting {
   const char* value;  // A TOML value.
 };
 constexpr BuiltInTitleSetting kBuiltInTitleSettings[] = {
-    // Real Occlusion Queries (owner, 2026-12-06): Batman: Arkham Asylum,
-    // Batman: Arkham City, Assassin's Creed Revelations.
-    {0x5343080B, "occlusion_query_enable", "true"},
-    {0x57520802, "occlusion_query_enable", "true"},
-    {0x55530879, "occlusion_query_enable", "true"},
     // Batman: Arkham Asylum's music broke between builds 9707 and 9791 (the
     // music stream's XMA output is never drained). Until the change behind
     // it is found, the title runs with each change made in that span that

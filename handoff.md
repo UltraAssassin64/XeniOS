@@ -4874,8 +4874,7 @@ a64_stack_skip_mmio_check. Not switchable: the interrupt clock in 100 ns
 units, TLS slot layout, the user APC address fix, suspend counts, RW lock
 writer wake, absolute KeDelayExecutionThread. If the music works, turn them
 back on in Asylum's settings (halves) to find the one at fault.
-Also built in: occlusion_query_enable on for 5343080B, 57520802 and 55530879
-(AC Revelations), as the owner asked.
+Real Occlusion Queries by default for the Arkham games and ACR are PR 27's.
 
 ## Owed from the original request
 
