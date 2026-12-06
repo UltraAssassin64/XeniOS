@@ -4796,11 +4796,16 @@ waits ended by objects nobody marked are logged as "an unmarked <type>".
 ## Boot animation (owner's request, 2026-12-05)
 
 - M's videos: assets/boot/boot_light.mp4 (1080p60, 7.1 s, with audio);
-  boot_dark.mp4 to come (until then dark falls back to light). Bundled in
+  boot_dark.mp4 (2640x1440p60, 10 s); a missing one falls back to the
+  other. Bundled in
   ui_boot/ by the postbuild and CI. `boot_video_ios.{h,mm}` plays one full
   screen once per launch (fit, on black, fades out), muted with `mute`;
   tap or controller A/B/Start skips; controller navigation waits until the
   skip button is let go. Cvar `ios_boot_animation` (default on).
+- Landscape while it plays (2026-12-06): `supportedInterfaceOrientations`
+  returns landscape while `boot_video_active_`; it rotates to the side the
+  device is held on (landscape right when upright or flat), and when the
+  video ends it goes back to how the device is held.
 - Commit 0a3b32d97 on branch boot-animation-without-ui (the base branch plus
   only the boot animation, bundled videos, Settings > UI > Boot Animation).
   The UI branch has it cherry-picked plus its own commit: ui folders
