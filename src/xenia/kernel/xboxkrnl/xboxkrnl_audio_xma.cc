@@ -12,6 +12,7 @@
 #include <string>
 
 #include "third_party/fmt/include/fmt/format.h"
+#include "xenia/base/cvar.h"
 #include "xenia/apu/audio_system.h"
 #include "xenia/apu/xma_decoder.h"
 #include "xenia/base/byte_order.h"
@@ -24,6 +25,12 @@
 #include "xenia/xbox.h"
 
 DECLARE_bool(use_dedicated_xma_thread);
+
+DEFINE_bool(xma_store_work_buffer, true,
+            "XMAInitializeContext stores the context's work buffer address, and "
+            "XMABlockWhileInUse waits while the decoder is working on the "
+            "context. Off: neither, as before the threading port.",
+            "APU");
 
 namespace xe {
 namespace kernel {
@@ -261,7 +268,7 @@ dword_result_t XMAInitializeContext_entry(
   context.output_buffer_block_count = context_init->output_buffer_block_count;
 
   uint32_t work_buffer_guest_ptr = context_init->work_buffer;
-  if (work_buffer_guest_ptr) {
+  if (work_buffer_guest_ptr && cvars::xma_store_work_buffer) {
     uint32_t work_buffer_physical_address =
         kernel_memory()->GetPhysicalAddress(work_buffer_guest_ptr);
     if (work_buffer_physical_address != UINT32_MAX) {
@@ -501,6 +508,11 @@ DECLARE_XBOXKRNL_EXPORT2(XMADisableContext, kAudio, kImplemented,
 // Waits only while the decoder is working on the context: a disabled context
 // whose input buffers are still valid returns at once.
 dword_result_t XMABlockWhileInUse_entry(lpvoid_t context_ptr) {
+  if (!cvars::xma_store_work_buffer) {
+    // As before the threading port: with no work buffer stored, the old
+    // wait loop always ended at once.
+    return 0;
+  }
   kernel_state()->emulator()->audio_system()->xma_decoder()->BlockOnContext(
       context_ptr, false);
   return 0;

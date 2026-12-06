@@ -11,8 +11,15 @@
 
 #include <algorithm>
 
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/kernel/xthread.h"
+
+DEFINE_bool(timer_past_due_fires_now, true,
+            "A timer set to an absolute time that has already passed fires at "
+            "once. Off: the past time is handed to the timer queue as is, as "
+            "before the threading port.",
+            "Kernel");
 
 namespace xe {
 namespace kernel {
@@ -59,8 +66,9 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
   } else {
     // A due time that has passed (0 means "now") fires at once.
     auto due = XSystemClock::from_file_time(due_time);
-    due_tp =
-        date::clock_cast<WinSystemClock>(std::max(due, XSystemClock::now()));
+    due_tp = date::clock_cast<WinSystemClock>(
+        cvars::timer_past_due_fires_now ? std::max(due, XSystemClock::now())
+                                        : due);
   }
 
   // Stash routine for callback.

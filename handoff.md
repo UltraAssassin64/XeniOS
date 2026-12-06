@@ -4852,6 +4852,31 @@ once it owns lock_ and the kick was taken (or a disable/release took it); the
 event is just a wake-up. Kernel XMA setters hold the context's lock_
 (XmaDecoder::LockContextData) around their read-modify-store.
 
+## Arkham Asylum music, second pass (9791/9793 logs, 2026-12-06)
+
+PR 26's XMA kick fix (build 9793) did not help: the music is broken with
+use_dedicated_xma_thread on and off (logs 16-25-51, 16-30-56). The XMA census
+shows the music stream contexts 48/49 (16-block outputs) stalled right after
+their first fill in every new run (read B5BF/BA48 in both runs, output full,
+w0 r0): the game never drains their output. In the 12-01 log (9707, music
+fine) they had moved well into buffer 1 (read 12192/166D5). XMA code is the
+same, so the change is elsewhere in what landed between 9707 and 9791.
+This build switches each of those that can be switched to its 9707 behaviour
+for Asylum only, as built-in per-title settings (config.cc
+kBuiltInTitleSettings, applied before the title's own config, which wins):
+new cvars alertable_wait_signalled_first, event_return_previous_state,
+timer_past_due_fires_now, apple_spinlock_backoff, xma_store_work_buffer
+(c33ca656), plus the existing accurate_base_priority,
+apu_worker_interactive_qos, game_main_threads_high_priority,
+multi_wait_event_driven, sleep_zero_backoff_alertable,
+sleep_zero_backoff_from_return, a64_loop_header_fpcr, a64_mmio_call_in_tail,
+a64_stack_skip_mmio_check. Not switchable: the interrupt clock in 100 ns
+units, TLS slot layout, the user APC address fix, suspend counts, RW lock
+writer wake, absolute KeDelayExecutionThread. If the music works, turn them
+back on in Asylum's settings (halves) to find the one at fault.
+Also built in: occlusion_query_enable on for 5343080B, 57520802 and 55530879
+(AC Revelations), as the owner asked.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.
