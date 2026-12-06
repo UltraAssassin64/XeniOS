@@ -1790,6 +1790,9 @@ bool EmulatorAppIOS::RequestGameStop(const char* reason) {
   // the thread a hang or loop was waiting on.
   XELOGW("iOS: guest threads at {}:", reason ? reason : "game stop");
   xe::kernel::shim::LogKernelCallThreads();
+  // And the file operations that led up to it: a loader waiting for data
+  // shows the last read it issued and how that read completed.
+  xe::kernel::shim::LogGuestFileOps();
   const X_STATUS terminate_status = emulator_->TerminateTitle();
   if (XFAILED(terminate_status)) {
     game_stop_requested_.store(false, std::memory_order_release);

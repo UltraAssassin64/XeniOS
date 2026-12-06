@@ -107,7 +107,7 @@ std::string LogKernelCallStack(uint32_t kernel_call_frame) {
   if (!kernel_call_global.try_lock()) {
     return " (memory busy)";
   }
-  for (uint32_t kernel_call_depth = 0; kernel_call_depth < 12;
+  for (uint32_t kernel_call_depth = 0; kernel_call_depth < 24;
        ++kernel_call_depth) {
     if (!kernel_call_frame || kernel_call_frame >= 0xF0000000u) {
       break;
@@ -134,6 +134,10 @@ std::string LogKernelCallStack(uint32_t kernel_call_frame) {
   return kernel_call_stack;
 }
 
+void LogGuestCalleeCode(uint32_t callee);
+void LogGuestThreadRegisters(XThread* thread,
+                             const cpu::ppc::PPCContext* context);
+
 void LogKernelCallStackCode(uint32_t kernel_call_lr,
                             uint32_t kernel_call_frame) {
   Memory* kernel_call_memory = kernel_memory();
@@ -144,7 +148,7 @@ void LogKernelCallStackCode(uint32_t kernel_call_lr,
   // The caller, then each return address up the stack (as
   // LogKernelCallStack walks it).
   std::vector<uint32_t> kernel_call_returns = {kernel_call_lr};
-  for (uint32_t kernel_call_depth = 0; kernel_call_depth < 12;
+  for (uint32_t kernel_call_depth = 0; kernel_call_depth < 24;
        ++kernel_call_depth) {
     if (!kernel_call_frame || kernel_call_frame >= 0xF0000000u ||
         !KernelCallReadable(kernel_call_frame, 4)) {
@@ -185,8 +189,123 @@ void LogKernelCallStackCode(uint32_t kernel_call_lr,
              kernel_call_return, kernel_call_code + kernel_call_line * 4,
              kernel_call_words);
     }
+    // The functions this code calls (bl), from their entry, once each: what
+    // a wait loop polls is usually in a callee, not at the return address.
+    for (uint32_t kernel_call_word = 0; kernel_call_word < 136;
+         ++kernel_call_word) {
+      const uint32_t kernel_call_at = kernel_call_code + kernel_call_word * 4;
+      const uint32_t kernel_call_insn = xe::load_and_swap<uint32_t>(
+          kernel_call_memory->TranslateVirtual(kernel_call_at));
+      // bl: primary opcode 18, AA 0, LK 1.
+      if ((kernel_call_insn & 0xFC000003u) != 0x48000001u) {
+        continue;
+      }
+      uint32_t kernel_call_offset = kernel_call_insn & 0x03FFFFFCu;
+      if (kernel_call_offset & 0x02000000u) {
+        kernel_call_offset |= 0xFC000000u;
+      }
+      const uint32_t kernel_call_callee = kernel_call_at + kernel_call_offset;
+      LogGuestCalleeCode(kernel_call_callee);
+    }
   }
   kernel_call_global.unlock();
+}
+
+void LogGuestThreadRegisters(XThread* thread,
+                             const cpu::ppc::PPCContext* context) {
+  std::string regs_text;
+  for (uint32_t reg = 0; reg < 32; ++reg) {
+    fmt::format_to(std::back_inserter(regs_text), " r{}={:08X}", reg,
+                   uint32_t(context->r[reg]));
+  }
+  XELOGW("Guest thread {:08X} registers: ctr={:08X} lr={:08X}{}",
+         thread->handle(), uint32_t(context->ctr), uint32_t(context->lr),
+         regs_text);
+  auto& regs_global = xe::global_critical_region::mutex();
+  if (!regs_global.try_lock()) {
+    XELOGW("Guest thread {:08X} memory: busy", thread->handle());
+    return;
+  }
+  Memory* regs_memory = kernel_memory();
+  if (KernelCallReadable(thread->guest_object(), sizeof(X_KTHREAD))) {
+    auto* regs_kthread = thread->guest_object<X_KTHREAD>();
+    // The user-mode list is the second; empty when it links to itself.
+    const uint32_t regs_user_list =
+        regs_memory->HostToGuestVirtual(&regs_kthread->apc_lists[1]);
+    const uint32_t regs_user_flink = regs_kthread->apc_lists[1].flink_ptr;
+    XELOGW(
+        "Guest thread {:08X} APCs: user APC pending {}, user list {}, "
+        "alertable {}, wait reason {}",
+        thread->handle(), uint32_t(regs_kthread->user_apc_pending),
+        regs_user_flink && regs_user_flink != regs_user_list ? "not empty"
+                                                             : "empty",
+        uint32_t(regs_kthread->alertable), uint32_t(regs_kthread->wait_reason));
+  }
+  // Kernel objects named by r3 to r6 (a wait's handle is in r3), with who
+  // last signalled an event.
+  for (uint32_t reg = 3; reg <= 6; ++reg) {
+    const uint32_t regs_handle = uint32_t(context->r[reg]);
+    if (regs_handle < 0xF8000000u || regs_handle >= 0xFFFFFFFEu) {
+      continue;
+    }
+    auto regs_object = kernel_state()->object_table()->LookupObject<XObject>(
+        regs_handle, true);
+    if (!regs_object) {
+      continue;
+    }
+    XELOGW(
+        "Guest thread {:08X} r{} handle {:08X}: object type {} name \"{}\"{}",
+        thread->handle(), reg, regs_handle, uint32_t(regs_object->type()),
+        regs_object->name(),
+        regs_object->type() == XObject::Type::Event
+            ? ", " +
+                  static_cast<XEvent*>(regs_object.get())->DescribeLastSignal()
+            : std::string());
+  }
+  // 32 bytes at each distinct register value that is readable guest memory
+  // outside the stack's code-free low range, at most 24 per thread.
+  std::unordered_set<uint32_t> regs_seen;
+  for (uint32_t reg = 2; reg < 32 && regs_seen.size() < 24; ++reg) {
+    const uint32_t regs_value = uint32_t(context->r[reg]) & ~3u;
+    if (regs_value < 0x40000000u || regs_value >= 0xF0000000u ||
+        !regs_seen.insert(regs_value).second ||
+        !KernelCallReadable(regs_value, 32)) {
+      continue;
+    }
+    std::string regs_words;
+    for (uint32_t word = 0; word < 8; ++word) {
+      regs_words += fmt::format(
+          " {:08X}", xe::load_and_swap<uint32_t>(
+                         regs_memory->TranslateVirtual(regs_value + word * 4)));
+    }
+    XELOGW("Guest thread {:08X} r{} -> {:08X}:{}", thread->handle(), reg,
+           regs_value, regs_words);
+  }
+  regs_global.unlock();
+}
+
+void LogGuestCalleeCode(uint32_t callee) {
+  // Called with the global critical region held. 96 words from the entry,
+  // each callee once per run, at most 256 per run.
+  static std::unordered_set<uint32_t> callee_logged;
+  if (callee < 0x80000000u || callee >= 0xF0000000u ||
+      callee_logged.size() >= 256 || !callee_logged.insert(callee).second ||
+      !KernelCallReadable(callee, 0x180)) {
+    return;
+  }
+  Memory* callee_memory = kernel_memory();
+  for (uint32_t callee_line = 0; callee_line < 96; callee_line += 8) {
+    std::string callee_words;
+    for (uint32_t callee_word = callee_line; callee_word < callee_line + 8;
+         ++callee_word) {
+      callee_words += fmt::format(
+          " {:08X}",
+          xe::load_and_swap<uint32_t>(
+              callee_memory->TranslateVirtual(callee + callee_word * 4)));
+    }
+    XELOGW("Guest callee code for {:08X} at {:08X}:{}", callee,
+           callee + callee_line * 4, callee_words);
+  }
 }
 
 namespace {
@@ -445,6 +564,12 @@ void LogKernelCallThreads() {
         kernel_call_context
             ? LogKernelCallStack(uint32_t(kernel_call_context->r[1]))
             : std::string());
+    // Its registers as of its last kernel call (all a thread blocked in the
+    // kernel has), the words each pointer register points at, and whether it
+    // has user APCs queued: what a loop polls and what it waits to be told.
+    if (kernel_call_context) {
+      LogGuestThreadRegisters(kernel_call_xthread.get(), kernel_call_context);
+    }
     // The code of its call stack too (a thread running guest code may be the
     // one others wait for: Spider-Man: Web of Shadows' loading-screen job).
     if (kernel_call_context) {
@@ -659,6 +784,51 @@ const char* GuestFileActionName(uint32_t file_action) {
   }
 }
 }  // namespace
+
+namespace {
+struct GuestFileOpEntry {
+  GuestFileOp op;
+  uint64_t ms = 0;
+  uint32_t thread = 0;
+};
+std::mutex guest_file_ops_mutex;
+GuestFileOpEntry guest_file_ops[128];
+uint64_t guest_file_ops_count = 0;
+}  // namespace
+
+void NoteGuestFileOp(GuestFileOp op) {
+  const uint64_t op_ms = Clock::QueryHostUptimeMillis();
+  XThread* op_thread = XThread::GetCurrentThread();
+  const uint32_t op_thread_handle = op_thread ? op_thread->handle() : 0;
+  std::lock_guard<std::mutex> op_lock(guest_file_ops_mutex);
+  GuestFileOpEntry& op_entry = guest_file_ops[guest_file_ops_count % 128];
+  op_entry.op = std::move(op);
+  op_entry.ms = op_ms;
+  op_entry.thread = op_thread_handle;
+  ++guest_file_ops_count;
+}
+
+void LogGuestFileOps() {
+  const uint64_t ops_now = Clock::QueryHostUptimeMillis();
+  std::lock_guard<std::mutex> ops_lock(guest_file_ops_mutex);
+  const uint64_t ops_first =
+      guest_file_ops_count > 128 ? guest_file_ops_count - 128 : 0;
+  XELOGW("Guest file operations: {} in all, the last {} (oldest first):",
+         guest_file_ops_count, guest_file_ops_count - ops_first);
+  for (uint64_t i = ops_first; i < guest_file_ops_count; ++i) {
+    const GuestFileOpEntry& e = guest_file_ops[i % 128];
+    XELOGW(
+        "Guest file op {} ms ago, thread {:08X}: {} handle {:08X} \"{}\" "
+        "offset {:X} length {:X}: status {:08X}, {:X} bytes; event {:08X} "
+        "APC {:08X} context {:08X}; {}",
+        ops_now - e.ms, e.thread, e.op.op ? e.op.op : "?", e.op.handle,
+        e.op.path, e.op.offset, e.op.length, e.op.status, e.op.bytes,
+        e.op.event, e.op.apc_routine, e.op.apc_context,
+        e.op.synchronous < 0 ? "-"
+                             : (e.op.synchronous ? "synchronous handle"
+                                                 : "asynchronous handle"));
+  }
+}
 
 void NoteGuestFileIo(const std::string& device, const std::string& path,
                      uint64_t offset, uint32_t bytes, uint64_t us,

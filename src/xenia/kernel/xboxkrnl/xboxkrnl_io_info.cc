@@ -292,6 +292,17 @@ dword_result_t NtSetInformationFile_entry(
       } else {
         file->RegisterIOCompletionPort(key, port);
       }
+      {
+        shim::GuestFileOp file_op;
+        file_op.op = "port link";
+        file_op.handle = file_handle;
+        file_op.path = file->path();
+        file_op.synchronous = file->is_synchronous() ? 1 : 0;
+        file_op.status = uint32_t(result);
+        file_op.event = key;
+        file_op.length = handle;
+        shim::NoteGuestFileOp(std::move(file_op));
+      }
       break;
     }
     default:
