@@ -403,6 +403,8 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name,
   }
 
   auto package_path = ResolvePackagePath(xuid, data);
+  XELOGI("ContentManager::CreateContent: {}: as {:016X} (data {:016X}), {}",
+         root_name, xuid, data.xuid.get(), xe::path_to_utf8(package_path));
   if (std::filesystem::exists(package_path)) {
     // Exists, must not!
     return X_ERROR_ALREADY_EXISTS;
@@ -434,6 +436,26 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name,
   }
 
   auto package_path = ResolvePackagePath(xuid, data, disc_number);
+  XELOGI("ContentManager::OpenContent: {}: as {:016X} (data {:016X}), {}{}",
+         root_name, xuid, data.xuid.get(), xe::path_to_utf8(package_path),
+         std::filesystem::exists(package_path) ? "" : " (missing)");
+  if (std::filesystem::exists(package_path)) {
+    // Log what the title will read: a save a game calls corrupted.
+    std::error_code ec;
+    uint32_t listed = 0;
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(package_path, ec)) {
+      if (++listed > 16) {
+        break;
+      }
+      std::error_code size_ec;
+      const uint64_t size =
+          entry.is_regular_file(size_ec) ? entry.file_size(size_ec) : 0;
+      XELOGI("ContentManager::OpenContent:   {} ({} bytes)",
+             xe::path_to_utf8(entry.path().lexically_relative(package_path)),
+             size);
+    }
+  }
   if (!std::filesystem::exists(package_path)) {
     // Does not exist, must be created.
     return X_ERROR_FILE_NOT_FOUND;
