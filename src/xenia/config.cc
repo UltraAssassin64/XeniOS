@@ -51,6 +51,83 @@ std::filesystem::path GetGameConfigPath(const std::string& title_id) {
   return config_folder / "config" / (title_id + game_config_suffix);
 }
 
+namespace {
+// Settings a game needs on that the global defaults leave off, written into
+// the game's own config the first time it is launched or its settings are
+// opened. Each is written once (recorded under [XeniOS_Defaults]), so
+// turning it off for the game afterwards sticks, and a value the game's
+// config already has is left alone.
+struct BuiltinGameDefault {
+  uint32_t title_id;
+  const char* category;
+  const char* name;
+  bool value;
+};
+constexpr BuiltinGameDefault kBuiltinGameDefaults[] = {
+    // Real occlusion queries (the owner's "strict" queries).
+    {0x55530879, "GPU", "occlusion_query_enable", true},  // AC Revelations
+    {0x5343080B, "GPU", "occlusion_query_enable", true},  // Arkham Asylum
+    {0x57520802, "GPU", "occlusion_query_enable", true},  // Arkham City
+};
+constexpr const char* kBuiltinGameDefaultsTable = "XeniOS_Defaults";
+
+void SeedBuiltinGameDefaults(uint32_t title_id) {
+  bool has_defaults = false;
+  for (const BuiltinGameDefault& entry : kBuiltinGameDefaults) {
+    has_defaults |= entry.title_id == title_id;
+  }
+  if (!has_defaults || config_folder.empty()) {
+    return;
+  }
+  const auto game_config_path =
+      GetGameConfigPath(fmt::format("{:08X}", title_id));
+  toml::table config_table;
+  if (std::filesystem::exists(game_config_path)) {
+    try {
+      config_table = toml::parse_file(xe::path_to_utf8(game_config_path));
+    } catch (const std::exception& e) {
+      // Leave a config that doesn't parse as it is.
+      XELOGE("Failed to parse game config {}: {}",
+             xe::path_to_utf8(game_config_path), e.what());
+      return;
+    }
+  }
+  bool changed = false;
+  for (const BuiltinGameDefault& entry : kBuiltinGameDefaults) {
+    if (entry.title_id != title_id) {
+      continue;
+    }
+    toml::table* seeded = config_table[kBuiltinGameDefaultsTable].as_table();
+    if (seeded && seeded->contains(entry.name)) {
+      continue;
+    }
+    toml::table* category = config_table[entry.category].as_table();
+    if (!category) {
+      config_table.insert_or_assign(entry.category, toml::table{});
+      category = config_table[entry.category].as_table();
+    }
+    if (!category->contains(entry.name)) {
+      category->insert_or_assign(entry.name, entry.value);
+      XELOGI("Game {:08X}: {} defaults to {} for this game", title_id,
+             entry.name, entry.value);
+    }
+    if (!seeded) {
+      config_table.insert_or_assign(kBuiltinGameDefaultsTable, toml::table{});
+      seeded = config_table[kBuiltinGameDefaultsTable].as_table();
+    }
+    seeded->insert_or_assign(entry.name, true);
+    changed = true;
+  }
+  if (changed) {
+    try {
+      config::SaveGameConfig(title_id, config_table);
+    } catch (const std::exception&) {
+      // SaveGameConfig logged it.
+    }
+  }
+}
+}  // namespace
+
 std::filesystem::path GetBundledDataPath(const std::string& subdirectory) {
   return xe::filesystem::GetExecutablePath().parent_path() / subdirectory;
 }
@@ -302,6 +379,7 @@ uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
   }
 
   XELOGI("Extracted title_id {:08X} from: {}", title_id, game_path.string());
+  SeedBuiltinGameDefaults(title_id);
 
   // Load the game config directly into cvars.
   auto title_id_str = fmt::format("{:08X}", title_id);
@@ -508,6 +586,7 @@ void SaveGameConfigSetting(xe::Emulator* emulator, const char* section,
 }
 
 toml::table LoadGameConfig(uint32_t title_id) {
+  SeedBuiltinGameDefaults(title_id);
   const auto game_config_path =
       GetGameConfigPath(fmt::format("{:08X}", title_id));
 
