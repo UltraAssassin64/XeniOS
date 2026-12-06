@@ -246,8 +246,13 @@ dword_result_t XamContentCreateEnumeratorInternal_entry(
 
   for (const auto& content_data : enumerated_content) {
     e->AppendItem(content_data);
-    XELOGI("{}: Adding: {} (Filename: {}) to enumerator result", __func__,
-           xe::to_utf8(content_data.display_name()), content_data.file_name());
+    XELOGI(
+        "{}: Adding: {} (Filename: {}, profile {:016X}, device {}, type "
+        "{:08X}) to enumerator result",
+        __func__, xe::to_utf8(content_data.display_name()),
+        content_data.file_name(), content_data.xuid.get(),
+        content_data.device_id.get(),
+        uint32_t(content_data.content_type.get()));
   }
 
   XELOGD("XamContentCreateEnumeratorInternal: added {} items to enumerator",
@@ -405,6 +410,12 @@ dword_result_t xeXamContentCreate(dword_t user_index, lpstring_t root_name,
     if (disposition_ptr) {
       *disposition_ptr = static_cast<uint32_t>(disposition);
     }
+
+    XELOGI(
+        "XamContentCreate: {}: {} (profile {:016X}, item profile {:016X}, "
+        "flags {:08X}) -> disposition {}, result {:08X}",
+        root_name, content_data.file_name(), xuid, content_data.xuid.get(),
+        uint32_t(flags), uint32_t(disposition), result);
 
     if (result && overlapped_ptr) {
       result = X_ERROR_FUNCTION_FAILED;

@@ -7,7 +7,10 @@
  ******************************************************************************
  */
 
+#include <atomic>
+#include <cctype>
 #include <chrono>
+#include <string_view>
 
 #include "xenia/base/logging.h"
 #include "xenia/kernel/info/file.h"
@@ -37,6 +40,32 @@ struct CreateOptions {
   // Optimization - file access will be random, not sequential.
   static constexpr uint32_t FILE_RANDOM_ACCESS = 0x00000800;
 };
+
+namespace {
+// Opens, reads and writes off the game disc (saves, the cache partition,
+// title storage), for the log: when a game calls a save corrupted, which file
+// it opened and what it read. The first 96 of each kind in a session.
+bool IsGameDiscPath(std::string_view path) {
+  auto starts = [&](std::string_view prefix) {
+    if (path.size() < prefix.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i) {
+      if (std::tolower(uint8_t(path[i])) != prefix[i]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  return starts("game:") || starts("d:") || starts("\\device\\cdrom") ||
+         starts("\\device\\harddisk0\\partition1\\dvd");
+}
+std::atomic<uint32_t> off_disc_open_logs{0};
+std::atomic<uint32_t> off_disc_io_logs{0};
+bool OffDiscLogAllowed(std::atomic<uint32_t>& counter) {
+  return counter.fetch_add(1, std::memory_order_relaxed) < 96;
+}
+}  // namespace
 
 dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
                                   pointer_t<X_OBJECT_ATTRIBUTES> object_attrs,
@@ -107,6 +136,21 @@ dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
                                uint32_t(file_action));
   }
 
+  {
+    const std::string device_path =
+        XSUCCEEDED(result) ? vfs_file->entry()->device()->mount_path() : "";
+    if (!IsGameDiscPath(XSUCCEEDED(result) ? device_path : target_path) &&
+        OffDiscLogAllowed(off_disc_open_logs)) {
+      XELOGI(
+          "NtCreateFile off disc: {}{}{} disposition {} access {:08X} -> "
+          "{:08X}, action {}",
+          device_path, XSUCCEEDED(result) ? "\\" : "",
+          XSUCCEEDED(result) ? vfs_file->entry()->path() : target_path,
+          uint32_t(creation_disposition), uint32_t(desired_access), result,
+          uint32_t(file_action));
+    }
+  }
+
   if (io_status_block) {
     io_status_block->status = result;
     io_status_block->information = (uint32_t)file_action;
@@ -163,6 +207,12 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
                        std::chrono::steady_clock::now() - read_start)
                        .count()),
           false);
+      if (!IsGameDiscPath(file->device()->mount_path()) &&
+          OffDiscLogAllowed(off_disc_io_logs)) {
+        XELOGI("NtReadFile off disc: {}\\{} at {:X}, {} of {} bytes -> {:08X}",
+               file->device()->mount_path(), file->path(), read_offset,
+               bytes_read, uint32_t(buffer_length), result);
+      }
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
@@ -370,6 +420,12 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
                        std::chrono::steady_clock::now() - write_start)
                        .count()),
           true);
+      if (!IsGameDiscPath(file->device()->mount_path()) &&
+          OffDiscLogAllowed(off_disc_io_logs)) {
+        XELOGI("NtWriteFile off disc: {}\\{} at {:X}, {} of {} bytes -> {:08X}",
+               file->device()->mount_path(), file->path(), write_offset,
+               bytes_written, uint32_t(buffer_length), result);
+      }
 
       if (io_status_block) {
         io_status_block->status = result;
