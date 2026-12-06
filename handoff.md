@@ -4806,6 +4806,10 @@ waits ended by objects nobody marked are logged as "an unmarked <type>".
   returns landscape while `boot_video_active_`; it rotates to the side the
   device is held on (landscape right when upright or flat), and when the
   video ends it goes back to how the device is held.
+- Auto-Enable JIT (TrollStore / StikDebug) waits for the boot animation
+  (2026-12-06): `evaluateAutomaticStikDebugJITHandoffIfNeeded` sets
+  `auto_jit_after_boot_` while it plays, and the handoff runs 1 s after it
+  ends. A game launch URL still asks for JIT at once.
 - Commit 0a3b32d97 on branch boot-animation-without-ui (the base branch plus
   only the boot animation, bundled videos, Settings > UI > Boot Animation).
   The UI branch has it cherry-picked plus its own commit: ui folders

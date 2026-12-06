@@ -12205,6 +12205,9 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
   // with a skip button still held.
   BOOL boot_video_active_;
   BOOL boot_video_wait_release_;
+  // Auto-Enable JIT was due while the boot animation played; it runs once
+  // the animation is done.
+  BOOL auto_jit_after_boot_;
   std::vector<IOSDiscoveredGame> discovered_games_;
   NSDictionary* compat_data_;
   xe::ui::apple::ControllerNavigationMapper controller_navigation_mapper_;
@@ -12409,6 +12412,14 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
   XeniaPlayBootVideo(self.view, url, cvars::mute ? YES : NO, ^{
     weak_self->boot_video_active_ = NO;
     xe_release_boot_orientation(weak_self);
+    if (weak_self->auto_jit_after_boot_) {
+      weak_self->auto_jit_after_boot_ = NO;
+      // Once the library has come in.
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                     dispatch_get_main_queue(), ^{
+                       [weak_self evaluateAutomaticStikDebugJITHandoffIfNeeded];
+                     });
+    }
     weak_self->boot_video_wait_release_ = YES;
     [weak_self showUIUpdateNoticeIfNeeded];
     // The library comes in once the animation is done.
@@ -17826,6 +17837,12 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
 }
 
 - (void)evaluateAutomaticStikDebugJITHandoffIfNeeded {
+  // Not over the boot animation: after it (playBootAnimation).
+  if (boot_video_active_) {
+    auto_jit_after_boot_ = YES;
+    XELOGI("iOS: Automatic JIT handoff waits for the boot animation");
+    return;
+  }
   [self requestAutomaticStikDebugJITHandoffForPendingLaunchPath:nullptr];
 }
 

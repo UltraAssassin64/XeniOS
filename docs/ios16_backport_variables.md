@@ -3880,6 +3880,7 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
   `IsBootFolder`, `IsSoundFolder`; page `isBoot`.
 - Boot animation in landscape (owner's request, 2026-12-06):
   `xe_request_boot_landscape_orientation`, `xe_release_boot_orientation`.
+- Auto-Enable JIT after the boot animation (2026-12-06): `auto_jit_after_boot_`.
 - UI feedback round (2026-12-05): `has_original`, `original_bool`,
   `original_choice`, `original_string` (IOSConfigItem); `kRestoreUIUpdateBackup`,
   `kXeniaUIDefaultsVersionKey`, `kXeniaUIUpdateBackupKey`,
