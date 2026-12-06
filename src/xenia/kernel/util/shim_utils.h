@@ -18,6 +18,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/string_buffer.h"
+#include "xenia/base/threading.h"
 #include "xenia/cpu/export_resolver.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/kernel/kernel_flags.h"
@@ -554,8 +555,16 @@ void NoteKernelCallDone();
 void LogKernelCallThreads();
 // Samples every running guest thread 16 times, 1 ms apart, and logs where
 // each one that isn't only waiting spends its time (log_guest_thread_hotspots;
-// Apple ARM64 only).
-void LogGuestThreadHotspots();
+// Apple ARM64 only). |report_thread| is the thread the reports are for (GPU
+// Commands): a helper samples it every 10 ms instead.
+void LogGuestThreadHotspots(xe::threading::Thread* report_thread);
+// Runs LogGuestThreadHotspots, LogGuestFileReads and LogGuestThreadWaits on a
+// background thread, for the calling thread (GPU Commands): they took up to
+// ~900 ms on the GPU thread once per report, a hitch growing with play time.
+// A call while the previous report is still running is dropped.
+void QueuePerfReports();
+// Waits for a report QueuePerfReports started (before the kernel goes away).
+void FlushPerfReports();
 // Notes a guest file read (NtReadFile, NtReadFileScatter) or write
 // (NtWriteFile) that took |us| microseconds, and logs it at once if it took
 // 20 ms or more. |device| is the mount path of the file's device: the title's
