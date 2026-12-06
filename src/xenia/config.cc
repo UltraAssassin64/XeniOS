@@ -288,6 +288,25 @@ constexpr BuiltInTitleSetting kBuiltInTitleSettings[] = {
     {0x5343080B, "a64_loop_header_fpcr", "false"},
     {0x5343080B, "a64_mmio_call_in_tail", "false"},
     {0x5343080B, "a64_stack_skip_mmio_check", "false"},
+    // Splinter Cell: Conviction (owner's build 9797 runs): its intro videos
+    // and first-boot notices are skipped and its title scene is black, which
+    // the save, the resolve fix and the clear-rectangle switches didn't
+    // change. The same 9707 behaviour, to see whether one of these is behind
+    // it.
+    {0x5553080B, "alertable_wait_signalled_first", "false"},
+    {0x5553080B, "event_return_previous_state", "false"},
+    {0x5553080B, "timer_past_due_fires_now", "false"},
+    {0x5553080B, "apple_spinlock_backoff", "false"},
+    {0x5553080B, "xma_store_work_buffer", "false"},
+    {0x5553080B, "accurate_base_priority", "false"},
+    {0x5553080B, "apu_worker_interactive_qos", "false"},
+    {0x5553080B, "game_main_threads_high_priority", "false"},
+    {0x5553080B, "multi_wait_event_driven", "false"},
+    {0x5553080B, "sleep_zero_backoff_alertable", "false"},
+    {0x5553080B, "sleep_zero_backoff_from_return", "false"},
+    {0x5553080B, "a64_loop_header_fpcr", "false"},
+    {0x5553080B, "a64_mmio_call_in_tail", "false"},
+    {0x5553080B, "a64_stack_skip_mmio_check", "false"},
 };
 
 void ApplyBuiltInTitleSettings(uint32_t title_id) {
