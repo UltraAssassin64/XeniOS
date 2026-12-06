@@ -83,7 +83,7 @@ DEFINE_bool(
     "previous contents are replaced before anything reads them.",
     "GPU");
 DEFINE_bool(
-    msaa_samples_as_pixels, false,
+    msaa_samples_as_pixels, true,
     "With host render targets, draw MSAA clears and other rectangle lists "
     "(whose result doesn't depend on where the samples are) into the 1x "
     "render target of the same EDRAM, whose pixels are the samples (2x2 per "

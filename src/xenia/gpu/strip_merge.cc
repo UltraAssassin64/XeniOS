@@ -27,7 +27,7 @@
 // TODO(xenios-jp): sessions that fail verification (Learning, strip_merge.h)
 // run unmerged. Not handled: side-by-side tiles, strips holding queries, and a
 // carry that is exact only while consecutive frames are equal.
-DEFINE_bool(strip_merge, false,
+DEFINE_bool(strip_merge, true,
             "Merge the strips of predicated tiling (GTA IV, Halo 3): once two "
             "frames verify that every strip draws the same thing, the first "
             "strip draws all of them at once into taller render targets, and "
