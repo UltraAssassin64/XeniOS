@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -773,18 +774,36 @@ std::string ShortHostSymbol(const char* mangled) {
   std::replace(name.begin(), name.end(), ',', ';');
   return name;
 }
+
+// dladdr and demangling, once per host address: the reports looked up every
+// address sampled since launch each time, thousands after a few minutes,
+// which is what made them slower the longer a game ran. Only the report
+// thread uses these.
+const std::string& CachedHostSymbol(uint64_t pc, bool short_name) {
+  static std::unordered_map<uint64_t, std::string> cache[2];
+  auto [it, inserted] = cache[short_name].try_emplace(pc);
+  if (inserted) {
+    Dl_info symbol;
+    if (dladdr(reinterpret_cast<void*>(pc), &symbol) && symbol.dli_sname) {
+      it->second =
+          short_name ? ShortHostSymbol(symbol.dli_sname) : symbol.dli_sname;
+    }
+  }
+  return it->second;
+}
 }  // namespace
 #endif  // XE_PLATFORM_APPLE && XE_ARCH_ARM64
 
-void LogGuestThreadHotspots() {
-  if (!cvars::log_guest_thread_hotspots || !xe::IsDeveloperMode()) {
+void LogGuestThreadHotspots(xe::threading::Thread* report_thread) {
+  if (!cvars::log_guest_thread_hotspots || !xe::IsDeveloperMode() ||
+      !kernel_state()) {
     return;
   }
 #if XE_PLATFORM_APPLE && XE_ARCH_ARM64
-  // The calling thread (GPU Commands) cannot stop itself to be sampled: a
-  // helper thread samples it every 10 ms, recording only the program counter
-  // while it is stopped, and its totals since launch are logged here. The
-  // helper ends once these reports stop for 30 s (the title closed).
+  // The thread the reports are for (GPU Commands) is sampled apart: a helper
+  // thread samples it every 10 ms, recording only the program counter while
+  // it is stopped, and its totals since launch are logged here. The helper
+  // ends once these reports stop for 30 s (the title closed).
   static std::mutex self_mutex;
   static std::unordered_map<uint64_t, uint32_t> self_pcs;
   static uint32_t self_samples = 0;
@@ -795,8 +814,7 @@ void LogGuestThreadHotspots() {
   static std::atomic<uint64_t> self_last_report_ms{0};
   self_last_report_ms.store(Clock::QueryHostUptimeMillis());
   if (self_name.empty()) {
-    if (xe::threading::Thread* self_thread =
-            xe::threading::Thread::GetCurrentThread()) {
+    if (xe::threading::Thread* self_thread = report_thread) {
       self_name = self_thread->name();
       const uint64_t self_port = self_thread->system_id();
       std::thread([self_port] {
@@ -827,13 +845,9 @@ void LogGuestThreadHotspots() {
     if (self_total) {
       std::map<std::string, uint32_t> self_places;
       for (const auto& [self_pc, self_count] : self_copy) {
-        std::string self_place = "?";
-        Dl_info self_symbol;
-        if (dladdr(reinterpret_cast<void*>(self_pc), &self_symbol) &&
-            self_symbol.dli_sname) {
-          self_place = ShortHostSymbol(self_symbol.dli_sname);
-        }
-        self_places[self_place] += self_count;
+        const std::string& self_symbol = CachedHostSymbol(self_pc, true);
+        self_places[self_symbol.empty() ? std::string("?") : self_symbol] +=
+            self_count;
       }
       std::vector<std::pair<uint32_t, std::string>> self_sorted;
       for (const auto& [self_place, self_count] : self_places) {
@@ -886,7 +900,9 @@ void LogGuestThreadHotspots() {
     // Host threads the kernel runs (GPU Commands, XMA Decoder, audio
     // workers) are sampled too, into host symbol totals since launch: the
     // emulator's own CPU time, which no guest hotspot shows.
-    if (hotspot_xthread->is_running() && hotspot_xthread->thread()) {
+    // The report's own thread is sampled by the helper above.
+    if (hotspot_xthread->is_running() && hotspot_xthread->thread() &&
+        hotspot_xthread->thread() != report_thread) {
       hotspot_threads.push_back(
           {hotspot_xthread, hotspot_xthread->thread(), {}, 0, 0});
     }
@@ -948,13 +964,10 @@ void LogGuestThreadHotspots() {
         // resolution and other emitted helpers.
         hotspot_place = "jit glue";
       } else {
-        Dl_info hotspot_symbol;
-        if (dladdr(reinterpret_cast<void*>(hotspot_pc), &hotspot_symbol) &&
-            hotspot_symbol.dli_sname) {
-          hotspot_place = hotspot_symbol.dli_sname;
-          if (!hotspot_thread.xthread->is_guest_thread()) {
-            hotspot_place = ShortHostSymbol(hotspot_symbol.dli_sname);
-          }
+        const std::string& hotspot_symbol = CachedHostSymbol(
+            hotspot_pc, !hotspot_thread.xthread->is_guest_thread());
+        if (!hotspot_symbol.empty()) {
+          hotspot_place = hotspot_symbol;
         }
       }
       if (!hotspot_thread.xthread->is_guest_thread()) {
@@ -1155,6 +1168,54 @@ void LogGuestThreadHotspots() {
            hotspot_text);
   }
 #endif  // XE_PLATFORM_APPLE && XE_ARCH_ARM64
+}
+
+namespace {
+std::mutex perf_report_mutex;
+std::condition_variable perf_report_cv;
+bool perf_report_pending = false;
+bool perf_report_running = false;
+xe::threading::Thread* perf_report_for = nullptr;
+}  // namespace
+
+void QueuePerfReports() {
+  std::unique_lock<std::mutex> lock(perf_report_mutex);
+  if (perf_report_pending || perf_report_running) {
+    // Still busy with the last one: skip this report rather than queue up.
+    return;
+  }
+  static bool started = false;
+  if (!started) {
+    started = true;
+    std::thread([] {
+#if XE_PLATFORM_APPLE
+      pthread_setname_np("Perf reports");
+#endif
+      std::unique_lock<std::mutex> worker_lock(perf_report_mutex);
+      while (true) {
+        perf_report_cv.wait(worker_lock, [] { return perf_report_pending; });
+        perf_report_pending = false;
+        perf_report_running = true;
+        xe::threading::Thread* report_thread = perf_report_for;
+        worker_lock.unlock();
+        LogGuestThreadHotspots(report_thread);
+        LogGuestFileReads();
+        LogGuestThreadWaits();
+        worker_lock.lock();
+        perf_report_running = false;
+        perf_report_cv.notify_all();
+      }
+    }).detach();
+  }
+  perf_report_for = xe::threading::Thread::GetCurrentThread();
+  perf_report_pending = true;
+  perf_report_cv.notify_all();
+}
+
+void FlushPerfReports() {
+  std::unique_lock<std::mutex> lock(perf_report_mutex);
+  perf_report_cv.wait(
+      lock, [] { return !perf_report_pending && !perf_report_running; });
 }
 
 void NoteKernelCallDone() {

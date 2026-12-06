@@ -2408,6 +2408,8 @@ void MetalCommandProcessor::WaitForPendingCompletionHandlers() {
 }
 
 void MetalCommandProcessor::ShutdownContext() {
+  // A perf report still running reads kernel objects.
+  xe::kernel::shim::FlushPerfReports();
   strip_merge_.SetBackend(nullptr);
   if (render_target_cache_) {
     render_target_cache_->SetStripMerge(nullptr);
@@ -3638,9 +3640,9 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     }
     metal_gpu_pass_timer.Log(draw_stats_.frames, metal_perf_window_us);
     metal_compile_stall_tracker.Log(draw_stats_.frames);
-    xe::kernel::shim::LogGuestThreadHotspots();
-    xe::kernel::shim::LogGuestFileReads();
-    xe::kernel::shim::LogGuestThreadWaits();
+    // Off this thread: the hotspot report alone took 50 ms early on and up
+    // to ~900 ms after half an hour (Black Ops), a hitch every report.
+    xe::kernel::shim::QueuePerfReports();
     draw_stats_ = {};
   }
   saw_swap_ = true;
