@@ -484,6 +484,31 @@ static void xe_request_current_orientation(UIViewController* view_controller) {
   xe_request_orientation(view_controller, xe_interface_orientation_mask(orientation), orientation);
 }
 
+// The boot animation plays in landscape: the side the device is held on, or
+// landscape right when it is held upright or flat.
+static void xe_request_boot_landscape_orientation(UIViewController* view_controller) {
+  UIInterfaceOrientation orientation =
+      xe_interface_orientation_from_device_orientation([UIDevice currentDevice].orientation);
+  if (orientation != UIInterfaceOrientationLandscapeLeft &&
+      orientation != UIInterfaceOrientationLandscapeRight) {
+    orientation = UIInterfaceOrientationLandscapeRight;
+  }
+  xe_request_orientation(view_controller, UIInterfaceOrientationMaskLandscape, orientation);
+}
+
+// After the boot animation: back to the way the device is held (it stays in
+// landscape when the device is flat or its orientation is unknown).
+static void xe_release_boot_orientation(UIViewController* view_controller) {
+  UIInterfaceOrientation orientation =
+      xe_interface_orientation_from_device_orientation([UIDevice currentDevice].orientation);
+  if (orientation == UIInterfaceOrientationUnknown) {
+    [view_controller setNeedsUpdateOfSupportedInterfaceOrientations];
+    [UIViewController attemptRotationToDeviceOrientation];
+    return;
+  }
+  xe_request_orientation(view_controller, xe_interface_orientation_mask(orientation), orientation);
+}
+
 static NSURL* xe_first_open_url_context_url(
     NSSet<UIOpenURLContext*>* url_contexts) {
   if (!url_contexts || url_contexts.count == 0) {
@@ -12377,10 +12402,13 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
     return;
   }
   boot_video_active_ = YES;
+  // Locked to landscape while it plays (supportedInterfaceOrientations).
+  xe_request_boot_landscape_orientation(self);
   __block XeniaViewController* weak_self = self;
   console_library_view_.backgroundPaused = YES;
   XeniaPlayBootVideo(self.view, url, cvars::mute ? YES : NO, ^{
     weak_self->boot_video_active_ = NO;
+    xe_release_boot_orientation(weak_self);
     weak_self->boot_video_wait_release_ = YES;
     [weak_self showUIUpdateNoticeIfNeeded];
     // The library comes in once the animation is done.
@@ -12450,7 +12478,11 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
     [self showUIUpdateNoticeIfNeeded];
   }
   [self startCompatFetchIfNeeded];
-  xe_request_current_orientation(self);
+  if (boot_video_active_) {
+    xe_request_boot_landscape_orientation(self);
+  } else {
+    xe_request_current_orientation(self);
+  }
 }
 
 - (void)startCompatFetchIfNeeded {
@@ -18638,7 +18670,7 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
 }
 
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
-  if (self.launcherOverlay.hidden) {
+  if (boot_video_active_ || self.launcherOverlay.hidden) {
     return UIInterfaceOrientationMaskLandscape;
   }
   return UIInterfaceOrientationMaskAllButUpsideDown;
@@ -18798,7 +18830,12 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
   XeniaViewController* vc = [[XeniaViewController alloc] init];
   self.window.rootViewController = vc;
   [self.window makeKeyAndVisible];
-  xe_request_current_orientation(vc);
+  // The boot animation (started as the view loads) holds landscape.
+  if ([vc supportedInterfaceOrientations] == UIInterfaceOrientationMaskLandscape) {
+    xe_request_boot_landscape_orientation(vc);
+  } else {
+    xe_request_current_orientation(vc);
+  }
 
   // Force layout so the Metal view is created.
   [vc.view layoutIfNeeded];
