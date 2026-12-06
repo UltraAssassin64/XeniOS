@@ -43,6 +43,10 @@ class XmaDecoder {
   uint32_t AllocateContext();
   void ReleaseContext(uint32_t guest_ptr);
   bool BlockOnContext(uint32_t guest_ptr, bool poll);
+  // Holds the context's data against the decoder while a kernel call reads,
+  // changes and stores the whole context (see XmaContext::data_lock). Owns
+  // nothing for an address outside the context array.
+  std::unique_lock<xe_mutex> LockContextData(uint32_t guest_ptr);
 
   uint32_t ReadRegister(uint32_t addr);
   void WriteRegister(uint32_t addr, uint32_t value);
