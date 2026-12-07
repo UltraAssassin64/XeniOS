@@ -337,6 +337,64 @@ void ReadConfig(const std::filesystem::path& file_path,
   XELOGI("Loaded config: {}", file_path);
 }
 
+namespace {
+// Settings some titles need, applied as game config values before the title's
+// own config file, which overrides any of them.
+struct BuiltInTitleSetting {
+  uint32_t title_id;
+  const char* name;
+  const char* value;  // A TOML value.
+};
+constexpr BuiltInTitleSetting kBuiltInTitleSettings[] = {
+    // Batman: Arkham Asylum's music broke between builds 9707 and 9791 (the
+    // music stream's XMA output is never drained). Until the change behind
+    // it is found, the title runs with each change made in that span that
+    // can be switched off as it was in 9707. Each can be turned back on in
+    // the title's own settings to find the one at fault.
+    {0x5343080B, "alertable_wait_signalled_first", "false"},
+    {0x5343080B, "event_return_previous_state", "false"},
+    {0x5343080B, "timer_past_due_fires_now", "false"},
+    {0x5343080B, "apple_spinlock_backoff", "false"},
+    {0x5343080B, "xma_store_work_buffer", "false"},
+    {0x5343080B, "accurate_base_priority", "false"},
+    {0x5343080B, "apu_worker_interactive_qos", "false"},
+    {0x5343080B, "game_main_threads_high_priority", "false"},
+    {0x5343080B, "multi_wait_event_driven", "false"},
+    {0x5343080B, "sleep_zero_backoff_alertable", "false"},
+    {0x5343080B, "sleep_zero_backoff_from_return", "false"},
+    {0x5343080B, "a64_loop_header_fpcr", "false"},
+    {0x5343080B, "a64_mmio_call_in_tail", "false"},
+    {0x5343080B, "a64_stack_skip_mmio_check", "false"},
+};
+
+void ApplyBuiltInTitleSettings(uint32_t title_id) {
+  for (const BuiltInTitleSetting& setting : kBuiltInTitleSettings) {
+    if (setting.title_id != title_id) {
+      continue;
+    }
+    auto it = cvar::ConfigVars->find(setting.name);
+    if (it == cvar::ConfigVars->end()) {
+      continue;
+    }
+    try {
+      const toml::table value_table =
+          toml::parse(fmt::format("value = {}", setting.value));
+      const toml::node* value_node = value_table.get("value");
+      if (!value_node) {
+        continue;
+      }
+      static_cast<cvar::IConfigVar*>(it->second)
+          ->LoadGameConfigValue(value_node);
+      XELOGI("  {} = {} (built-in for this title)", setting.name,
+             setting.value);
+    } catch (const std::exception& e) {
+      XELOGE("Built-in setting {} for {:08X}: {}", setting.name, title_id,
+             e.what());
+    }
+  }
+}
+}  // namespace
+
 uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
   if (game_path.empty() || !std::filesystem::exists(game_path)) {
     return 0;
@@ -394,6 +452,7 @@ uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
   for (auto& it : *cvar::ConfigVars) {
     static_cast<cvar::IConfigVar*>(it.second)->ClearGameConfigValue();
   }
+  ApplyBuiltInTitleSettings(title_id);
 
   if (!std::filesystem::exists(game_config_path)) {
     return title_id;

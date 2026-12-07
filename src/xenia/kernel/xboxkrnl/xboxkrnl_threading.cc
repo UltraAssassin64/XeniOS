@@ -23,6 +23,12 @@
 
 DECLARE_bool(accurate_base_priority);
 
+DEFINE_bool(apple_spinlock_backoff, true,
+            "Apple: a guest spin lock that stays contended for 64 yields sleeps "
+            "20 us between tries, freeing the core for the holder. Off: it "
+            "only yields, as before the threading port.",
+            "Kernel");
+
 namespace xe {
 namespace kernel {
 namespace xboxkrnl {
@@ -1201,7 +1207,7 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock,
     // the holder is clearly not about to release (descheduled mid-hold), sleep
     // briefly to free the core for it rather than spin hot. Apple only: a
     // 20 us sleep rounds up to the timer resolution (~1 ms) on Windows.
-    if (++contended_yields > 64) {
+    if (cvars::apple_spinlock_backoff && ++contended_yields > 64) {
       xe::threading::NanoSleep(20000);
       continue;
     }

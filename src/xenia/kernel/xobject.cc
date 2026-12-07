@@ -20,6 +20,7 @@
 
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
@@ -41,6 +42,13 @@
 #include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #endif  // XE_PLATFORM_APPLE
+
+DEFINE_bool(
+    alertable_wait_signalled_first, true,
+    "An alertable wait whose object is already signalled returns signalled "
+    "even with a user APC pending, as the console's kernel does. Off: a "
+    "pending user APC ends the wait first, as before the threading port.",
+    "Kernel");
 
 namespace xe {
 namespace kernel {
@@ -712,7 +720,10 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
           [wait_handle, alertable](std::chrono::milliseconds wait_timeout) {
             if (UserApcPendingForHostWait(alertable)) {
               // A signalled object satisfies the wait before user APCs run.
-              auto probe = xe::threading::Wait(wait_handle, false,
+              auto probe =
+                  !cvars::alertable_wait_signalled_first
+                      ? xe::threading::WaitResult::kTimeout
+                      : xe::threading::Wait(wait_handle, false,
                                                std::chrono::milliseconds(0));
               return probe == xe::threading::WaitResult::kTimeout
                          ? xe::threading::WaitResult::kUserCallback
@@ -726,7 +737,10 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
       [&]() {
         if (UserApcPendingForHostWait(alertable)) {
           // A signalled object satisfies the wait before user APCs run.
-          auto probe = xe::threading::Wait(wait_handle, false,
+          auto probe =
+                  !cvars::alertable_wait_signalled_first
+                      ? xe::threading::WaitResult::kTimeout
+                      : xe::threading::Wait(wait_handle, false,
                                            std::chrono::milliseconds(0));
           return probe == xe::threading::WaitResult::kTimeout
                      ? xe::threading::WaitResult::kUserCallback
@@ -964,7 +978,11 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
                 -> std::pair<xe::threading::WaitResult, size_t> {
               if (UserApcPendingForHostWait(alertable)) {
                 // Signalled objects satisfy the wait before user APCs run.
-                auto probe = xe::threading::WaitAny(
+                auto probe =
+                  !cvars::alertable_wait_signalled_first
+                      ? std::make_pair(xe::threading::WaitResult::kTimeout,
+                                       size_t(0))
+                      : xe::threading::WaitAny(
                     wait_handles, count, false, std::chrono::milliseconds(0));
                 if (probe.first == xe::threading::WaitResult::kTimeout) {
                   probe = {xe::threading::WaitResult::kUserCallback, 0};
@@ -979,7 +997,11 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
         [&]() -> std::pair<xe::threading::WaitResult, size_t> {
       if (UserApcPendingForHostWait(alertable)) {
         // Signalled objects satisfy the wait before user APCs run.
-        auto probe = xe::threading::WaitAny(wait_handles, count, false,
+        auto probe =
+                  !cvars::alertable_wait_signalled_first
+                      ? std::make_pair(xe::threading::WaitResult::kTimeout,
+                                       size_t(0))
+                      : xe::threading::WaitAny(wait_handles, count, false,
                                             std::chrono::milliseconds(0));
         if (probe.first == xe::threading::WaitResult::kTimeout) {
           probe = {xe::threading::WaitResult::kUserCallback, 0};
@@ -1021,7 +1043,10 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
                 -> xe::threading::WaitResult {
               if (UserApcPendingForHostWait(alertable)) {
                 // Signalled objects satisfy the wait before user APCs run.
-                auto probe = xe::threading::WaitAll(
+                auto probe =
+                  !cvars::alertable_wait_signalled_first
+                      ? xe::threading::WaitResult::kTimeout
+                      : xe::threading::WaitAll(
                     wait_handles, count, false, std::chrono::milliseconds(0));
                 return probe == xe::threading::WaitResult::kTimeout
                            ? xe::threading::WaitResult::kUserCallback
@@ -1035,7 +1060,10 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
         [&]() {
           if (UserApcPendingForHostWait(alertable)) {
             // Signalled objects satisfy the wait before user APCs run.
-            auto probe = xe::threading::WaitAll(wait_handles, count, false,
+            auto probe =
+                  !cvars::alertable_wait_signalled_first
+                      ? xe::threading::WaitResult::kTimeout
+                      : xe::threading::WaitAll(wait_handles, count, false,
                                                 std::chrono::milliseconds(0));
             return probe == xe::threading::WaitResult::kTimeout
                        ? xe::threading::WaitResult::kUserCallback

@@ -9,6 +9,7 @@
 
 #include "xenia/apu/xma_decoder.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <string>
@@ -326,6 +327,14 @@ bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
   return context.Block(poll);
 }
 
+std::unique_lock<xe_mutex> XmaDecoder::LockContextData(uint32_t guest_ptr) {
+  const int context_id = GetContextId(guest_ptr);
+  if (context_id < 0 || context_id >= int(kContextCount)) {
+    return std::unique_lock<xe_mutex>();
+  }
+  return std::unique_lock<xe_mutex>(contexts_[context_id]->data_lock());
+}
+
 uint32_t XmaDecoder::ReadRegister(uint32_t addr) {
   auto r = (addr & 0xFFFF) / 4;
 
@@ -422,9 +431,12 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
     const uint32_t kicked_value = value;
     // Read once, so a kick is decoded either here or by the worker.
     const bool use_dedicated_thread = cvars::use_dedicated_xma_thread;
+    // Each kicked context's kick number, to wait for that kick's work.
+    std::array<uint64_t, 32> kick_numbers{};
     while (value) {
-      const uint32_t context_id = base_context_id + std::countr_zero(value);
-      auto& context = *contexts_[context_id];
+      const uint32_t context_bit = std::countr_zero(value);
+      auto& context = *contexts_[base_context_id + context_bit];
+      kick_numbers[context_bit] = context.NoteKick();
       context.Enable();
       if (!use_dedicated_thread) {
         context.Work();
@@ -437,9 +449,9 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
       // Block until the worker finishes, so the game sees updated context data.
       uint32_t remaining = kicked_value;
       while (remaining) {
-        const uint32_t context_id =
-            base_context_id + std::countr_zero(remaining);
-        contexts_[context_id]->WaitForWorkDone();
+        const uint32_t context_bit = std::countr_zero(remaining);
+        contexts_[base_context_id + context_bit]->WaitForWorkDone(
+            kick_numbers[context_bit]);
         remaining &= remaining - 1;
       }
     }

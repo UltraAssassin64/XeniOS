@@ -11,9 +11,16 @@
 
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/cpu/thread_state.h"
 #include "xenia/kernel/xthread.h"
+
+DEFINE_bool(event_return_previous_state, true,
+            "KeSetEvent and KeResetEvent return the event's state before the "
+            "call, as the console's kernel does. Off: they return 1, as before "
+            "the threading port.",
+            "Kernel");
 
 namespace xe {
 namespace kernel {
@@ -119,6 +126,10 @@ std::string XEvent::DescribeLastSignal() const {
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
   NoteSignal();
   NoteSignaler();
+  if (!cvars::event_return_previous_state) {
+    event_->Set();
+    return 1;
+  }
   const int32_t old_signal_state = int32_t(event_->Query().state);
   event_->Set();
   return old_signal_state;
@@ -133,6 +144,10 @@ int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
 
 // Returns the signal state before the reset, as KeResetEvent does.
 int32_t XEvent::Reset() {
+  if (!cvars::event_return_previous_state) {
+    event_->Reset();
+    return 1;
+  }
   const int32_t old_signal_state = int32_t(event_->Query().state);
   event_->Reset();
   return old_signal_state;

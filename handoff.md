@@ -4831,6 +4831,51 @@ waits ended by objects nobody marked are logged as "an unmarked <type>".
 - Console screens' messages sit right of the button legend instead of
   replacing it.
 
+## Arkham Asylum repeating audio with the dedicated XMA thread (9791 logs, 2026-12-06)
+
+Owner: Arkham Asylum's audio repeats the same bit of sound until a new sound
+starts; Arkham City fine. The 12-01 Asylum log (build 9707, audio fine) had
+use_dedicated_xma_thread = false; 9791 has it on in the global config. Asylum
+(Wwise) drives XMA through the kernel calls (XMAInitializeContext,
+XMASet*Valid, XMASetOutputBufferReadOffset...), which store the whole context;
+Arkham City only imports XMACreateContext/XMAReleaseContext.
+Cause: a dedicated-thread kick waited on a per-context auto-reset event with a
+1 ms poll whose fallback (`!is_enabled() && Block(true)`) could return in the
+gap between Work() unlocking and SignalWorkDone(); the event then stayed set,
+so the next kick returned before its decode, and every later kick too (each
+completion set the event for the next). The game's kernel calls then stored
+contexts read before the decode finished, putting the input read offset and
+write offset back: the same audio decoded again and again.
+Fix: kicks take a number (XmaContext::NoteKick), Work() records the newest
+number it took under lock_ (TakeKick), and WaitForWorkDone(kick) returns only
+once it owns lock_ and the kick was taken (or a disable/release took it); the
+event is just a wake-up. Kernel XMA setters hold the context's lock_
+(XmaDecoder::LockContextData) around their read-modify-store.
+
+## Arkham Asylum music, second pass (9791/9793 logs, 2026-12-06)
+
+PR 26's XMA kick fix (build 9793) did not help: the music is broken with
+use_dedicated_xma_thread on and off (logs 16-25-51, 16-30-56). The XMA census
+shows the music stream contexts 48/49 (16-block outputs) stalled right after
+their first fill in every new run (read B5BF/BA48 in both runs, output full,
+w0 r0): the game never drains their output. In the 12-01 log (9707, music
+fine) they had moved well into buffer 1 (read 12192/166D5). XMA code is the
+same, so the change is elsewhere in what landed between 9707 and 9791.
+This build switches each of those that can be switched to its 9707 behaviour
+for Asylum only, as built-in per-title settings (config.cc
+kBuiltInTitleSettings, applied before the title's own config, which wins):
+new cvars alertable_wait_signalled_first, event_return_previous_state,
+timer_past_due_fires_now, apple_spinlock_backoff, xma_store_work_buffer
+(c33ca656), plus the existing accurate_base_priority,
+apu_worker_interactive_qos, game_main_threads_high_priority,
+multi_wait_event_driven, sleep_zero_backoff_alertable,
+sleep_zero_backoff_from_return, a64_loop_header_fpcr, a64_mmio_call_in_tail,
+a64_stack_skip_mmio_check. Not switchable: the interrupt clock in 100 ns
+units, TLS slot layout, the user APC address fix, suspend counts, RW lock
+writer wake, absolute KeDelayExecutionThread. If the music works, turn them
+back on in Asylum's settings (halves) to find the one at fault.
+Real Occlusion Queries by default for the Arkham games and ACR are PR 27's.
+
 ## Owed from the original request
 
 - **Reduce CPU calls scheduling the GPU.** Nothing has been changed yet.

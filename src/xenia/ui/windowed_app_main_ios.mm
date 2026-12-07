@@ -4729,7 +4729,9 @@ bool IsDeveloperOnlySetting(const std::string& key) {
       "metal_spirv2air_probe", "metal_spirv2air_self_test", "metal_texture_load_batching",
       "metal_uniform_buffers_max", "metal_vertex_shader_fast_math", "no_reserved_ops",
       "no_round_to_single", "release_core_in_spin_waits", "sleep_zero_backoff_us",
-      "use_fast_dot_product",
+      "use_fast_dot_product", "alertable_wait_signalled_first",
+      "event_return_previous_state", "timer_past_due_fires_now",
+      "apple_spinlock_backoff", "xma_store_work_buffer",
   };
   return kKeys.count(key) != 0;
 }

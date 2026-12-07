@@ -12,8 +12,11 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <queue>
+#include <thread>
 
 #include "xenia/base/threading.h"
 #include "xenia/memory.h"
@@ -231,27 +234,62 @@ class XmaContext {
     is_enabled_.store(is_enabled, std::memory_order_release);
   }
 
-  // Signals that the worker has finished processing this context after a kick.
+  // Kicks and the dedicated XMA worker. A kick takes a number (NoteKick)
+  // before enabling the context, and Work() records, under lock_, the newest
+  // number it took (TakeKick, in place of clearing is_enabled). A kicking
+  // thread waits until its number was taken and the work let go of lock_.
+  //
+  // This used to rest on an auto-reset event alone: when the kicking thread's
+  // 1 ms poll fell between Work() unlocking and the worker setting the event,
+  // it returned on its own and the event stayed set, so the next kick of the
+  // context returned at once, before the worker decoded it, and every kick
+  // after that did the same (each completion set the event for the next). The
+  // game's XMA calls then stored whole contexts read before the decode
+  // finished, putting the read offset back: the same audio was decoded again
+  // and again (Batman: Arkham Asylum with use_dedicated_xma_thread on).
+  uint64_t NoteKick() {
+    return kick_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+  // Called by Work() with lock_ held, when it takes the kick.
+  void TakeKick() {
+    set_is_enabled(false);
+    taken_seq_ = kick_seq_.load(std::memory_order_acquire);
+  }
+  // Wakes threads waiting in WaitForWorkDone. Only a hint: the waiter checks
+  // the numbers, so a set nobody waited for does no harm.
   void SignalWorkDone() {
     if (work_completion_event_) {
       work_completion_event_->Set();
     }
   }
-  // Blocks until the worker has finished processing this context, or until
-  // nothing is left for it to do: a disable from another thread can take the
-  // kick before the worker gets to it.
-  void WaitForWorkDone() {
-    if (!work_completion_event_) {
-      return;
-    }
-    while (xe::threading::Wait(work_completion_event_.get(), false,
-                               std::chrono::milliseconds(1)) ==
-           xe::threading::WaitResult::kTimeout) {
-      if (!is_enabled() && Block(true)) {
-        return;
+  // Blocks until the worker has taken kick |kick| and finished that work, or
+  // until a disable took the kick before the worker got to it.
+  void WaitForWorkDone(uint64_t kick) {
+    while (true) {
+      {
+        std::unique_lock<xe_mutex> lock(lock_, std::try_to_lock);
+        // lock_ is held for all of Work(), so owning it means no work is in
+        // progress: taken, the kick is done; still enabled, the worker hasn't
+        // got to it; neither, a disable or clear took it. A released context
+        // is never worked on.
+        if (lock.owns_lock() &&
+            (taken_seq_ >= kick || !is_enabled() || !is_allocated())) {
+          return;
+        }
       }
+      if (!work_completion_event_) {
+        std::this_thread::yield();
+        continue;
+      }
+      xe::threading::Wait(work_completion_event_.get(), false,
+                          std::chrono::milliseconds(1));
     }
   }
+
+  // For kernel calls that change a context's data (read, modify, store the
+  // whole context): held, the worker can't decode the context in between and
+  // have its progress stored over.
+  xe_mutex& data_lock() { return lock_; }
 
  protected:
   static void DumpRaw(AVFrame* frame, int id);
@@ -267,6 +305,9 @@ class XmaContext {
   std::atomic<bool> is_allocated_ = false;
   std::atomic<bool> is_enabled_ = false;
   std::unique_ptr<xe::threading::Event> work_completion_event_;
+  // See NoteKick. taken_seq_ is guarded by lock_.
+  std::atomic<uint64_t> kick_seq_ = 0;
+  uint64_t taken_seq_ = 0;
 
   // ffmpeg structures
   AVPacket* av_packet_ = nullptr;
