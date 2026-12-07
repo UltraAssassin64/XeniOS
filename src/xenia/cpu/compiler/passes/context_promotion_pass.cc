@@ -26,11 +26,11 @@ DEFINE_bool(full_optimization_even_with_debug, false,
             "not intended for actual debugging of the code",
             "CPU");
 
-// Off here until checked on device: on this branch's a64 backend it exposed
-// constant-operand bugs (missing title screen geometry in Batman: Arkham
-// Asylum, build 9635.2) that XeniOS and xenia-edge had fixed.
+// On by default since 2026-12-06 (owner's tested setting). It once exposed
+// constant-operand bugs on this branch's a64 backend (missing title screen
+// geometry in Batman: Arkham Asylum, build 9635.2), since fixed.
 DEFINE_bool(
-    context_promote_vec128, false,
+    context_promote_vec128, true,
     "Promote VMX (VEC128) context loads/stores to SSA values and strip dead "
     "VEC128 context stores, letting the backend keep vectors in host "
     "registers. This restores upstream behavior from before 2026-01-25, when "

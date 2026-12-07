@@ -143,7 +143,7 @@ DEFINE_int32(
     "derivatives and implicit-LOD samples into divergent branches.",
     "Metal");
 DEFINE_string(
-    metal_shader_compiler, "msl",
+    metal_shader_compiler, "spirv2air",
     "Guest shader compiler.\n"
     " msl: SPIR-V -> Metal Shading Language with SPIRV-Cross, compiled by "
     "Metal.\n"

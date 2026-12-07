@@ -4881,9 +4881,8 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "samples, instead of copying the buffer to MSAA and back (Batman: "
                  "Arkham Asylum does this for every light). Real MSAA geometry keeps "
                  "the normal path, with Xbox 360 sample positions. Turn off if "
-                 "lighting, shadows or edges look wrong. Applies at once. Off by "
-                 "default while it is being tested.",
-                 false);
+                 "lighting, shadows or edges look wrong. Applies at once.",
+                 true);
   AddBoolSetting(performance.items, "clear_quad_skip_transfers", "Skip Copies Under Clears",
                  "When a game clears a buffer by drawing one rectangle over all of it, "
                  "doesn't copy the old contents into it first, since the rectangle "
@@ -4944,7 +4943,7 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "others are skipped, saving most of that work. Needs resolution "
                  "scale 1x. Turn off if parts of the screen show bands, stripes or "
                  "a frame behind. Applies at once.",
-                 false);
+                 true);
   AddBoolSetting(performance.items, "strip_merge_log", "Log Every Tiled Strip Check",
                  "With Merge Tiled Strips, logs every frame's strips, whether they "
                  "were merged, and why not. For test logs only.",
@@ -4955,8 +4954,8 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "every time, which speeds up games' math-heavy code (rendering threads "
                  "with many characters on screen). Turn off if models disappear or "
                  "geometry goes wrong; applies to code compiled after the change, so "
-                 "restart the game. Off by default while it is being tested.",
-                 false);
+                 "restart the game.",
+                 true);
   AddBoolSetting(performance.items, "metal_render_pass_area_from_scissor", "Limit Render Pass Area",
                  "Each draw and render target copy pass only loads and stores the part of "
                  "the render target it touches, instead of the whole 1280x2048 surface, "
