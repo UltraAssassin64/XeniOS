@@ -3872,12 +3872,15 @@ Option A: every file brought over from `xenios-jp/XeniOS` at commit `0761cac73` 
 - Boot animation (owner's request, 2026-12-05): own names
   `xenia/ui/boot_video_ios.{h,mm}` (`XeniaBootVideoView`, `XeniaPlayBootVideo`,
   `XeniaBundledBootVideo`), cvar `ios_boot_animation`, bundle folder `ui_boot`
-  (assets/boot/boot_light.mp4, boot_dark.mp4 later), VC `playBootAnimation`,
+  (assets/boot/boot_light.mp4, boot_dark.mp4), VC `playBootAnimation`,
   `bootAnimationURL`, `bootAnimationHoldsController`, `boot_video_active_`,
   `boot_video_wait_release_`.
 - Boot animation in the ui folders: `UIAssetFolder::kBootLight`, `kBootDark`
   (folders `ui/boot_light`, `ui/boot_dark`, [boot] in ui.toml),
   `IsBootFolder`, `IsSoundFolder`; page `isBoot`.
+- Boot animation in landscape (owner's request, 2026-12-06):
+  `xe_request_boot_landscape_orientation`, `xe_release_boot_orientation`.
+- Auto-Enable JIT after the boot animation (2026-12-06): `auto_jit_after_boot_`.
 - UI feedback round (2026-12-05): `has_original`, `original_bool`,
   `original_choice`, `original_string` (IOSConfigItem); `kRestoreUIUpdateBackup`,
   `kXeniaUIDefaultsVersionKey`, `kXeniaUIUpdateBackupKey`,
