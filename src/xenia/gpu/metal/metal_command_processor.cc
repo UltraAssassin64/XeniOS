@@ -13498,9 +13498,10 @@ void MetalCommandProcessor::UpdateSpirvSystemConstantValues(
       regs.Get<float>(XE_GPU_REG_VGT_HOS_MAX_TESS_LEVEL) + 1.0f;
   spirv_tessellation_constants_.tessellation_factor_range[0] = tess_factor_min;
   spirv_tessellation_constants_.tessellation_factor_range[1] = tess_factor_max;
-  auto vgt_dma_size = regs.Get<reg::VGT_DMA_SIZE>();
+  // The endian the primitive processor chose (kNone for auto draws), not the
+  // raw VGT_DMA_SIZE.swap_mode (upstream 2f5e57d15: FIFA 07/08 nets, grass).
   spirv_tessellation_constants_.vertex_index_endian =
-      static_cast<uint32_t>(vgt_dma_size.swap_mode);
+      static_cast<uint32_t>(index_endian);
   spirv_tessellation_constants_.vertex_index_offset =
       regs[XE_GPU_REG_VGT_INDX_OFFSET];
   spirv_tessellation_constants_.vertex_index_min_max[0] =
