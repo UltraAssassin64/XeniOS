@@ -351,13 +351,8 @@ constexpr BuiltInTitleSetting kBuiltInTitleSettings[] = {
     // it is found, the title runs with each change made in that span that
     // can be switched off as it was in 9707. Each can be turned back on in
     // the title's own settings to find the one at fault.
-    {0x5343080B, "alertable_wait_signalled_first", "false"},
-    {0x5343080B, "event_return_previous_state", "false"},
-    {0x5343080B, "timer_past_due_fires_now", "false"},
-    {0x5343080B, "apple_spinlock_backoff", "false"},
-    {0x5343080B, "xma_store_work_buffer", "false"},
-    {0x5343080B, "accurate_base_priority", "false"},
-    {0x5343080B, "apu_worker_interactive_qos", "false"},
+    // Bisect step 1: the kernel timing and audio priority changes are back
+    // on for this title; the rest stay as in 9707.
     {0x5343080B, "game_main_threads_high_priority", "false"},
     {0x5343080B, "multi_wait_event_driven", "false"},
     {0x5343080B, "sleep_zero_backoff_alertable", "false"},
