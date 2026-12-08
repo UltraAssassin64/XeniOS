@@ -13386,10 +13386,12 @@ void MetalCommandProcessor::UpdateSpirvSystemConstantValues(
                                          << swizzle_shift;
 
       // Integer textures (num_format): the width of their components in
-      // bytes, for the shader's integer scale, in the bits 24:27 (even) or
-      // 28:31 (odd) the swizzles leave free. Only formats with 8 or 16 bits in
-      // every component, and not with a constant 1 in the swizzle, which must
-      // stay 1.
+      // bytes, for the shader's integer scale, in the bits 24:25 (even) or
+      // 28:29 (odd) the swizzles leave free, and whether the fetch constant's
+      // mag and min filters are point in the bits 26 and 27 (even) or 30 and
+      // 31 (odd), for rounding. Only formats with 8 or 16 bits in every
+      // component. The shader leaves components that the swizzle makes a
+      // constant 0 or 1 unscaled.
       xenos::xe_gpu_texture_fetch_t texture_fetch = regs.GetTextureFetch(i);
       if (texture_fetch.num_format) {
         uint32_t texture_integer_bytes = 0;
@@ -13411,11 +13413,12 @@ void MetalCommandProcessor::UpdateSpirvSystemConstantValues(
           default:
             break;
         }
-        for (uint32_t swizzle_component = 0; swizzle_component < 4;
-             ++swizzle_component) {
-          if (((texture_fetch.swizzle >> (3 * swizzle_component)) & 7) ==
-              xenos::XE_GPU_TEXTURE_SWIZZLE_1) {
-            texture_integer_bytes = 0;
+        if (texture_integer_bytes) {
+          if (texture_fetch.mag_filter == xenos::TextureFilter::kPoint) {
+            texture_integer_bytes |= UINT32_C(1) << 2;
+          }
+          if (texture_fetch.min_filter == xenos::TextureFilter::kPoint) {
+            texture_integer_bytes |= UINT32_C(1) << 3;
           }
         }
         consts.texture_swizzles[i >> 1] |= texture_integer_bytes

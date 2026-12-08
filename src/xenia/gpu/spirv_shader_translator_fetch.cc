@@ -2439,10 +2439,19 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
 
         // Integer textures (fetch constant word 3 bit 0, num_format): the
         // console returns the components' bits as integers, while the host
-        // texture is unorm (or snorm for signed components). The CPU puts the
-        // component width in bits 24:27 (even fetch constant) or 28:31 (odd)
-        // of the host swizzle word, which only uses bits 0:23: 0 for none (the
-        // other textures, an exact 1.0 here), 1 for 8 bits, 2 for 16 bits.
+        // texture is unorm (or snorm for signed components). The CPU puts a
+        // 4-bit field in bits 24:27 (even fetch constant) or 28:31 (odd) of
+        // the host swizzle word, which only uses bits 0:23. Bits 0:1 are the
+        // component width: 0 for none (the other textures, an exact 1.0 here),
+        // 1 for 8 bits, 2 for 16 bits. Bit 2 is set if the fetch constant's
+        // mag filter is point, bit 3 if its min filter is point.
+        // Components that the swizzle makes a constant 0 or 1 (bit 2 of their
+        // 3 swizzle bits) aren't scaled: a constant 1 must stay 1 (Splinter
+        // Cell: Conviction reads its depth as k_16_16 integers with an XY11
+        // swizzle, and the whole texture used to be left as 0...1 fractions).
+        // Point sampled integer results are rounded to whole numbers, as on
+        // the console, so float error in unorm -> float * 65535 can't make
+        // floor() or bit extraction in the guest shader off by one.
         // Unsigned components are scaled by 2^bits - 1, signed and biased ones
         // by 2^(bits - 1) - 1, as XeniOS HEAD. Computed on the CPU, rather
         // than from the format in the shader, which made a 16-texture
@@ -2456,15 +2465,56 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               builder_->makeIntConstant(fetch_constant_index >> 3));
           id_vector_temp_.push_back(
               builder_->makeIntConstant((fetch_constant_index >> 1) & 3));
+          spv::Id integer_swizzle_word = builder_->createLoad(
+              builder_->createAccessChain(spv::StorageClassUniform,
+                                          uniform_system_constants_,
+                                          id_vector_temp_),
+              spv::NoPrecision);
+          uint32_t integer_field_offset = 24 + 4 * (fetch_constant_index & 1);
           spv::Id integer_bytes = builder_->createTriOp(
-              spv::OpBitFieldUExtract, type_uint_,
-              builder_->createLoad(
-                  builder_->createAccessChain(spv::StorageClassUniform,
-                                              uniform_system_constants_,
-                                              id_vector_temp_),
-                  spv::NoPrecision),
-              builder_->makeUintConstant(24 + 4 * (fetch_constant_index & 1)),
-              builder_->makeUintConstant(4));
+              spv::OpBitFieldUExtract, type_uint_, integer_swizzle_word,
+              builder_->makeUintConstant(integer_field_offset),
+              builder_->makeUintConstant(2));
+          // Whether the fetch is point sampled, from the instruction's filters
+          // where they're explicit, from the fetch constant otherwise.
+          // Linear filtering gives fractional values, left as they are.
+          bool integer_round_never = false;
+          spv::Id integer_round = spv::NoResult;
+          auto integer_filter_point =
+              [&](xenos::TextureFilter filter, uint32_t fetch_constant_bit) {
+                if (filter == xenos::TextureFilter::kPoint) {
+                  return;
+                }
+                if (filter != xenos::TextureFilter::kUseFetchConst) {
+                  integer_round_never = true;
+                  return;
+                }
+                spv::Id is_point = builder_->createBinOp(
+                    spv::OpINotEqual, type_bool_,
+                    builder_->createBinOp(
+                        spv::OpBitwiseAnd, type_uint_, integer_swizzle_word,
+                        builder_->makeUintConstant(
+                            UINT32_C(1)
+                            << (integer_field_offset + fetch_constant_bit))),
+                    const_uint_0_);
+                integer_round =
+                    integer_round != spv::NoResult
+                        ? builder_->createBinOp(spv::OpLogicalAnd, type_bool_,
+                                                integer_round, is_point)
+                        : is_point;
+              };
+          integer_filter_point(instr.attributes.mag_filter, 2);
+          integer_filter_point(instr.attributes.min_filter, 3);
+          if (!integer_round_never) {
+            // Integer textures only.
+            spv::Id is_integer = builder_->createBinOp(
+                spv::OpINotEqual, type_bool_, integer_bytes, const_uint_0_);
+            integer_round =
+                integer_round != spv::NoResult
+                    ? builder_->createBinOp(spv::OpLogicalAnd, type_bool_,
+                                            integer_round, is_integer)
+                    : is_integer;
+          }
           // 2^(8 * bytes) - 1: 0, 255 or 65535, at least 1.
           spv::Id integer_unsigned_max = builder_->createBinOp(
               spv::OpISub, type_uint_,
@@ -2502,12 +2552,33 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                                       swizzled_signs[integer_component_index],
                                       builder_->makeUintConstant(1)),
                 builder_->makeUintConstant(2));
-            result[integer_component_index] =
+            // Constant 0 or 1 from the swizzle (bit 2 of the component's 3
+            // host swizzle bits): exactly 1.0 as the scale.
+            spv::Id integer_component_constant = builder_->createBinOp(
+                spv::OpINotEqual, type_bool_,
+                builder_->createBinOp(
+                    spv::OpBitwiseAnd, type_uint_, integer_swizzle_word,
+                    builder_->makeUintConstant(
+                        UINT32_C(1) << (3 * 4 * (fetch_constant_index & 1) +
+                                        3 * integer_component_index + 2))),
+                const_uint_0_);
+            spv::Id integer_component_scaled =
                 builder_->createNoContractionBinOp(
                     spv::OpFMul, type_float_, result[integer_component_index],
                     builder_->createTriOp(
                         spv::OpSelect, type_float_, integer_sign_signed,
                         integer_signed_scale, integer_unsigned_scale));
+            if (integer_round != spv::NoResult) {
+              integer_component_scaled = builder_->createTriOp(
+                  spv::OpSelect, type_float_, integer_round,
+                  builder_->createUnaryBuiltinCall(
+                      type_float_, ext_inst_glsl_std_450_,
+                      GLSLstd450RoundEven, integer_component_scaled),
+                  integer_component_scaled);
+            }
+            result[integer_component_index] = builder_->createTriOp(
+                spv::OpSelect, type_float_, integer_component_constant,
+                result[integer_component_index], integer_component_scaled);
           }
         }
 
