@@ -5990,7 +5990,10 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
                        " [{}, tiles {}-{}{}]",
                        transfer.source->key().GetDebugName(),
                        transfer.start_tiles, transfer.end_tiles,
-                       transfer.host_depth_source ? ", host depth" : "");
+                       transfer.host_depth_source == render_targets[i]
+                           ? ", host depth from this target (depth save pass)"
+                       : transfer.host_depth_source ? ", host depth"
+                                                    : "");
       }
       XELOGI("Frame detail transfer to {}{}{}:{}",
              render_targets[i]->key().GetDebugName(),
