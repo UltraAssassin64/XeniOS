@@ -5044,7 +5044,7 @@ frames are silence, so priority can't help; it needs less CPU work. The GPU
 items considered (texture load upload blit, 1280x736 rt transfer) were dropped:
 their pass "total" times are spans overlapping other GPU work.
 New cvar context_drop_stores_across_memory_access (default off, on for GTA IV
-545407F2 through kBuiltInTitleSettings): ContextPromotionPass's dead store
+545407F2: seeded into its game config through kBuiltinGameDefaults so the game settings toggle shows it; a kBuiltInTitleSettings entry was invisible there and its runs 2026-12-09 08-52/09-29 never had it off): ContextPromotionPass's dead store
 removal no longer keeps integer/float register stores in front of every guest
 memory access (upstream Xenia never kept them; XeniOS added it for guest
 exception handlers reading registers after a fault, which nothing here uses:
