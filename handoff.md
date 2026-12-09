@@ -5023,3 +5023,15 @@ with `grep -a` rather than reading them whole. Log line prefixes: `i>` info,
 - The unnamed busy thread is the app's main (UI) thread: 18-45% of a core in game, rising after the throttle. Burst samples: private (redacted) framework code, CoreGraphics path drawing, bzero, vm_deallocate, stat; the rest idle in mach_msg2_trap. The Metal performance HUD is on in every one of M's runs (prime suspect: it draws text with CoreGraphics on the main thread); the touch controls overlay also redraws with CoreGraphics on every touch.
 - Metal present: 60 presents/s while the game runs at 30 fps, ~4 s of each 4 s spent waiting for a drawable.
 - Next build: unnamed threads sampled with callers (frame-pointer walk) on a helper thread, 64 samples over 2 s, logged as "Unnamed thread #ID ...: code < caller << nearest app caller".
+
+## Arkham Asylum music: culprit found (2026-12-09)
+
+Bisect builds 9816 (kernel timing + audio priority switches back on: music fine) and 9817 (plus thread priority and Sleep(0) switches: broken), then in-app toggles on 9817, showed the culprit is `multi_wait_event_driven`. Asylum's built-in settings now hold only that switch (off); it stays on for every other game. In the broken run the host Audio Worker never blocked (waits 0% vs 42% with it off). The exact guest wait that misbehaves is not identified yet; suspect is single vs multi waiters racing for the same auto-reset object, which polling used to settle in the single waiter's favour.
+
+### Real fix attempt (diagnostic build)
+
+`multi_wait_single_waiters_first` (on, "Single Waiters Take Signals First"): with event-driven multi-waits, a signal only one waiter can take (auto-reset event, semaphore count, mutant release) is not offered to multi-waiters while a thread waits on that object alone (`single_waiters_` counts threads in PosixConditionBase::Wait), which is what the 1 ms polling did in practice. Multi-waiters keep their 1 ms fallback. `multi_wait_log` (off, "Log Waits on Several Objects") logs per-thread multi-wait counts every 4 s, including "took a signal a single waiter was waiting for". Asylum's built-in override is removed in this build to test the fix.
+
+### Second attempt: audio worker polls
+
+Build 9819: single waiters first held back 0 signals (theory wrong). Only two threads do multi-object waits in Asylum: the host Audio Worker (9 handles, ~375 callbacks/s per client in both modes, so that rate is not the cause) and one guest audio thread (3 objects). M: with event-driven off, stutters no longer trigger the effect. New `apu_worker_event_driven_wait` (off, "Wake the Audio Worker at Once"): the audio worker keeps the 1 ms polling multi-wait (`SetCurrentThreadMultiWaitPolls`), all other threads stay event-driven, so GTA IV keeps its main-thread gain.

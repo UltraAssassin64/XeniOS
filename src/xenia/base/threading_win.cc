@@ -641,5 +641,7 @@ Thread* Thread::GetCurrentThread() {
 
 void Thread::Exit(int exit_code) { ExitThread(exit_code); }
 
+void SetCurrentThreadMultiWaitPolls(bool polls) {}
+
 }  // namespace threading
 }  // namespace xe
