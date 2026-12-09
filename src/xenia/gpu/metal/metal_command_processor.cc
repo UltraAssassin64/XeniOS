@@ -1121,6 +1121,10 @@ MetalCommandProcessor::~MetalCommandProcessor() {
     current_render_encoder_ = nullptr;
     metal_gpu_pass_record_ = nullptr;
   }
+  if (current_render_pass_descriptor_) {
+    current_render_pass_descriptor_->release();
+    current_render_pass_descriptor_ = nullptr;
+  }
   if (current_command_buffer_) {
     current_command_buffer_->release();
     current_command_buffer_ = nullptr;
@@ -2706,6 +2710,10 @@ void MetalCommandProcessor::ShutdownContext() {
     current_render_encoder_->release();
     current_render_encoder_ = nullptr;
     metal_gpu_pass_record_ = nullptr;
+  }
+  if (current_render_pass_descriptor_) {
+    current_render_pass_descriptor_->release();
+    current_render_pass_descriptor_ = nullptr;
   }
   if (current_command_buffer_) {
     current_command_buffer_->release();
@@ -9059,7 +9067,10 @@ void MetalCommandProcessor::EndRenderEncoder() {
   metal_gpu_pass_record_ = nullptr;
   current_render_area_width_ = 0;
   current_render_area_height_ = 0;
-  current_render_pass_descriptor_ = nullptr;
+  if (current_render_pass_descriptor_) {
+    current_render_pass_descriptor_->release();
+    current_render_pass_descriptor_ = nullptr;
+  }
   ResetMslRenderEncoderStateCache();
 }
 
@@ -9389,6 +9400,15 @@ void MetalCommandProcessor::BeginCommandBuffer() {
     current_render_encoder_->setLabel(
         NS::String::string("XeniaRenderEncoder", NS::UTF8StringEncoding));
     ff_blend_factor_valid_ = false;
+    // Held while the encoder is open: the render target cache releases its
+    // descriptor when the targets change and makes a new one, which could
+    // otherwise get the freed one's address and pass as the open pass's
+    // (Spider-Man: Edge of Time drew a shadow map's clear and its transfers
+    // into the top-left of the HDR scene that way).
+    pass_descriptor->retain();
+    if (current_render_pass_descriptor_) {
+      current_render_pass_descriptor_->release();
+    }
     current_render_pass_descriptor_ = pass_descriptor;
     UseRenderEncoderAttachmentHeaps(pass_descriptor);
     if (metal_perf_counters.frame_detail_frames.load(
