@@ -206,6 +206,91 @@ static bool XeniaIsDeveloperBuild() {
 #endif
 }
 
+// Where this build came from: the CI workflow stamps the run, pull request,
+// branch and commit into Info.plist (XeniOSCI* keys). A local build has none.
+static NSString* XeniaInfoString(NSString* key) {
+  id value = [[NSBundle mainBundle] objectForInfoDictionaryKey:key];
+  if ([value isKindOfClass:[NSString class]]) {
+    return [(NSString*)value stringByTrimmingCharactersInSet:
+                                 [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  }
+  if ([value respondsToSelector:@selector(stringValue)]) {
+    return [value stringValue];
+  }
+  return @"";
+}
+
+// "XeniOS 0.3.0 · Build 9830".
+static NSString* XeniaBuildInfoTitle() {
+  NSString* version = XeniaInfoString(@"CFBundleShortVersionString");
+  NSString* build = XeniaInfoString(@"CFBundleVersion");
+  if (version.length == 0 || [version isEqualToString:@"1.0"]) {
+    version = [NSString stringWithUTF8String:XE_BUILD_VERSION];
+  }
+  if (build.length == 0 || [build isEqualToString:@"1"]) {
+    build = [NSString stringWithUTF8String:XE_BUILD_NUMBER];
+  }
+  return [NSString stringWithFormat:@"XeniOS %@ · Build %@", version, build];
+}
+
+// One line per fact: pull request, branch, commit, CI run, build time.
+static NSString* XeniaBuildInfoDetails() {
+  NSMutableArray<NSString*>* lines = [NSMutableArray array];
+  NSString* pr = XeniaInfoString(@"XeniOSCIPullRequest");
+  NSString* pr_title = XeniaInfoString(@"XeniOSCIPullRequestTitle");
+  NSString* branch = XeniaInfoString(@"XeniOSCIBranch");
+  NSString* commit = XeniaInfoString(@"XeniOSCICommit");
+  NSString* run = XeniaInfoString(@"XeniOSCIRunNumber");
+  NSString* attempt = XeniaInfoString(@"XeniOSCIRunAttempt");
+  NSString* run_id = XeniaInfoString(@"XeniOSCIRunId");
+  NSString* built_at = XeniaInfoString(@"XeniOSCIBuildDate");
+  if (pr.length > 0) {
+    [lines addObject:pr_title.length > 0
+                         ? [NSString stringWithFormat:@"Pull request #%@: %@", pr, pr_title]
+                         : [NSString stringWithFormat:@"Pull request #%@", pr]];
+  } else if (run.length > 0) {
+    [lines addObject:@"Pull request: none (built from a branch push)"];
+  }
+  if (branch.length == 0) {
+    branch = [NSString stringWithUTF8String:XE_BUILD_BRANCH];
+  }
+  if (branch.length > 0) {
+    [lines addObject:[NSString stringWithFormat:@"Branch: %@", branch]];
+  }
+  if (commit.length == 0) {
+    commit = [NSString stringWithUTF8String:XE_BUILD_COMMIT_SHORT];
+  } else if (commit.length > 9) {
+    commit = [commit substringToIndex:9];
+  }
+  if (commit.length > 0) {
+    [lines addObject:[NSString stringWithFormat:@"Commit: %@", commit]];
+  }
+  if (run.length > 0) {
+    NSMutableString* run_line = [NSMutableString stringWithFormat:@"CI run: #%@", run];
+    if (attempt.length > 0 && ![attempt isEqualToString:@"1"]) {
+      [run_line appendFormat:@" (attempt %@)", attempt];
+    }
+    if (run_id.length > 0) {
+      [run_line appendFormat:@", id %@", run_id];
+    }
+    [lines addObject:run_line];
+  } else {
+    [lines addObject:@"CI run: none (built locally)"];
+  }
+  if (built_at.length > 0) {
+    NSISO8601DateFormatter* parser = [[[NSISO8601DateFormatter alloc] init] autorelease];
+    NSDate* date = [parser dateFromString:built_at];
+    if (date) {
+      NSDateFormatter* formatter = [[[NSDateFormatter alloc] init] autorelease];
+      formatter.dateStyle = NSDateFormatterMediumStyle;
+      formatter.timeStyle = NSDateFormatterShortStyle;
+      built_at = [formatter stringFromDate:date];
+    }
+    [lines addObject:[NSString stringWithFormat:@"Built: %@", built_at]];
+  }
+  return [lines componentsJoinedByString:@"\n"];
+}
+
 // Works out Developer Mode (ios_developer_mode: auto, on or off) and stores it
 // for xe::IsDeveloperMode(). Called at startup, after the config is read, and
 // whenever the settings are saved.
@@ -755,6 +840,8 @@ enum class IOSConfigAction {
   kRestoreUIUpdateBackup,
   // Shows the achievement pop-up and plays its sound, unlocking nothing.
   kTestAchievement,
+  // Settings > About This Build: copies the build's details.
+  kCopyBuildInfo,
 };
 
 struct IOSConfigChoice {
@@ -4767,7 +4854,15 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
   // ui.toml may have been edited in Files: its settings show as rows.
   XeniaSyncUIAssetSettings(true);
 
-  // First, so a capture is a tap away during the game.
+  // First, so it's clear which build (and which pull request) is installed.
+  IOSConfigSection about;
+  about.title = "About This Build";
+  about.footer = "Tap to copy these details, for example to note which build a test ran on.";
+  AddActionSetting(about.items, IOSConfigAction::kCopyBuildInfo,
+                   XeniaBuildInfoTitle().UTF8String, XeniaBuildInfoDetails().UTF8String);
+  sections.push_back(std::move(about));
+
+  // Then frame capture, so a capture is a tap away during the game.
   IOSConfigSection frame_capture;
   frame_capture.title = "Frame Capture";
   frame_capture.footer =
@@ -10636,6 +10731,13 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
         break;
       case IOSConfigAction::kChooseAchievementSound: {
         [self openAssetFolder:UIAssetFolder::kAchievementSounds];
+      } break;
+      case IOSConfigAction::kCopyBuildInfo: {
+        [UIPasteboard generalPasteboard].string =
+            [NSString stringWithFormat:@"%@\n%@", XeniaBuildInfoTitle(), XeniaBuildInfoDetails()];
+        xe_present_ok_alert(self, @"Build Details Copied",
+                            @"The build number, pull request, branch, commit and CI run are on "
+                            @"the clipboard.");
       } break;
       case IOSConfigAction::kTestAchievement: {
         __block XeniaConfigViewController* weak_self = self;

@@ -642,6 +642,12 @@ jobs:
 
       - name: Prepare artifacts
         id: prepare_artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_PR_NUMBER: ${{ github.event.pull_request.number }}
+          CI_PR_TITLE: ${{ github.event.pull_request.title }}
+          CI_HEAD_REF: ${{ github.head_ref }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           app_bundle="$(find build/bin/iOS-ARM64/Release -maxdepth 1 -name '*.app' -type d | head -n 1)"
           if [ -z "$app_bundle" ]; then
@@ -650,6 +656,37 @@ jobs:
           fi
 
           ./tools/build_apple_release.sh --platform ios --stamp-bundle "$app_bundle"
+
+          # Where this build came from, shown in Settings > About This Build
+          # and logged at startup: the CI run, the pull request (for a push,
+          # the open pull request whose branch it is, if any), the branch and
+          # the branch's commit (not the pull request's merge commit).
+          ci_pr="${CI_PR_NUMBER}"
+          ci_pr_title="${CI_PR_TITLE}"
+          ci_branch="${CI_HEAD_REF:-${GITHUB_REF_NAME}}"
+          ci_commit="${CI_HEAD_SHA:-${GITHUB_SHA}}"
+          if [ -z "$ci_pr" ] && [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&head=${GITHUB_REPOSITORY_OWNER}:${GITHUB_REF_NAME}&per_page=1" 2>/dev/null || true)"
+            ci_pr="$(printf '%s' "$pr_json" | jq -r '.[0].number // empty' 2>/dev/null || true)"
+            ci_pr_title="$(printf '%s' "$pr_json" | jq -r '.[0].title // empty' 2>/dev/null || true)"
+          fi
+          info_plist="$app_bundle/Info.plist"
+          set_info() {
+            plutil -remove "$1" "$info_plist" >/dev/null 2>&1 || true
+            if [ -n "$2" ]; then
+              plutil -insert "$1" -string "$2" "$info_plist"
+            fi
+          }
+          set_info XeniOSCIRunNumber "${GITHUB_RUN_NUMBER}"
+          set_info XeniOSCIRunAttempt "${GITHUB_RUN_ATTEMPT}"
+          set_info XeniOSCIRunId "${GITHUB_RUN_ID}"
+          set_info XeniOSCIEvent "${GITHUB_EVENT_NAME}"
+          set_info XeniOSCIPullRequest "$ci_pr"
+          set_info XeniOSCIPullRequestTitle "$ci_pr_title"
+          set_info XeniOSCIBranch "$ci_branch"
+          set_info XeniOSCICommit "$ci_commit"
+          set_info XeniOSCIBuildDate "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "Build origin: run ${GITHUB_RUN_NUMBER}, PR ${ci_pr:-none}, branch ${ci_branch}, commit ${ci_commit}"
 
           # Test builds have Developer Mode on by default (Settings > Developer
           # Mode > Automatic); release builds, which lack this key, have it off.
@@ -682,7 +719,7 @@ jobs:
           fi
 
           # Name the IPA and the uploaded artifact after the app version and
-          # build number (e.g. 0.2.9-9520) so builds can be told apart once
+          # build number (e.g. 0.3.0-9520) so builds can be told apart once
           # downloaded.
           app_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_bundle/Info.plist")"
           app_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_bundle/Info.plist")"
