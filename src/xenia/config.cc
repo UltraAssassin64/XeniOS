@@ -351,12 +351,9 @@ constexpr BuiltInTitleSetting kBuiltInTitleSettings[] = {
     // it is found, the title runs with each change made in that span that
     // can be switched off as it was in 9707. Each can be turned back on in
     // the title's own settings to find the one at fault.
-    // Bisect step 1: the kernel timing and audio priority changes are back
-    // on for this title; the rest stay as in 9707.
-    {0x5343080B, "game_main_threads_high_priority", "false"},
-    {0x5343080B, "multi_wait_event_driven", "false"},
-    {0x5343080B, "sleep_zero_backoff_alertable", "false"},
-    {0x5343080B, "sleep_zero_backoff_from_return", "false"},
+    // Bisect step 2: step 1 (kernel timing, audio priority) cleared, and the
+    // thread priority and wait/sleep changes are back on too; the JIT
+    // changes below stay as in 9707.
     {0x5343080B, "a64_loop_header_fpcr", "false"},
     {0x5343080B, "a64_mmio_call_in_tail", "false"},
     {0x5343080B, "a64_stack_skip_mmio_check", "false"},
