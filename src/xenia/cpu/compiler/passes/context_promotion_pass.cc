@@ -42,6 +42,20 @@ DEFINE_bool(
     "through guest context memory. Forced off by disable_context_promotion.",
     "CPU");
 
+// Off by default: upstream XeniOS keeps integer register stores in front of
+// every guest memory access, in case a guest exception handler reads the
+// registers after a fault. Turned on per title (config.cc built-in settings)
+// where that is known not to matter, as for GTA IV, whose audio mixing thread
+// runs out of CPU time on throttled iPhones.
+DEFINE_bool(
+    context_drop_stores_across_memory_access, false,
+    "Strip an integer/float register store to the guest context when the same "
+    "register is stored again later in the block, even with a guest memory "
+    "access in between (as upstream Xenia does). Off keeps those stores so a "
+    "guest exception handler sees the registers as of the faulting access. "
+    "Applies to code compiled after the change.",
+    "CPU");
+
 DECLARE_bool(disable_context_promotion);
 
 namespace xe {
@@ -234,7 +248,8 @@ void ContextPromotionPass::RemoveDeadStoresBlock(Block* block) {
     if (i->opcode->flags & (OPCODE_FLAG_VOLATILE | OPCODE_FLAG_BRANCH)) {
       // Volatile instruction - requires all context values be flushed.
       validity.reset();
-    } else if (i->opcode->flags & OPCODE_FLAG_MEMORY) {
+    } else if ((i->opcode->flags & OPCODE_FLAG_MEMORY) &&
+               !cvars::context_drop_stores_across_memory_access) {
       // A guest access can fault, and the guest's handlers see the registers
       // in the context. Vector registers are left out, as keeping their stores
       // is what costs frame time.

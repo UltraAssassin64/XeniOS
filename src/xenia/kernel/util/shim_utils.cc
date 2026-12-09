@@ -336,6 +336,49 @@ uint64_t SampleHostPcOfPort(uint64_t kernel_call_system_id) {
   return kernel_call_host_pc;
 }
 
+// The program counter, link register and the return addresses of the frame
+// pointer chain of another thread, read while it is stopped (no allocation or
+// lock while it is). Frame records are followed only upward within 8 MB of
+// its stack pointer. Returns how many were written to pcs. Apple ARM64 only.
+int SampleHostStackOfPort(uint64_t system_id, uint64_t* pcs, int max_pcs) {
+  int count = 0;
+#if XE_PLATFORM_APPLE && XE_ARCH_ARM64
+  const mach_port_t port = mach_port_t(system_id);
+  if (!port || port == xe::threading::current_thread_system_id() ||
+      max_pcs < 2 || thread_suspend(port) != KERN_SUCCESS) {
+    return 0;
+  }
+  arm_thread_state64_t state;
+  mach_msg_type_number_t state_count = ARM_THREAD_STATE64_COUNT;
+  if (thread_get_state(port, ARM_THREAD_STATE64,
+                       reinterpret_cast<thread_state_t>(&state),
+                       &state_count) == KERN_SUCCESS) {
+    constexpr uint64_t kPointerMask = 0x0000000FFFFFFFFFull;
+    pcs[count++] = uint64_t(arm_thread_state64_get_pc(state)) & kPointerMask;
+    pcs[count++] = uint64_t(arm_thread_state64_get_lr(state)) & kPointerMask;
+    const uint64_t sp = uint64_t(arm_thread_state64_get_sp(state));
+    uint64_t fp = uint64_t(arm_thread_state64_get_fp(state));
+    uint64_t lowest = sp;
+    while (count < max_pcs && fp >= lowest && fp < sp + (8u << 20) &&
+           !(fp & 15)) {
+      const uint64_t* record = reinterpret_cast<const uint64_t*>(fp);
+      const uint64_t return_address = record[1] & kPointerMask;
+      if (!return_address) {
+        break;
+      }
+      // A leaf with a frame record repeats the link register.
+      if (return_address != pcs[count - 1]) {
+        pcs[count++] = return_address;
+      }
+      lowest = fp + 16;
+      fp = record[0];
+    }
+  }
+  thread_resume(port);
+#endif
+  return count;
+}
+
 uint64_t SampleKernelCallHostPc(
     xe::threading::Thread* kernel_call_host_thread) {
   return SampleHostPcOfPort(kernel_call_host_thread->system_id());
@@ -961,6 +1004,25 @@ const std::string& CachedHostSymbol(uint64_t pc, bool short_name) {
   }
   return it->second;
 }
+
+// Whether a host address is in the app's own executable (not a system
+// library such as Metal's driver or libc). Report thread only.
+bool CachedHostInApp(uint64_t pc) {
+  static const void* app_base = []() -> const void* {
+    Dl_info self;
+    return dladdr(reinterpret_cast<const void*>(&CachedHostInApp), &self)
+               ? self.dli_fbase
+               : nullptr;
+  }();
+  static std::unordered_map<uint64_t, bool> cache;
+  auto [it, inserted] = cache.try_emplace(pc, false);
+  if (inserted) {
+    Dl_info symbol;
+    it->second = app_base && dladdr(reinterpret_cast<void*>(pc), &symbol) &&
+                 symbol.dli_fbase == app_base;
+  }
+  return it->second;
+}
 }  // namespace
 #endif  // XE_PLATFORM_APPLE && XE_ARCH_ARM64
 
@@ -968,6 +1030,15 @@ void LogGuestThreadHotspots(xe::threading::Thread* report_thread) {
   if (!cvars::log_guest_thread_hotspots || !xe::IsDeveloperMode() ||
       !kernel_state()) {
     return;
+  }
+  if (auto* processor = kernel_state()->processor()) {
+    if (auto* backend = processor->backend()) {
+      const std::string physical_access_report =
+          backend->PhysicalAccessReport();
+      if (!physical_access_report.empty()) {
+        XELOGI("{}", physical_access_report);
+      }
+    }
   }
 #if XE_PLATFORM_APPLE && XE_ARCH_ARM64
   // The thread the reports are for (GPU Commands) is sampled apart: a helper
@@ -981,6 +1052,18 @@ void LogGuestThreadHotspots(xe::threading::Thread* report_thread) {
   static std::unordered_map<uint64_t, uint32_t> self_window_pcs;
   static uint32_t self_window_samples = 0;
   static std::string self_name;
+  // Each sample's call stack since the last report (at most 8192), for the
+  // time in each of our functions including what they call, and the time in
+  // system code (the Metal driver, libc, waits) by which of ours called it.
+  constexpr int kSelfStackDepth = 32;
+  struct SelfStack {
+    uint64_t pcs[kSelfStackDepth];
+    int count;
+  };
+  static std::vector<SelfStack> self_window_stacks;
+  static std::map<std::string, uint32_t> self_inclusive_total;
+  static std::map<std::string, uint32_t> self_system_by_caller_total;
+  static uint32_t self_stack_total = 0;
   static std::atomic<uint64_t> self_last_report_ms{0};
   self_last_report_ms.store(Clock::QueryHostUptimeMillis());
   if (self_name.empty()) {
@@ -995,11 +1078,17 @@ void LogGuestThreadHotspots(xe::threading::Thread* report_thread) {
           // Every 10 ms: stopping the thread to read it costs this thread
           // far more than the read (every 2 ms it took ~40% of a core).
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
-          const uint64_t pc = SampleHostPcOfPort(self_port);
-          if (!pc) {
+          SelfStack stack;
+          stack.count =
+              SampleHostStackOfPort(self_port, stack.pcs, kSelfStackDepth);
+          if (!stack.count) {
             continue;
           }
+          const uint64_t pc = stack.pcs[0];
           std::lock_guard<std::mutex> self_lock(self_mutex);
+          if (self_window_stacks.size() < 8192) {
+            self_window_stacks.push_back(stack);
+          }
           ++self_pcs[pc];
           ++self_samples;
           ++self_window_pcs[pc];
@@ -1049,6 +1138,78 @@ void LogGuestThreadHotspots(xe::threading::Thread* report_thread) {
     }
     log_self(self_copy, self_total, "since launch");
     log_self(self_window_copy, self_window_total, "since the last report");
+
+    std::vector<SelfStack> stacks;
+    {
+      std::lock_guard<std::mutex> self_lock(self_mutex);
+      stacks.swap(self_window_stacks);
+    }
+    std::map<std::string, uint32_t> inclusive_window;
+    std::map<std::string, uint32_t> system_by_caller_window;
+    for (const SelfStack& stack : stacks) {
+      // Each of our functions once per sample, however deep it recurs.
+      std::unordered_set<std::string> seen;
+      std::string first_app_caller;
+      for (int i = 0; i < stack.count; ++i) {
+        if (!CachedHostInApp(stack.pcs[i])) {
+          continue;
+        }
+        const std::string& symbol = CachedHostSymbol(stack.pcs[i], true);
+        const std::string name = symbol.empty() ? std::string("?") : symbol;
+        if (i && first_app_caller.empty()) {
+          first_app_caller = name;
+        }
+        if (seen.insert(name).second) {
+          ++inclusive_window[name];
+          ++self_inclusive_total[name];
+        }
+      }
+      if (!CachedHostInApp(stack.pcs[0])) {
+        const std::string& leaf = CachedHostSymbol(stack.pcs[0], true);
+        const std::string key =
+            (leaf.empty() ? std::string("?") : leaf) + " < " +
+            (first_app_caller.empty() ? std::string("?") : first_app_caller);
+        ++system_by_caller_window[key];
+        ++self_system_by_caller_total[key];
+      }
+    }
+    self_stack_total += uint32_t(stacks.size());
+    auto log_ranked = [](const std::map<std::string, uint32_t>& counts,
+                         uint32_t total, size_t limit) {
+      std::vector<std::pair<uint32_t, std::string>> sorted;
+      for (const auto& [name, count] : counts) {
+        sorted.emplace_back(count, name);
+      }
+      std::sort(sorted.rbegin(), sorted.rend());
+      std::string text;
+      for (size_t i = 0; i < std::min(sorted.size(), limit); ++i) {
+        text += fmt::format("{} {} {:.1f}%", i ? "," : "", sorted[i].second,
+                            100.0 * sorted[i].first / std::max(total, 1u));
+      }
+      return text;
+    };
+    if (!stacks.empty()) {
+      XELOGI(
+          "Host thread time inside each of our functions (with what they "
+          "call), {}, since the last report ({} samples):{}",
+          self_name, stacks.size(),
+          log_ranked(inclusive_window, uint32_t(stacks.size()), 40));
+      XELOGI(
+          "Host thread time in system code (Metal driver, libc, waits) by "
+          "our nearest caller, {}, since the last report ({} samples):{}",
+          self_name, stacks.size(),
+          log_ranked(system_by_caller_window, uint32_t(stacks.size()), 30));
+      XELOGI(
+          "Host thread time inside each of our functions, {}, since launch "
+          "({} samples):{}",
+          self_name, self_stack_total,
+          log_ranked(self_inclusive_total, self_stack_total, 40));
+      XELOGI(
+          "Host thread time in system code by our nearest caller, {}, since "
+          "launch ({} samples):{}",
+          self_name, self_stack_total,
+          log_ranked(self_system_by_caller_total, self_stack_total, 30));
+    }
   }
   auto& hotspot_global = xe::global_critical_region::mutex();
   if (!hotspot_global.try_lock()) {

@@ -24,6 +24,7 @@
 #include "third_party/xbyak_aarch64/xbyak_aarch64/xbyak_aarch64.h"
 
 DECLARE_bool(a64_lfs_exponent_test);
+DECLARE_bool(a64_count_physical_accesses);
 DECLARE_bool(a64_stfs_skip_quiet_test);
 DECLARE_bool(a64_lfs_quiet_unobserved);
 DECLARE_bool(a64_vmx_nan_fixup_in_tail);
@@ -312,6 +313,34 @@ inline bool NeedsPhysicalRemap() {
 inline void ApplyPhysicalRemapW0(A64Emitter& e,
                                  const Xbyak_aarch64::WReg& src) {
   using namespace Xbyak_aarch64;
+  uint64_t* site = cvars::a64_count_physical_accesses
+                       ? e.NewPhysicalAccessSite()
+                       : nullptr;
+  if (site) {
+    // The adjusted address and the count are both made in the tail, which
+    // only addresses at or above the bound reach. x1 and x2 are saved around
+    // the count on the stack, below sp, which stays 16-byte aligned.
+    auto& back = e.NewCachedLabel();
+    const int src_idx = src.getIdx();
+    auto& adjust = e.AddToTail(
+        [src_idx, site, &back](A64Emitter& e, Xbyak_aarch64::Label&) {
+          e.add(e.w0, WReg(src_idx), 1, 12);
+          e.stp(e.x1, e.x2, pre_ptr(e.sp, -16));
+          e.mov(e.x1, reinterpret_cast<uint64_t>(site));
+          e.ldr(e.x2, ptr(e.x1));
+          e.add(e.x2, e.x2, 1);
+          e.str(e.x2, ptr(e.x1));
+          e.ldp(e.x1, e.x2, post_ptr(e.sp, 16));
+          e.b(back);
+        });
+    e.cmp(src, e.w7);
+    e.b(HS, adjust);
+    if (src_idx != 0) {
+      e.mov(e.w0, src);
+    }
+    e.L(back);
+    return;
+  }
   e.cmp(src, e.w7);
   e.add(e.w17, src, 1, 12);  // + 0x1000 via LSL #12
   e.csel(e.w0, e.w17, src, HS);

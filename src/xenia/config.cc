@@ -68,6 +68,11 @@ constexpr BuiltinGameDefault kBuiltinGameDefaults[] = {
     {0x55530879, "GPU", "occlusion_query_enable", true},  // AC Revelations
     {0x5343080B, "GPU", "occlusion_query_enable", true},  // Arkham Asylum
     {0x57520802, "GPU", "occlusion_query_enable", true},  // Arkham City
+    // GTA IV: its audio mixing thread runs out of CPU time once the iPhone
+    // throttles (silent gaps); fewer register stores in its code help. Seeded
+    // into the game's settings so the toggle there shows it and can turn it
+    // off (a built-in title setting would be invisible to the game settings).
+    {0x545407F2, "CPU", "context_drop_stores_across_memory_access", true},
 };
 constexpr const char* kBuiltinGameDefaultsTable = "XeniOS_Defaults";
 
@@ -348,8 +353,9 @@ struct BuiltInTitleSetting {
 constexpr BuiltInTitleSetting kBuiltInTitleSettings[] = {
     // Batman: Arkham Asylum's music stalled with multi_wait_event_driven
     // (bisected on builds 9816/9817) until multi_wait_single_waiters_first.
-    // No title needs a built-in setting now; this entry matches no title.
-    {0, "", ""},
+    // Its music thread also stays at its own priority (the GTA IV audio
+    // priority boost was never tested with Asylum's music).
+    {0x5343080B, "game_audio_thread_high_priority", "false"},
 };
 
 void ApplyBuiltInTitleSettings(uint32_t title_id) {

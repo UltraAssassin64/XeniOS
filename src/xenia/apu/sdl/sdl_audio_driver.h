@@ -38,6 +38,7 @@ class SDLAudioDriver : public AudioDriver {
   void Resume() override;
   void SetVolume(float volume) override { volume_ = volume; };
   void Shutdown() override;
+  PlaybackStats TakePlaybackStats() override;
 
  protected:
   static void SDLCallback(void* userdata, Uint8* stream, int len);
@@ -68,6 +69,11 @@ class SDLAudioDriver : public AudioDriver {
   std::queue<float*> frames_queued_ = {};
   std::stack<float*> frames_unused_ = {};
   std::mutex frames_mutex_ = {};
+  // Guarded by frames_mutex_.
+  bool submitted_any_ = false;
+  uint64_t stats_played_ = 0;
+  uint64_t stats_silent_ = 0;
+  uint32_t stats_lowest_queued_ = UINT32_MAX;
 };
 
 }  // namespace sdl

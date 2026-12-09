@@ -106,6 +106,13 @@ DEFINE_bool(
     "texture, where they go into a command buffer of their own (the draw's "
     "render pass is open). Fewer GPU passes and command buffers per frame.",
     "Metal");
+DEFINE_bool(
+    metal_texture_load_group_shared, true,
+    "With metal_texture_load_batching, also share one compute pass and one "
+    "blit pass among the textures a draw loads into the upload batch or the "
+    "current command buffer (after a resolve, or between render passes), "
+    "instead of two passes per texture there. Fewer GPU passes per frame.",
+    "Metal");
 
 namespace xe {
 namespace gpu {
@@ -551,6 +558,10 @@ void MetalTextureCache::EndTextureLoadGroup() {
     return;
   }
   load_group_command_buffer_ = nullptr;
+  const bool owns_command_buffer = load_group_owns_command_buffer_;
+  const bool in_upload_batch = load_group_in_upload_batch_;
+  load_group_owns_command_buffer_ = true;
+  load_group_in_upload_batch_ = false;
   ScopedAutoreleasePool autorelease_pool;
   if (load_group_compute_encoder_) {
     load_group_compute_encoder_->endEncoding();
@@ -597,6 +608,15 @@ void MetalTextureCache::EndTextureLoadGroup() {
         buffer->release();
       });
     }
+  }
+  if (!owns_command_buffer) {
+    // The upload batch's or the current command buffer: committed by its
+    // owner. Only the group's reference is dropped.
+    if (in_upload_batch) {
+      upload_batch_command_buffer_has_work_ = true;
+    }
+    cmd->release();
+    return;
   }
   cmd->addCompletedHandler(^(MTL::CommandBuffer* completed_cmd) {
     completed_cmd->release();
@@ -1134,19 +1154,47 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
   // Inside RequestTextures, loads that would each get a command buffer of
   // their own share one, with one compute pass and one blit pass for all
   // (metal_texture_load_batching).
+  // With metal_texture_load_group_shared, also loads going into the upload
+  // batch or the current command buffer.
   const bool use_load_group =
       cvars::metal_texture_load_batching && load_group_depth_ &&
-      use_blit_upload && !use_upload_batch && !use_current_command_buffer &&
-      !texture_resolution_scaled;
+      use_blit_upload && !texture_resolution_scaled &&
+      ((!use_upload_batch && !use_current_command_buffer) ||
+       cvars::metal_texture_load_group_shared);
+  // The command buffer a group in the upload batch or the current command
+  // buffer uses (nullptr: one of the group's own).
+  MTL::CommandBuffer* shared_group_command_buffer =
+      !use_load_group           ? nullptr
+      : use_upload_batch        ? upload_batch_command_buffer_
+      : use_current_command_buffer ? current_command_buffer
+                                   : nullptr;
+  if (load_group_command_buffer_ &&
+      (shared_group_command_buffer
+           ? load_group_command_buffer_ != shared_group_command_buffer
+           : !load_group_owns_command_buffer_)) {
+    // An open group in another command buffer: its passes end before this
+    // load's begin, in submission order.
+    EndTextureLoadGroup();
+  }
   MTL::CommandBuffer* cmd = nullptr;
   if (use_load_group) {
     if (!load_group_command_buffer_) {
-      load_group_command_buffer_ = queue->commandBuffer();
+      if (shared_group_command_buffer) {
+        load_group_command_buffer_ = shared_group_command_buffer;
+        load_group_owns_command_buffer_ = false;
+        load_group_in_upload_batch_ = use_upload_batch;
+      } else {
+        load_group_command_buffer_ = queue->commandBuffer();
+        load_group_owns_command_buffer_ = true;
+        load_group_in_upload_batch_ = false;
+      }
       if (load_group_command_buffer_) {
         load_group_command_buffer_->retain();
       }
     }
     cmd = load_group_command_buffer_;
+    metal_perf_counters.texture_loads_grouped.fetch_add(
+        1, std::memory_order_relaxed);
   } else if (use_upload_batch) {
     cmd = upload_batch_command_buffer_;
   } else if (use_current_command_buffer) {
@@ -1159,13 +1207,21 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     release_buffer_immediate(dest_buffer, size_t(dest_buffer_size));
     return false;
   }
+  if (!use_load_group && load_group_command_buffer_ == cmd) {
+    // This load encodes passes of its own into the group's command buffer:
+    // the group's open compute pass must end first.
+    EndTextureLoadGroup();
+  }
+  metal_perf_counters.texture_loads.fetch_add(1, std::memory_order_relaxed);
   bool command_buffer_has_work = false;
   auto handle_upload_failure = [&](bool abort_batch) {
     if ((use_upload_batch || use_current_command_buffer || use_load_group) &&
         command_buffer_has_work) {
       release_buffer_after(cmd, constants_buffer, constants_buffer_size);
       release_buffer_after(cmd, dest_buffer, size_t(dest_buffer_size));
-      if (use_upload_batch) {
+      // A group in the upload batch has its compute pass open there, so the
+      // batch is not committed under it; it ends with the group.
+      if (use_upload_batch && !use_load_group) {
         upload_batch_command_buffer_has_work_ = true;
         AbortUploadCommandBufferBatch();
       }
@@ -1173,7 +1229,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     }
     release_buffer_immediate(constants_buffer, constants_buffer_size);
     release_buffer_immediate(dest_buffer, size_t(dest_buffer_size));
-    if (use_upload_batch && abort_batch) {
+    if (use_upload_batch && abort_batch && !use_load_group) {
       AbortUploadCommandBufferBatch();
     }
   };
@@ -1183,6 +1239,8 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     if (!load_group_compute_encoder_) {
       load_group_compute_encoder_ =
           metal_gpu_pass_timer.ComputeEncoder(cmd, "texture load");
+      metal_perf_counters.texture_load_passes.fetch_add(
+          1, std::memory_order_relaxed);
       if (load_group_compute_encoder_) {
         load_group_compute_encoder_->retain();
       }
@@ -1192,6 +1250,8 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     command_buffer_has_work = load_group_has_work_;
   } else {
     encoder = metal_gpu_pass_timer.ComputeEncoder(cmd, "texture load");
+    metal_perf_counters.texture_load_passes.fetch_add(
+        1, std::memory_order_relaxed);
   }
   if (!encoder) {
     handle_upload_failure(true);
@@ -3244,6 +3304,9 @@ bool MetalTextureCache::EnsureScaledResolveBufferRange(uint64_t start_scaled,
       }
     }
 
+    if (load_group_command_buffer_ == cmd) {
+      EndTextureLoadGroup();
+    }
     MTL::BlitCommandEncoder* blit = cmd->blitCommandEncoder();
     if (!blit) {
       new_buffer->release();

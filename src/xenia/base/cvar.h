@@ -653,7 +653,7 @@ class IConfigVarUpdate {
   // If you're reviewing a pull request with a change here, check if 1) has been
   // done by the submitter before merging.
   static constexpr uint32_t kLastCommittedUpdateDate =
-      MakeConfigVarUpdateDate(2026, 12, 8, 16);
+      MakeConfigVarUpdateDate(2026, 12, 9, 2);
 
   virtual ~IConfigVarUpdate() = default;
 

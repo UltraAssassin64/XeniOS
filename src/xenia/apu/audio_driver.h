@@ -34,6 +34,17 @@ class AudioDriver {
   virtual void Pause() = 0;
   virtual void Resume() = 0;
   virtual void SetVolume(float volume) = 0;
+
+  // Diagnostics since the previous call: frames the device played, how many
+  // of them were silence because the game had not submitted one in time
+  // (counted only after the first submitted frame), and the fewest frames
+  // that were waiting in the queue when the device asked for one.
+  struct PlaybackStats {
+    uint64_t played = 0;
+    uint64_t silent = 0;
+    uint32_t lowest_queued = 0;
+  };
+  virtual PlaybackStats TakePlaybackStats() { return {}; }
 };
 
 }  // namespace apu

@@ -125,6 +125,13 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   size_t stack_size() const { return stack_size_; }
 
   void MarkSourceOffset(const hir::Instr* i);
+  // a64_count_physical_accesses: a counter for the memory access being
+  // emitted (current function and guest instruction), bumped each time its
+  // address is 0xE0000000 or above. Null once the site table is full.
+  uint64_t* NewPhysicalAccessSite();
+  uint32_t last_source_guest_address() const {
+    return last_source_guest_address_;
+  }
 
   // Called from SelectSequence once a sequence has emitted. Cheap no-op unless
   // this function is being counted.
@@ -502,6 +509,8 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   Module* guest_module_ = nullptr;
   uint64_t feature_flags_ = 0;
   uint32_t current_guest_function_ = 0;
+  // Guest address of the last OPCODE_SOURCE_OFFSET emitted.
+  uint32_t last_source_guest_address_ = 0;
   bool guest_tlb_ = false;
 
   Xbyak_aarch64::Label* epilog_label_ = nullptr;
