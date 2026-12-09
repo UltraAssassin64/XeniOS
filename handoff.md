@@ -5027,3 +5027,7 @@ with `grep -a` rather than reading them whole. Log line prefixes: `i>` info,
 ## Arkham Asylum music: culprit found (2026-12-09)
 
 Bisect builds 9816 (kernel timing + audio priority switches back on: music fine) and 9817 (plus thread priority and Sleep(0) switches: broken), then in-app toggles on 9817, showed the culprit is `multi_wait_event_driven`. Asylum's built-in settings now hold only that switch (off); it stays on for every other game. In the broken run the host Audio Worker never blocked (waits 0% vs 42% with it off). The exact guest wait that misbehaves is not identified yet; suspect is single vs multi waiters racing for the same auto-reset object, which polling used to settle in the single waiter's favour.
+
+### Real fix attempt (diagnostic build)
+
+`multi_wait_single_waiters_first` (on, "Single Waiters Take Signals First"): with event-driven multi-waits, a signal only one waiter can take (auto-reset event, semaphore count, mutant release) is not offered to multi-waiters while a thread waits on that object alone (`single_waiters_` counts threads in PosixConditionBase::Wait), which is what the 1 ms polling did in practice. Multi-waiters keep their 1 ms fallback. `multi_wait_log` (off, "Log Waits on Several Objects") logs per-thread multi-wait counts every 4 s, including "took a signal a single waiter was waiting for". Asylum's built-in override is removed in this build to test the fix.

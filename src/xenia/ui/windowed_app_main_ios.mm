@@ -4962,6 +4962,19 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "millisecond. Makes GTA IV faster once iOS slows the fast "
                  "cores down. Turn off only to compare. Applies at once.",
                  true);
+  AddBoolSetting(performance.items, "multi_wait_single_waiters_first",
+                 "Single Waiters Take Signals First",
+                 "With Wake Waiting Threads at Once, a signal only one thread "
+                 "can take goes first to a thread waiting on that one thing "
+                 "alone, as before that setting. Batman: Arkham Asylum's music "
+                 "breaks without it. Turn off only to compare. Applies at once.",
+                 true);
+  AddBoolSetting(performance.items, "multi_wait_log",
+                 "Log Waits on Several Objects",
+                 "Writes, every 4 seconds, how each thread's waits on several "
+                 "things went, for diagnosing sound or timing problems. Off "
+                 "for normal play. Applies at once.",
+                 false);
   AddBoolSetting(performance.items, "strip_merge", "Merge Tiled Strips",
                  "Games that draw a frame too big for the Xbox 360's video memory "
                  "(GTA IV, Halo 3) draw it as two to four strips, running every "

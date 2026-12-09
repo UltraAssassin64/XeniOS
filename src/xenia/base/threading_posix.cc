@@ -20,12 +20,17 @@
 #include <signal.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <limits>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #include "logging.h"
 
@@ -63,8 +68,101 @@ DEFINE_bool(
     "on several objects wakes up to a millisecond late.",
     "Kernel");
 
+DEFINE_bool(
+    multi_wait_single_waiters_first, true,
+    "With multi_wait_event_driven: a signal that only one waiter can take "
+    "(an auto-reset event, a semaphore count, a mutant) goes to a thread "
+    "waiting on that object alone before waking threads waiting on several "
+    "objects, as it did when those polled. Batman: Arkham Asylum's music "
+    "stalled without it.",
+    "Kernel");
+DEFINE_bool(multi_wait_log, false,
+            "Log, every 4 seconds, each thread's waits on several objects: "
+            "how many, how long, which object ended them, and how often one "
+            "took a signal a single-object waiter was waiting for.",
+            "Kernel");
+
 namespace xe {
 namespace threading {
+
+namespace {
+// multi_wait_log: per-thread counts, reported every 4 s by whichever thread
+// ends a multi-object wait after the deadline.
+struct MultiWaitStats {
+  char name[64] = {};
+  uint64_t waits = 0, wait_us = 0, timeouts = 0, notify_wakes = 0,
+           empty_wakes = 0, took_from_single = 0, deferred_signals = 0,
+           handles_max = 0;
+  uint64_t by_index[8] = {};
+};
+std::mutex multi_wait_stats_mutex;
+std::vector<MultiWaitStats*>& MultiWaitStatsList() {
+  static auto* list = new std::vector<MultiWaitStats*>();
+  return *list;
+}
+std::atomic<uint64_t> multi_wait_deferred_signals{0};
+MultiWaitStats* CurrentMultiWaitStats() {
+  thread_local MultiWaitStats* stats = nullptr;
+  if (!stats) {
+    stats = new MultiWaitStats();
+#if !XE_PLATFORM_ANDROID
+    pthread_getname_np(pthread_self(), stats->name, sizeof(stats->name));
+#endif
+    if (!stats->name[0]) {
+      std::snprintf(stats->name, sizeof(stats->name), "thread %p",
+                    static_cast<void*>(stats));
+    }
+    std::lock_guard<std::mutex> lock(multi_wait_stats_mutex);
+    MultiWaitStatsList().push_back(stats);
+  }
+  return stats;
+}
+void MaybeReportMultiWaitStats() {
+  static std::atomic<int64_t> next_report_us{0};
+  const int64_t now_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  int64_t due = next_report_us.load(std::memory_order_relaxed);
+  if (now_us < due) {
+    return;
+  }
+  if (!next_report_us.compare_exchange_strong(due, now_us + 4000000)) {
+    return;
+  }
+  if (!due) {
+    return;  // First call only sets the deadline.
+  }
+  std::lock_guard<std::mutex> lock(multi_wait_stats_mutex);
+  std::string text = fmt::format(
+      "Multi-object waits over 4 s (event driven {}, single waiters first "
+      "{}); signals held back from multi-waiters for a single waiter {}",
+      cvars::multi_wait_event_driven, cvars::multi_wait_single_waiters_first,
+      multi_wait_deferred_signals.exchange(0));
+  for (MultiWaitStats* st : MultiWaitStatsList()) {
+    if (!st->waits) {
+      continue;
+    }
+    text += fmt::format(
+        "; {}: {} waits of up to {} objects, {:.2f} ms avg, {} timeouts, "
+        "{} woken by a signal, {} woken with nothing left to take, {} took a "
+        "signal a single waiter was waiting for, ended by object",
+        st->name, st->waits, st->handles_max,
+        st->wait_us / 1000.0 / double(st->waits), st->timeouts,
+        st->notify_wakes, st->empty_wakes, st->took_from_single);
+    for (int i = 0; i < 8; ++i) {
+      if (st->by_index[i]) {
+        text += fmt::format(" {}:{}", i, st->by_index[i]);
+      }
+    }
+    char name[sizeof(st->name)];
+    std::memcpy(name, st->name, sizeof(name));
+    *st = MultiWaitStats{};
+    std::memcpy(st->name, name, sizeof(name));
+  }
+  XELOGI("{}", text);
+}
+}  // namespace
 
 #if XE_PLATFORM_ANDROID
 // May be null if no dynamically loaded functions are required.
@@ -313,6 +411,19 @@ class PosixConditionBase {
     std::condition_variable cond;
     bool woken = false;  // mutex
   };
+  // For a signal only one waiter can take: with
+  // multi_wait_single_waiters_first, leave it to a thread waiting on this
+  // object alone when one is (it was notified through cond_), as polling
+  // multi-waiters effectively did. `available` is how many waiters the
+  // signal can satisfy.
+  void NotifyMultiWaitersForTake(uint32_t available = 1) {
+    if (cvars::multi_wait_single_waiters_first && !multi_waiters_list_.empty() &&
+        single_waiters_ >= available) {
+      multi_wait_deferred_signals.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    NotifyMultiWaiters();
+  }
   void NotifyMultiWaiters() {
     for (MultiWaiter* waiter : multi_waiters_list_) {
       {
@@ -343,12 +454,14 @@ class PosixConditionBase {
     if (predicate()) {
       executed = true;
     } else {
+      ++single_waiters_;
       if (timeout == std::chrono::milliseconds::max()) {
         cond_.wait(lock, predicate);
         executed = true;  // Did not time out;
       } else {
         executed = cond_.wait_for(lock, timeout, predicate);
       }
+      --single_waiters_;
     }
     if (executed) {
       post_execution();
@@ -381,6 +494,26 @@ class PosixConditionBase {
     // before it began.
     MultiWaiter waiter;
     const bool event_driven = cvars::multi_wait_event_driven;
+    MultiWaitStats* stats =
+        cvars::multi_wait_log ? CurrentMultiWaitStats() : nullptr;
+    bool notified = false;
+    struct MultiWaitStatsScope {
+      MultiWaitStats* stats;
+      std::chrono::steady_clock::time_point start;
+      size_t count;
+      ~MultiWaitStatsScope() {
+        if (!stats) {
+          return;
+        }
+        ++stats->waits;
+        stats->handles_max = std::max<uint64_t>(stats->handles_max, count);
+        stats->wait_us += uint64_t(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+        MaybeReportMultiWaitStats();
+      }
+    } stats_scope{stats, start_time, handles.size()};
     struct MultiWaiterRegistration {
       std::vector<PosixConditionBase*>& handles;
       MultiWaiter* waiter;
@@ -410,6 +543,8 @@ class PosixConditionBase {
         std::lock_guard<std::mutex> waiter_lock(waiter.mutex);
         waiter.woken = false;
       }
+      const bool woke_from_signal = notified;
+      notified = false;
 
       // Check all handles to see if any/all are signaled.
       // Use try_lock to avoid deadlocks from lock ordering issues.
@@ -479,6 +614,21 @@ class PosixConditionBase {
         }
       }
 
+      if (stats) {
+        if (woke_from_signal) {
+          ++stats->notify_wakes;
+          if (!condition_met) {
+            ++stats->empty_wakes;
+          }
+        }
+        if (condition_met && !wait_all) {
+          ++stats->by_index[std::min<size_t>(first_signaled, 7)];
+          if (handles[first_signaled]->takes_signal() &&
+              handles[first_signaled]->single_waiters_) {
+            ++stats->took_from_single;
+          }
+        }
+      }
       if (condition_met) {
         // Execute post_execution for the signaled handle(s).
         if (wait_all) {
@@ -497,6 +647,9 @@ class PosixConditionBase {
       // Check timeout.
       auto now = std::chrono::steady_clock::now();
       if (now >= end_time) {
+        if (stats) {
+          ++stats->timeouts;
+        }
         return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
       }
 
@@ -508,8 +661,8 @@ class PosixConditionBase {
           std::min(remaining, std::chrono::microseconds(1000));
       if (event_driven) {
         std::unique_lock<std::mutex> waiter_lock(waiter.mutex);
-        waiter.cond.wait_for(waiter_lock, sleep_time,
-                             [&waiter] { return waiter.woken; });
+        notified = waiter.cond.wait_for(waiter_lock, sleep_time,
+                                        [&waiter] { return waiter.woken; });
       } else {
         std::this_thread::sleep_for(sleep_time);
       }
@@ -528,6 +681,10 @@ class PosixConditionBase {
 
   // Multi-object waits registered with this object (mutex_).
   std::vector<MultiWaiter*> multi_waiters_list_;
+  // Threads in Wait on this object alone (mutex_).
+  uint32_t single_waiters_ = 0;
+  // Whether a satisfied wait takes the signal (auto-reset, count, owner).
+  [[nodiscard]] virtual bool takes_signal() const { return true; }
 };
 
 // There really is no native POSIX handle for a single wait/signal construct
@@ -548,7 +705,11 @@ class PosixCondition<Event> : public PosixConditionBase {
     auto lock = std::unique_lock(mutex_);
     signal_ = true;
     cond_.notify_all();
-    NotifyMultiWaiters();
+    if (manual_reset_) {
+      NotifyMultiWaiters();
+    } else {
+      NotifyMultiWaitersForTake();
+    }
     return true;
   }
 
@@ -559,6 +720,7 @@ class PosixCondition<Event> : public PosixConditionBase {
 
  private:
   [[nodiscard]] bool signaled() const override { return signal_; }
+  [[nodiscard]] bool takes_signal() const override { return !manual_reset_; }
   void post_execution() override {
     if (!manual_reset_) {
       signal_ = false;
@@ -585,7 +747,7 @@ class PosixCondition<Semaphore> final : public PosixConditionBase {
     if (out_previous_count) *out_previous_count = count_;
     count_ += release_count;
     cond_.notify_all();
-    NotifyMultiWaiters();
+    NotifyMultiWaitersForTake(count_);
     return true;
   }
 
@@ -618,7 +780,7 @@ class PosixCondition<Mutant> final : public PosixConditionBase {
       // Free to be acquired by another thread
       if (count_ == 0) {
         cond_.notify_all();
-        NotifyMultiWaiters();
+        NotifyMultiWaitersForTake();
       }
       return true;
     }
@@ -709,6 +871,7 @@ class PosixCondition<Timer> final : public PosixConditionBase {
   }
 
   [[nodiscard]] bool signaled() const override { return signal_; }
+  [[nodiscard]] bool takes_signal() const override { return !manual_reset_; }
   void post_execution() override {
     if (!manual_reset_) {
       signal_ = false;
@@ -1151,6 +1314,7 @@ class PosixCondition<Thread> final : public PosixConditionBase {
  private:
   static void* ThreadStartRoutine(void* parameter);
   bool signaled() const override { return signaled_; }
+  bool takes_signal() const override { return false; }
   void post_execution() override {
     if (thread_ && !joined_) {
       joined_ = true;

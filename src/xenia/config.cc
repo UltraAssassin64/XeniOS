@@ -346,11 +346,10 @@ struct BuiltInTitleSetting {
   const char* value;  // A TOML value.
 };
 constexpr BuiltInTitleSetting kBuiltInTitleSettings[] = {
-    // Batman: Arkham Asylum's music stalls (the music stream's XMA output is
-    // never drained, so the last sound repeats) when waits on several
-    // objects wake at once on a signal. Found by bisecting builds 9816/9817
-    // against 9707.
-    {0x5343080B, "multi_wait_event_driven", "false"},
+    // Batman: Arkham Asylum's music stalled with multi_wait_event_driven
+    // (bisected on builds 9816/9817) until multi_wait_single_waiters_first.
+    // No title needs a built-in setting now; this entry matches no title.
+    {0, "", ""},
 };
 
 void ApplyBuiltInTitleSettings(uint32_t title_id) {
