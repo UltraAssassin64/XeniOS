@@ -4970,6 +4970,13 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "less CPU on the GPU command thread. Turn off only to "
                  "compare.",
                  true);
+  AddBoolSetting(performance.items, "game_audio_thread_high_priority",
+                 "Prioritize the Game's Audio Thread",
+                 "Runs the game's sound mixing thread at the same top priority "
+                 "as its main threads, so sound keeps up instead of breaking "
+                 "up once iOS slows the fast cores down. Turn off if the "
+                 "picture gets slower. Applies at once.",
+                 true);
   AddBoolSetting(performance.items, "multi_wait_event_driven",
                  "Wake Waiting Threads at Once",
                  "When a game thread waits for one of several things, wakes it "

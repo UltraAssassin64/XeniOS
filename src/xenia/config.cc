@@ -359,6 +359,7 @@ constexpr BuiltInTitleSetting kBuiltInTitleSettings[] = {
     {0x5343080B, "accurate_base_priority", "false"},
     {0x5343080B, "apu_worker_interactive_qos", "false"},
     {0x5343080B, "game_main_threads_high_priority", "false"},
+    {0x5343080B, "game_audio_thread_high_priority", "false"},
     {0x5343080B, "multi_wait_event_driven", "false"},
     {0x5343080B, "sleep_zero_backoff_alertable", "false"},
     {0x5343080B, "sleep_zero_backoff_from_return", "false"},

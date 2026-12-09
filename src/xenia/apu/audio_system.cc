@@ -110,6 +110,7 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
   worker_thread_->set_can_debugger_suspend(true);
   worker_thread_->set_name("Audio Worker");
   worker_thread_->Create();
+  kernel::XThread::set_audio_worker_thread_id(worker_thread_->thread_id());
 
   return X_STATUS_SUCCESS;
 }
