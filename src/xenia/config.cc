@@ -346,17 +346,11 @@ struct BuiltInTitleSetting {
   const char* value;  // A TOML value.
 };
 constexpr BuiltInTitleSetting kBuiltInTitleSettings[] = {
-    // Batman: Arkham Asylum's music broke between builds 9707 and 9791 (the
-    // music stream's XMA output is never drained). Until the change behind
-    // it is found, the title runs with each change made in that span that
-    // can be switched off as it was in 9707. Each can be turned back on in
-    // the title's own settings to find the one at fault.
-    // Bisect step 2: step 1 (kernel timing, audio priority) cleared, and the
-    // thread priority and wait/sleep changes are back on too; the JIT
-    // changes below stay as in 9707.
-    {0x5343080B, "a64_loop_header_fpcr", "false"},
-    {0x5343080B, "a64_mmio_call_in_tail", "false"},
-    {0x5343080B, "a64_stack_skip_mmio_check", "false"},
+    // Batman: Arkham Asylum's music stalls (the music stream's XMA output is
+    // never drained, so the last sound repeats) when waits on several
+    // objects wake at once on a signal. Found by bisecting builds 9816/9817
+    // against 9707.
+    {0x5343080B, "multi_wait_event_driven", "false"},
 };
 
 void ApplyBuiltInTitleSettings(uint32_t title_id) {

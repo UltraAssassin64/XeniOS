@@ -5023,3 +5023,7 @@ with `grep -a` rather than reading them whole. Log line prefixes: `i>` info,
 - The unnamed busy thread is the app's main (UI) thread: 18-45% of a core in game, rising after the throttle. Burst samples: private (redacted) framework code, CoreGraphics path drawing, bzero, vm_deallocate, stat; the rest idle in mach_msg2_trap. The Metal performance HUD is on in every one of M's runs (prime suspect: it draws text with CoreGraphics on the main thread); the touch controls overlay also redraws with CoreGraphics on every touch.
 - Metal present: 60 presents/s while the game runs at 30 fps, ~4 s of each 4 s spent waiting for a drawable.
 - Next build: unnamed threads sampled with callers (frame-pointer walk) on a helper thread, 64 samples over 2 s, logged as "Unnamed thread #ID ...: code < caller << nearest app caller".
+
+## Arkham Asylum music: culprit found (2026-12-09)
+
+Bisect builds 9816 (kernel timing + audio priority switches back on: music fine) and 9817 (plus thread priority and Sleep(0) switches: broken), then in-app toggles on 9817, showed the culprit is `multi_wait_event_driven`. Asylum's built-in settings now hold only that switch (off); it stays on for every other game. In the broken run the host Audio Worker never blocked (waits 0% vs 42% with it off). The exact guest wait that misbehaves is not identified yet; suspect is single vs multi waiters racing for the same auto-reset object, which polling used to settle in the single waiter's favour.
