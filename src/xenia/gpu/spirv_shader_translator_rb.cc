@@ -1316,6 +1316,7 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
         // MIN/MAX blend emulation (since Vulkan/D3D12 ignores blend factors
         // for MIN/MAX but Xbox 360 applies them).
         if (color_target_index == 0 &&
+            input_fragment_data_[0] == spv::NoResult &&
             (rt0_rgb_premult_factor != xenos::BlendFactor::kOne ||
              rt0_a_premult_factor != xenos::BlendFactor::kOne)) {
           // Helper to extract RGB (xyz) from a float4.
@@ -1492,6 +1493,10 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
             color = builder_->createCompositeConstruct(type_float4_,
                                                        id_vector_temp_);
           }
+        }
+
+        if (input_fragment_data_[color_target_index] != spv::NoResult) {
+          color = BlendFixed16WithFramebufferFetch(color_target_index, color);
         }
 
         builder_->createStore(color, out_color);
@@ -3540,6 +3545,139 @@ spv::Id SpirvShaderTranslator::FSI_ApplyAlphaBlendFactor(
 
   // Make the result zero if the factor is zero.
   return factor_not_zero_if.createMergePhi(result, const_float_0_);
+}
+
+spv::Id SpirvShaderTranslator::BlendFixed16WithFramebufferFetch(
+    uint32_t color_target_index, spv::Id color) {
+  // The host holds 16_16 / 16_16_16_16 as -1...1, the guest's -32...32 / 32,
+  // and the output is already divided by 32 (color_exp_bias), so a host blend
+  // factor reading either color is 32 times too small. Blend in the guest's
+  // units, as the console does, and store the result / 32.
+  spv::Id const_float_32 = builder_->makeFloatConstant(32.0f);
+  spv::Id const_float_minus_32 = builder_->makeFloatConstant(-32.0f);
+  id_vector_temp_.clear();
+  id_vector_temp_.resize(3, const_float_32);
+  spv::Id const_float3_32 =
+      builder_->makeCompositeConstant(type_float3_, id_vector_temp_);
+  id_vector_temp_.clear();
+  id_vector_temp_.resize(3, const_float_minus_32);
+  spv::Id const_float3_minus_32 =
+      builder_->makeCompositeConstant(type_float3_, id_vector_temp_);
+  spv::Id const_true = builder_->makeBoolConstant(true);
+
+  // Blend factors and operations as with fragment shader interlock; bit 15
+  // set for a two-component (16_16) target, whose alpha is 1.
+  id_vector_temp_.clear();
+  id_vector_temp_.push_back(
+      builder_->makeIntConstant(kSystemConstantEdramRTBlendFactorsOps));
+  id_vector_temp_.push_back(builder_->makeIntConstant(int(color_target_index)));
+  spv::Id blend_factors_ops = builder_->createLoad(
+      builder_->createAccessChain(spv::StorageClassUniform,
+                                  uniform_system_constants_, id_vector_temp_),
+      spv::NoPrecision);
+  spv::Id blend_factor_width = builder_->makeUintConstant(5);
+  spv::Id blend_op_width = builder_->makeUintConstant(3);
+  spv::Id color_source_factor = builder_->createTriOp(
+      spv::OpBitFieldUExtract, type_uint_, blend_factors_ops, const_uint_0_,
+      blend_factor_width);
+  spv::Id color_op = builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_,
+                                           blend_factors_ops,
+                                           blend_factor_width, blend_op_width);
+  spv::Id color_dest_factor = builder_->createTriOp(
+      spv::OpBitFieldUExtract, type_uint_, blend_factors_ops,
+      builder_->makeUintConstant(8), blend_factor_width);
+  spv::Id alpha_source_factor = builder_->createTriOp(
+      spv::OpBitFieldUExtract, type_uint_, blend_factors_ops,
+      builder_->makeUintConstant(16), blend_factor_width);
+  spv::Id alpha_op = builder_->createTriOp(
+      spv::OpBitFieldUExtract, type_uint_, blend_factors_ops,
+      builder_->makeUintConstant(21), blend_op_width);
+  spv::Id alpha_dest_factor = builder_->createTriOp(
+      spv::OpBitFieldUExtract, type_uint_, blend_factors_ops,
+      builder_->makeUintConstant(24), blend_factor_width);
+  spv::Id two_components = builder_->createBinOp(
+      spv::OpINotEqual, type_bool_,
+      builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, blend_factors_ops,
+                            builder_->makeUintConstant(UINT32_C(1) << 15)),
+      const_uint_0_);
+
+  // The destination, in guest units.
+  spv::Id dest_image = builder_->createLoad(
+      input_fragment_data_[color_target_index], spv::NoPrecision);
+  spv::Id dest_host;
+  {
+    id_vector_temp_.clear();
+    id_vector_temp_.resize(2, const_int_0_);
+    spv::Id coordinates =
+        builder_->makeCompositeConstant(type_int2_, id_vector_temp_);
+    std::unique_ptr<spv::Instruction> image_read_op =
+        std::make_unique<spv::Instruction>(builder_->getUniqueId(),
+                                           type_float4_, spv::OpImageRead);
+    image_read_op->addIdOperand(dest_image);
+    image_read_op->addIdOperand(coordinates);
+    dest_host = image_read_op->getResultId();
+    builder_->getBuildPoint()->addInstruction(std::move(image_read_op));
+  }
+  spv::Id dest = builder_->createBinOp(spv::OpVectorTimesScalar, type_float4_,
+                                       dest_host, const_float_32);
+  const std::vector<unsigned int> xyz = {0, 1, 2};
+  spv::Id dest_color =
+      builder_->createRvalueSwizzle(spv::NoPrecision, type_float3_, dest, xyz);
+  spv::Id dest_alpha = builder_->createTriOp(
+      spv::OpSelect, type_float_, two_components, const_float_1_,
+      builder_->createCompositeExtract(dest, type_float_, 3));
+
+  // The source and the constant, clamped to the target's range.
+  spv::Id source = builder_->createBinOp(spv::OpVectorTimesScalar, type_float4_,
+                                         color, const_float_32);
+  spv::Id source_color_clamped = FSI_FlushNaNClampAndInBlending(
+      builder_->createRvalueSwizzle(spv::NoPrecision, type_float3_, source,
+                                    xyz),
+      const_true, const_float3_minus_32, const_float3_32);
+  spv::Id source_alpha_clamped = FSI_FlushNaNClampAndInBlending(
+      builder_->createCompositeExtract(source, type_float_, 3), const_true,
+      const_float_minus_32, const_float_32);
+  id_vector_temp_.clear();
+  id_vector_temp_.push_back(
+      builder_->makeIntConstant(kSystemConstantEdramBlendConstant));
+  spv::Id blend_constant = builder_->createLoad(
+      builder_->createAccessChain(spv::StorageClassUniform,
+                                  uniform_system_constants_, id_vector_temp_),
+      spv::NoPrecision);
+  spv::Id constant_color_clamped = FSI_FlushNaNClampAndInBlending(
+      builder_->createRvalueSwizzle(spv::NoPrecision, type_float3_,
+                                    blend_constant, xyz),
+      const_true, const_float3_minus_32, const_float3_32);
+  spv::Id constant_alpha_clamped = FSI_FlushNaNClampAndInBlending(
+      builder_->createCompositeExtract(blend_constant, type_float_, 3),
+      const_true, const_float_minus_32, const_float_32);
+
+  spv::Id result_color = FSI_BlendColorOrAlphaWithUnclampedResult(
+      const_true, const_float3_minus_32, const_float3_32, source_color_clamped,
+      source_alpha_clamped, dest_color, dest_alpha, constant_color_clamped,
+      constant_alpha_clamped, color_op, color_source_factor, color_dest_factor);
+  spv::Id result_alpha = FSI_BlendColorOrAlphaWithUnclampedResult(
+      const_true, const_float_minus_32, const_float_32, spv::NoResult,
+      source_alpha_clamped, spv::NoResult, dest_alpha, spv::NoResult,
+      constant_alpha_clamped, alpha_op, alpha_source_factor, alpha_dest_factor);
+  result_color = builder_->createTriBuiltinCall(
+      type_float3_, ext_inst_glsl_std_450_, GLSLstd450NClamp, result_color,
+      const_float3_minus_32, const_float3_32);
+  result_alpha = builder_->createTriBuiltinCall(
+      type_float_, ext_inst_glsl_std_450_, GLSLstd450NClamp, result_alpha,
+      const_float_minus_32, const_float_32);
+
+  spv::Id const_float_1_32 = builder_->makeFloatConstant(1.0f / 32.0f);
+  id_vector_temp_.clear();
+  for (uint32_t i = 0; i < 3; ++i) {
+    id_vector_temp_.push_back(
+        builder_->createCompositeExtract(result_color, type_float_, i));
+  }
+  id_vector_temp_.push_back(result_alpha);
+  spv::Id result =
+      builder_->createCompositeConstruct(type_float4_, id_vector_temp_);
+  return builder_->createBinOp(spv::OpVectorTimesScalar, type_float4_, result,
+                               const_float_1_32);
 }
 
 spv::Id SpirvShaderTranslator::FSI_BlendColorOrAlphaWithUnclampedResult(

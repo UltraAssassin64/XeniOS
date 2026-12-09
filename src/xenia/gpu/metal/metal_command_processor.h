@@ -614,6 +614,8 @@ class MetalCommandProcessor : public CommandProcessor,
 
   // SPIRV-Cross (MSL) path - shader translator and cache.
   std::unique_ptr<SpirvShaderTranslator> spirv_shader_translator_;
+  // Framebuffer fetch (Apple GPUs) for metal_fixed16_shader_blend.
+  bool fixed16_shader_blend_supported_ = false;
   std::unordered_map<uint64_t, std::unique_ptr<MslShader>> msl_shader_cache_;
   SpirvShaderTranslator::SystemConstants spirv_system_constants_ = {};
   SpirvShaderTranslator::ClipPlaneConstants spirv_clip_plane_constants_ = {};
