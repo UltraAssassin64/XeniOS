@@ -162,9 +162,12 @@ bool GetPackedMipOffset(uint32_t width, uint32_t height, uint32_t depth,
   uint32_t packed_mip_base = (log2_size > 4) ? (log2_size - 4) : 0;
   uint32_t packed_mip = mip - packed_mip_base;
 
+  // A 2x1 texture is packed along X, like a square texture (upstream
+  // 344fca758).
+  bool is_wide = log2_width > std::max(log2_height, uint32_t(1));
   // Find the block offset of the mip.
   if (packed_mip < 3) {
-    if (log2_width > log2_height) {
+    if (is_wide) {
       // Wider than tall. Laid out vertically.
       x_blocks = 0;
       y_blocks = 16 >> packed_mip;
@@ -176,7 +179,7 @@ bool GetPackedMipOffset(uint32_t width, uint32_t height, uint32_t depth,
     z_blocks = 0;
   } else {
     uint32_t offset;
-    if (log2_width > log2_height) {
+    if (is_wide) {
       // Wider than tall. Laid out horizontally.
       offset = (1 << (log2_width - packed_mip_base)) >> (packed_mip - 2);
       x_blocks = offset;
@@ -190,8 +193,8 @@ bool GetPackedMipOffset(uint32_t width, uint32_t height, uint32_t depth,
     if (offset < 4) {
       // Pack 1x1 Z mipmaps along Z - not reached for 2D.
       uint32_t log2_depth = xe::log2_ceil(depth);
-      if (log2_depth > 1 + packed_mip) {
-        z_blocks = (log2_depth - packed_mip) * 4;
+      if (log2_depth > 1 + mip) {
+        z_blocks = (log2_depth - mip) * 4;
       } else {
         z_blocks = 4;
       }
@@ -243,6 +246,11 @@ TextureGuestLayout GetGuestTextureLayout(
     std::memset(&layout, 0, sizeof(layout));
     return layout;
   }
+  // D3D's FindTextureSize aligns non-base 2D array levels to four slices.
+  uint32_t mip_array_size =
+      dimension == xenos::DataDimension::k2DOrStacked && layout.array_size > 1
+          ? xe::align(layout.array_size, xenos::kTextureTileDepth)
+          : layout.array_size;
 
   // For safety, clamp the maximum level.
   uint32_t max_level_for_dimensions =
@@ -348,8 +356,10 @@ TextureGuestLayout GetGuestTextureLayout(
         level_layout.row_pitch_bytes * level_layout.z_slice_stride_block_rows;
     uint32_t z_stride_bytes = level_layout.array_slice_stride_bytes;
     if (dimension == xenos::DataDimension::k3D) {
-      level_layout.array_slice_stride_bytes *=
-          xe::align(depth_or_array_size, xenos::kTextureTileDepth);
+      level_layout.array_slice_stride_bytes *= xe::align(
+          is_base ? depth
+                  : std::max(xe::next_pow2(depth) >> level, uint32_t(1)),
+          xenos::kTextureTileDepth);
     }
     level_layout.array_slice_stride_bytes =
         xe::align(level_layout.array_slice_stride_bytes,
@@ -444,7 +454,7 @@ TextureGuestLayout GetGuestTextureLayout(
           std::max(layout.mips_total_extent_bytes,
                    mip_offset_bytes + level_layout.level_data_extent_bytes);
       mip_offset_bytes +=
-          level_layout.array_slice_stride_bytes * layout.array_size;
+          level_layout.array_slice_stride_bytes * mip_array_size;
     }
   }
 
@@ -570,6 +580,14 @@ uint64_t GetTiledAddressUpperBound3D(uint32_t right, uint32_t bottom,
       // - Pitch = 64, 128, 192...: (Pitch / 64) * 0x1000 + 0xC00
       upper_bound += ((pitch_aligned >> 6) << 12) + 0xC00 +
                      ((pitch_aligned & (1 << 5)) << (10 - 5));
+      // There's one extra case where the last bank sits 0x800 past the base
+      // extent: if pitch and X are both in the second, 32 wide half of their
+      // 64 block wide period, while Z is still in the first 4 slices
+      // (upstream c9c8e483b).
+      if ((pitch_aligned & (1 << 5)) && ((right - 1) & (1 << 5)) &&
+          !((back - 1) & (1 << 2))) {
+        upper_bound += 0x800;
+      }
       break;
     default:
       // 32x32x8 portions have independent addressing.

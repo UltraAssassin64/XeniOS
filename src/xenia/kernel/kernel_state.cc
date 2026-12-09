@@ -47,8 +47,11 @@ DEFINE_bool(allow_incompatible_title_update, true,
             "Allow title updates with mismatched signatures to be applied.",
             "Kernel");
 
-DEFINE_uint32(kernel_build_version, 1888, "Define current kernel version",
+// 17559 is the last retail update (upstream 28f05bddd). Configs still at the
+// old default of 1888 move to it; a value someone set keeps.
+DEFINE_uint32(kernel_build_version, 17559, "Define current kernel version",
               "Kernel");
+UPDATE_from_uint32(kernel_build_version, 2026, 12, 8, 16, 1888);
 
 DECLARE_string(cl);
 
