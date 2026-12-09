@@ -68,6 +68,11 @@ constexpr BuiltinGameDefault kBuiltinGameDefaults[] = {
     {0x55530879, "GPU", "occlusion_query_enable", true},  // AC Revelations
     {0x5343080B, "GPU", "occlusion_query_enable", true},  // Arkham Asylum
     {0x57520802, "GPU", "occlusion_query_enable", true},  // Arkham City
+    // GTA IV: its audio mixing thread runs out of CPU time once the iPhone
+    // throttles (silent gaps); fewer register stores in its code help. Seeded
+    // into the game's settings so the toggle there shows it and can turn it
+    // off (a built-in title setting would be invisible to the game settings).
+    {0x545407F2, "CPU", "context_drop_stores_across_memory_access", true},
 };
 constexpr const char* kBuiltinGameDefaultsTable = "XeniOS_Defaults";
 
@@ -346,25 +351,11 @@ struct BuiltInTitleSetting {
   const char* value;  // A TOML value.
 };
 constexpr BuiltInTitleSetting kBuiltInTitleSettings[] = {
-    // Batman: Arkham Asylum's music broke between builds 9707 and 9791 (the
-    // music stream's XMA output is never drained). Until the change behind
-    // it is found, the title runs with each change made in that span that
-    // can be switched off as it was in 9707. Each can be turned back on in
-    // the title's own settings to find the one at fault.
-    {0x5343080B, "alertable_wait_signalled_first", "false"},
-    {0x5343080B, "event_return_previous_state", "false"},
-    {0x5343080B, "timer_past_due_fires_now", "false"},
-    {0x5343080B, "apple_spinlock_backoff", "false"},
-    {0x5343080B, "xma_store_work_buffer", "false"},
-    {0x5343080B, "accurate_base_priority", "false"},
-    {0x5343080B, "apu_worker_interactive_qos", "false"},
-    {0x5343080B, "game_main_threads_high_priority", "false"},
-    {0x5343080B, "multi_wait_event_driven", "false"},
-    {0x5343080B, "sleep_zero_backoff_alertable", "false"},
-    {0x5343080B, "sleep_zero_backoff_from_return", "false"},
-    {0x5343080B, "a64_loop_header_fpcr", "false"},
-    {0x5343080B, "a64_mmio_call_in_tail", "false"},
-    {0x5343080B, "a64_stack_skip_mmio_check", "false"},
+    // Batman: Arkham Asylum's music stalled with multi_wait_event_driven
+    // (bisected on builds 9816/9817) until multi_wait_single_waiters_first.
+    // Its music thread also stays at its own priority (the GTA IV audio
+    // priority boost was never tested with Asylum's music).
+    {0x5343080B, "game_audio_thread_high_priority", "false"},
 };
 
 void ApplyBuiltInTitleSettings(uint32_t title_id) {

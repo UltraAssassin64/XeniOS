@@ -615,6 +615,10 @@ void WaitExit(X_KTHREAD* kthread, X_STATUS result) {
       guest_wait_self->max_us.store(us, std::memory_order_relaxed);
     }
   }
+  if (guest_wait_signaler && guest_wait_signaler ==
+                                  XThread::audio_worker_thread_id()) {
+    XThread::GetCurrentThread()->NoteAudioThread();
+  }
   guest_wait_signaler = 0;
   kthread->thread_state = KTHREAD_STATE_RUNNING;
   kthread->wait_result = result;

@@ -1771,6 +1771,29 @@ bool EmulatorAppIOS::OnInitialize() {
 
   XELOGI("iOS: Build {}@{} #{} on {}", XE_BUILD_BRANCH, XE_BUILD_COMMIT_SHORT,
          XE_BUILD_NUMBER, XE_BUILD_DATE);
+  {
+    // What the CI workflow stamped into Info.plist: the app version and build,
+    // and the run, pull request, branch and commit it was built from.
+    NSDictionary* info = [[NSBundle mainBundle] infoDictionary];
+    auto info_string = [info](NSString* key) -> std::string {
+      id value = info[key];
+      if ([value isKindOfClass:[NSString class]]) {
+        return std::string([(NSString*)value UTF8String]);
+      }
+      if ([value respondsToSelector:@selector(stringValue)]) {
+        return std::string([[value stringValue] UTF8String]);
+      }
+      return std::string();
+    };
+    XELOGI(
+        "iOS: XeniOS {} build {}; CI run {} (id {}, attempt {}); pull request {} "
+        "\"{}\"; branch {}; commit {}; built {}",
+        info_string(@"CFBundleShortVersionString"), info_string(@"CFBundleVersion"),
+        info_string(@"XeniOSCIRunNumber"), info_string(@"XeniOSCIRunId"),
+        info_string(@"XeniOSCIRunAttempt"), info_string(@"XeniOSCIPullRequest"),
+        info_string(@"XeniOSCIPullRequestTitle"), info_string(@"XeniOSCIBranch"),
+        info_string(@"XeniOSCICommit"), info_string(@"XeniOSCIBuildDate"));
+  }
   XELOGI("iOS: EmulatorAppIOS initialized successfully");
   return true;
 }

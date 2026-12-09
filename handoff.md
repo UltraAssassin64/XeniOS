@@ -5023,3 +5023,56 @@ with `grep -a` rather than reading them whole. Log line prefixes: `i>` info,
 - The unnamed busy thread is the app's main (UI) thread: 18-45% of a core in game, rising after the throttle. Burst samples: private (redacted) framework code, CoreGraphics path drawing, bzero, vm_deallocate, stat; the rest idle in mach_msg2_trap. The Metal performance HUD is on in every one of M's runs (prime suspect: it draws text with CoreGraphics on the main thread); the touch controls overlay also redraws with CoreGraphics on every touch.
 - Metal present: 60 presents/s while the game runs at 30 fps, ~4 s of each 4 s spent waiting for a drawable.
 - Next build: unnamed threads sampled with callers (frame-pointer walk) on a helper thread, 64 samples over 2 s, logged as "Unnamed thread #ID ...: code < caller << nearest app caller".
+
+## Arkham Asylum music: culprit found (2026-12-09)
+
+Bisect builds 9816 (kernel timing + audio priority switches back on: music fine) and 9817 (plus thread priority and Sleep(0) switches: broken), then in-app toggles on 9817, showed the culprit is `multi_wait_event_driven`. Asylum's built-in settings now hold only that switch (off); it stays on for every other game. In the broken run the host Audio Worker never blocked (waits 0% vs 42% with it off). The exact guest wait that misbehaves is not identified yet; suspect is single vs multi waiters racing for the same auto-reset object, which polling used to settle in the single waiter's favour.
+
+### Real fix attempt (diagnostic build)
+
+`multi_wait_single_waiters_first` (on, "Single Waiters Take Signals First"): with event-driven multi-waits, a signal only one waiter can take (auto-reset event, semaphore count, mutant release) is not offered to multi-waiters while a thread waits on that object alone (`single_waiters_` counts threads in PosixConditionBase::Wait), which is what the 1 ms polling did in practice. Multi-waiters keep their 1 ms fallback. `multi_wait_log` (off, "Log Waits on Several Objects") logs per-thread multi-wait counts every 4 s, including "took a signal a single waiter was waiting for". Asylum's built-in override is removed in this build to test the fix.
+
+### Second attempt: audio worker polls
+
+Build 9819: single waiters first held back 0 signals (theory wrong). Only two threads do multi-object waits in Asylum: the host Audio Worker (9 handles, ~375 callbacks/s per client in both modes, so that rate is not the cause) and one guest audio thread (3 objects). M: with event-driven off, stutters no longer trigger the effect. New `apu_worker_event_driven_wait` (off, "Wake the Audio Worker at Once"): the audio worker keeps the 1 ms polling multi-wait (`SetCurrentThreadMultiWaitPolls`), all other threads stay event-driven, so GTA IV keeps its main-thread gain.
+
+### GTA IV 9816 log (2026-12-08 19-50-17, uncooled, Metal HUD off, mission)
+- Settings back to spirv2air + strip merge; apu_max_queued_frames 8 (fresh config; was 16 before).
+- Frames: ~35 ms before throttle, 45-62 ms after (similar to 9761 with HUD on, so the HUD was not a big cost). E cores now drop to ~1.75 GHz late too.
+- Game audio thread F8000CD0 waits only 6-9% after the throttle and runs ~65-70% of an E core: barely keeps up, so short stalls empty the 8-frame (43 ms) output queue -> M hears stutter.
+- Change: apu_max_queued_frames default 16 (85 ms), with a config update from 8; SDL driver counts frames played as silence because the game was late, logged every 10 s ("Audio over ...").
+- Speed build (after PR 34): `a64_title_stop_poll_loops_only` (iOS title-stop poll only at function entry + loop headers, flag pointer loaded off x19 backend ctx: 3 instrs instead of 5; static count was ~9.5% of hot audio JIT code) and `metal_bulk_register_writes` (Metal overrides WriteRegisterRangeFromRing/WriteRegistersFromMem for float/fetch/bool-loop constant ranges; per-register WriteRegister was ~10% of GPU Commands busy time). Both on, both in Settings > Performance.
+- Hot audio JIT code mix (9816, static, 84.6k host instrs over 16 functions): context loads/stores 11%, title-stop polls 9.5%, address translation (0xE0000000 adjust) 7%, byteswap 2.6%, fpcr 2.5%. Next JIT candidates: context spills at block boundaries, address translation for known-low bases.
+- Diagnostic `a64_count_physical_accesses` (off; Settings > Diagnostics "Count Physical Memory Accesses", developer mode): each remap site gets a counter (function, guest instr), bumped in a tail on >= 0xE0000000; summary logged with the hotspot report ("Guest memory accesses at 0xE0000000 or above since launch: ..."). Purpose: see whether hot functions ever touch the physical range before skipping the remap anywhere.
+- 9818 log (2026-12-08 21-06-08, PR 34 build): with 16 frames buffered, audio is clean before the throttle (0 silent), then 4-20% of frames silent every 10 s after it, queue at 0: a sustained deficit, not bursts. Audio thread F8000CD0 waits 9-14%, runs 60-69% of an E core -> ~20% runnable but not running (starved below the boosted main threads, host prio 38 vs 47). Fix: game_audio_thread_high_priority (on; off for Arkham Asylum built-in): the guest thread woken by the Audio Worker gets the main threads' top priority.
+- Physical-range counter (9818): 290 of 262144 access sites (table full), 35 of 12414 functions ever touched >= 0xE0000000, all in a few functions (829D7068, 8298EBAC, 829CFED0, 8216C968...). The remap can't be removed statically (no 16K-aligned host view at +0x1000); needs a per-site speculative scheme (e.g. fault/patch) if pursued.
+- 9818 GPU Commands busy-time leaders: Metal driver (redacted) ~30% of busy, WriteRegisterRangeFromRing 7% (now one ring Read + in-place swap), memset 6% (was a 4 KB clear of the packed float constants per stage per dirty draw; only float_count*16 bytes are uploaded, so the clear was dropped), memmove 5%.
+- GPU Commands caller profile (hotspot report, developer mode): the 10 ms sampler now walks the frame-pointer chain; new lines "Host thread time inside each of our functions (with what they call)" (inclusive, per report and since launch) and "Host thread time in system code ... by our nearest caller" (Metal driver/libc/wait leaf < first app frame). Use these to find which of our calls drive the ~30% Metal-driver time.
+
+### 2026-12-09: GTA IV audio thread register stores (PR 34)
+Long run 2026-12-08 22-07-26 (build 9821): after the throttle the game's audio
+mixer F8000CD0 never waits (75% of an E core at 1.7-1.8 GHz) and 5-15% of audio
+frames are silence, so priority can't help; it needs less CPU work. The GPU
+items considered (texture load upload blit, 1280x736 rt transfer) were dropped:
+their pass "total" times are spans overlapping other GPU work.
+New cvar context_drop_stores_across_memory_access (default off, on for GTA IV
+545407F2: seeded into its game config through kBuiltinGameDefaults so the game settings toggle shows it; a kBuiltInTitleSettings entry was invisible there and its runs 2026-12-09 08-52/09-29 never had it off): ContextPromotionPass's dead store
+removal no longer keeps integer/float register stores in front of every guest
+memory access (upstream Xenia never kept them; XeniOS added it for guest
+exception handlers reading registers after a fault, which nothing here uses:
+MMIO and write-watch faults work on host registers). Settings > Performance >
+"Fewer Register Saves in Game Code".
+
+### 2026-12-09: GPU pass reductions (PR 34)
+- Settings > Performance "Keep GPU Batch Open After Copies" now shows
+  metal_resolve_keep_command_buffer (off; per-game).
+- metal_texture_load_group_shared (on, "Share Texture Load Passes"): load
+  groups also cover the upload batch and the current command buffer (group
+  doesn't own the CB there: EndTextureLoadGroup ends its passes without
+  committing). New log line "Metal texture loads over N frames" (loads,
+  grouped, compute passes).
+- Integer-format transfers kept out of the draw pass now log their
+  destination formats; folding them in needs a bit-cast float output
+  variant of the transfer shaders (16_16/16_16_16_16/32 formats are
+  copied through uint views). Host depth store folding needs it as a
+  render-pass shader. Both pending the log of which formats GTA hits.

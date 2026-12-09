@@ -169,6 +169,20 @@ class MetalCommandProcessor : public CommandProcessor,
       uint32_t normalized_color_mask, const RegisterFile& regs);
   bool IssueCopy() override;
   void WriteRegister(uint32_t index, uint32_t value) override;
+  // metal_bulk_register_writes: shader constant ranges (float, fetch, bool
+  // and loop) are stored in one loop and marked dirty once, instead of a
+  // virtual WriteRegister call per register.
+  void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
+                             uint32_t num_registers) override;
+  void WriteRegisterRangeFromRing(xe::RingBuffer* ring, uint32_t base,
+                                  uint32_t num_registers) override;
+  // Which shader constant block [first, first + count) lies wholly in, or
+  // kNone (then the per-register path is used).
+  enum class ConstantBlock { kNone, kFloat, kFetch, kBoolLoop };
+  static ConstantBlock GetConstantBlock(uint32_t first, uint32_t count);
+  // What WriteRegister does after storing, for a whole block range.
+  void MarkConstantsWritten(ConstantBlock block, uint32_t first,
+                            uint32_t count);
 
   // StripMerge::Backend (strip_merge.h): a merged session's first strip draws
   // every strip into strip-merged render targets (RenderTargetCache), a band

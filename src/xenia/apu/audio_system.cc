@@ -9,6 +9,9 @@
 
 #include "xenia/apu/audio_system.h"
 
+#include <algorithm>
+#include <chrono>
+
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/audio_driver.h"
 #include "xenia/apu/xma_decoder.h"
@@ -24,6 +27,8 @@
 #include "xenia/kernel/kernel_state.h"
 
 #if XE_PLATFORM_APPLE
+#include <algorithm>
+#include <chrono>
 #include <pthread/qos.h>
 #endif
 
@@ -39,17 +44,27 @@
 // and let the normal AudioSystem handling take it, to prevent duplicate
 // implementations. They can be found in xboxkrnl_audio_xma.cc
 
+DEFINE_bool(
+    apu_worker_event_driven_wait, false,
+    "With multi_wait_event_driven: the audio worker, which runs the game's "
+    "audio callbacks, also wakes at once when the audio device takes a frame. "
+    "Off: it checks every millisecond, as before multi_wait_event_driven. "
+    "Batman: Arkham Asylum's music stalls with it on.",
+    "APU");
 DEFINE_bool(apu_worker_interactive_qos, true,
             "Run the audio worker (which calls the game's audio callback) at "
             "user-interactive QoS on Apple platforms, so it keeps the "
             "performance cores and a high priority when the device throttles.",
             "APU");
-DEFINE_uint32(apu_max_queued_frames, 8,
+DEFINE_uint32(apu_max_queued_frames, 16,
               "Allows changing max buffered audio frames to reduce audio "
               "delay. Lowering this value might cause performance issues. "
-              "Value range: [4-64]",
+              "Value range: [4-64]. 16 (85 ms) rides out the game's audio "
+              "thread falling behind for a moment once iOS slows the CPU "
+              "down.",
               "APU");
 UPDATE_from_uint32(apu_max_queued_frames, 2024, 8, 31, 20, 64);
+UPDATE_from_uint32(apu_max_queued_frames, 2026, 12, 9, 2, 8);
 
 namespace xe {
 namespace apu {
@@ -102,6 +117,7 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
   worker_thread_->set_can_debugger_suspend(true);
   worker_thread_->set_name("Audio Worker");
   worker_thread_->Create();
+  kernel::XThread::set_audio_worker_thread_id(worker_thread_->thread_id());
 
   return X_STATUS_SUCCESS;
 }
@@ -116,7 +132,42 @@ void AudioSystem::WorkerThreadMain() {
   Initialize();
 
   // Main run loop.
+  bool polls = !cvars::apu_worker_event_driven_wait;
+  xe::threading::SetCurrentThreadMultiWaitPolls(polls);
+
+  auto stats_last = std::chrono::steady_clock::now();
   while (worker_running_) {
+    if (polls != !cvars::apu_worker_event_driven_wait) {
+      polls = !cvars::apu_worker_event_driven_wait;
+      xe::threading::SetCurrentThreadMultiWaitPolls(polls);
+    }
+    // Every 10 s: whether the sound device ran out of game audio (heard as
+    // stutter).
+    const auto stats_now = std::chrono::steady_clock::now();
+    if (stats_now - stats_last >= std::chrono::seconds(10)) {
+      const double stats_seconds =
+          std::chrono::duration<double>(stats_now - stats_last).count();
+      stats_last = stats_now;
+      auto global_lock = global_critical_region_.Acquire();
+      for (size_t i = 0; i < kMaximumClientCount; ++i) {
+        if (!clients_[i].in_use || !clients_[i].driver) {
+          continue;
+        }
+        const AudioDriver::PlaybackStats stats =
+            clients_[i].driver->TakePlaybackStats();
+        if (!stats.played) {
+          continue;
+        }
+        XELOGI(
+            "Audio over {:.1f} s, client {}: played {} frames, {} of them "
+            "silence because the game was late ({:.1f}%), fewest frames "
+            "waiting {} of {}",
+            stats_seconds, i, stats.played, stats.silent,
+            stats.silent * 100.0 / stats.played, stats.lowest_queued,
+            queued_frames_);
+      }
+    }
+
     // These handles signify the number of submitted samples. Once we reach
     // 64 samples, we wait until our audio backend releases a semaphore
     // (signaling a sample has finished playing)

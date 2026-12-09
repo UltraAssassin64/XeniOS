@@ -68,6 +68,9 @@ class Backend {
   CodeCache* code_cache() const { return code_cache_; }
 
   virtual std::string name() const { return "unknown"; }
+  // Diagnostics text a backend may offer for the periodic hotspot report
+  // (empty when it has none).
+  virtual std::string PhysicalAccessReport() { return {}; }
 
   virtual bool Initialize(Processor* processor);
 

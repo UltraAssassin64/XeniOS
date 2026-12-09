@@ -275,6 +275,11 @@ class MetalTextureCache : public TextureCache {
   MTL::CommandBuffer* load_group_command_buffer_ = nullptr;
   MTL::ComputeCommandEncoder* load_group_compute_encoder_ = nullptr;
   bool load_group_has_work_ = false;
+  // metal_texture_load_group_shared: the group's command buffer is the upload
+  // batch's or the command processor's current one (not created for the group,
+  // so ending the group closes its passes without committing it).
+  bool load_group_owns_command_buffer_ = true;
+  bool load_group_in_upload_batch_ = false;
   std::vector<
       std::function<bool(MTL::BlitCommandEncoder*, MTL::CommandBuffer*)>>
       load_group_blits_;

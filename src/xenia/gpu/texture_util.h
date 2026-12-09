@@ -312,10 +312,16 @@ inline uint64_t GetTiledAddressLowerBound3D(uint32_t left, uint32_t top,
                                             uint32_t pitch_aligned,
                                             uint32_t height_aligned,
                                             uint32_t bytes_per_block_log2) {
+  // Within 3D tiles, the bank swap in odd Z/4 groups makes Y=8 the first
+  // stored row, not Y=0 (upstream c9c8e483b).
+  uint32_t front_aligned = front & ~(xenos::kTextureTileDepth - 1);
+  uint32_t top_aligned = top & ~(xenos::kTextureTileWidthHeight - 1);
+  if (front_aligned & xenos::kTextureTileDepth) {
+    top_aligned += 8;
+  }
   return uint64_t(texture_address::Tiled3D(
       int32_t(left & ~(xenos::kTextureTileWidthHeight - 1)),
-      int32_t(top & ~(xenos::kTextureTileWidthHeight - 1)),
-      int32_t(front & ~(xenos::kTextureTileDepth)), pitch_aligned,
+      int32_t(top_aligned), int32_t(front_aligned), pitch_aligned,
       height_aligned, bytes_per_block_log2));
 }
 // Supporting the right > pitch and bottom > height (in tiles) cases also, for

@@ -206,6 +206,91 @@ static bool XeniaIsDeveloperBuild() {
 #endif
 }
 
+// Where this build came from: the CI workflow stamps the run, pull request,
+// branch and commit into Info.plist (XeniOSCI* keys). A local build has none.
+static NSString* XeniaInfoString(NSString* key) {
+  id value = [[NSBundle mainBundle] objectForInfoDictionaryKey:key];
+  if ([value isKindOfClass:[NSString class]]) {
+    return [(NSString*)value stringByTrimmingCharactersInSet:
+                                 [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  }
+  if ([value respondsToSelector:@selector(stringValue)]) {
+    return [value stringValue];
+  }
+  return @"";
+}
+
+// "XeniOS 0.3.0 · Build 9830".
+static NSString* XeniaBuildInfoTitle() {
+  NSString* version = XeniaInfoString(@"CFBundleShortVersionString");
+  NSString* build = XeniaInfoString(@"CFBundleVersion");
+  if (version.length == 0 || [version isEqualToString:@"1.0"]) {
+    version = [NSString stringWithUTF8String:XE_BUILD_VERSION];
+  }
+  if (build.length == 0 || [build isEqualToString:@"1"]) {
+    build = [NSString stringWithUTF8String:XE_BUILD_NUMBER];
+  }
+  return [NSString stringWithFormat:@"XeniOS %@ · Build %@", version, build];
+}
+
+// One line per fact: pull request, branch, commit, CI run, build time.
+static NSString* XeniaBuildInfoDetails() {
+  NSMutableArray<NSString*>* lines = [NSMutableArray array];
+  NSString* pr = XeniaInfoString(@"XeniOSCIPullRequest");
+  NSString* pr_title = XeniaInfoString(@"XeniOSCIPullRequestTitle");
+  NSString* branch = XeniaInfoString(@"XeniOSCIBranch");
+  NSString* commit = XeniaInfoString(@"XeniOSCICommit");
+  NSString* run = XeniaInfoString(@"XeniOSCIRunNumber");
+  NSString* attempt = XeniaInfoString(@"XeniOSCIRunAttempt");
+  NSString* run_id = XeniaInfoString(@"XeniOSCIRunId");
+  NSString* built_at = XeniaInfoString(@"XeniOSCIBuildDate");
+  if (pr.length > 0) {
+    [lines addObject:pr_title.length > 0
+                         ? [NSString stringWithFormat:@"Pull request #%@: %@", pr, pr_title]
+                         : [NSString stringWithFormat:@"Pull request #%@", pr]];
+  } else if (run.length > 0) {
+    [lines addObject:@"Pull request: none (built from a branch push)"];
+  }
+  if (branch.length == 0) {
+    branch = [NSString stringWithUTF8String:XE_BUILD_BRANCH];
+  }
+  if (branch.length > 0) {
+    [lines addObject:[NSString stringWithFormat:@"Branch: %@", branch]];
+  }
+  if (commit.length == 0) {
+    commit = [NSString stringWithUTF8String:XE_BUILD_COMMIT_SHORT];
+  } else if (commit.length > 9) {
+    commit = [commit substringToIndex:9];
+  }
+  if (commit.length > 0) {
+    [lines addObject:[NSString stringWithFormat:@"Commit: %@", commit]];
+  }
+  if (run.length > 0) {
+    NSMutableString* run_line = [NSMutableString stringWithFormat:@"CI run: #%@", run];
+    if (attempt.length > 0 && ![attempt isEqualToString:@"1"]) {
+      [run_line appendFormat:@" (attempt %@)", attempt];
+    }
+    if (run_id.length > 0) {
+      [run_line appendFormat:@", id %@", run_id];
+    }
+    [lines addObject:run_line];
+  } else {
+    [lines addObject:@"CI run: none (built locally)"];
+  }
+  if (built_at.length > 0) {
+    NSISO8601DateFormatter* parser = [[[NSISO8601DateFormatter alloc] init] autorelease];
+    NSDate* date = [parser dateFromString:built_at];
+    if (date) {
+      NSDateFormatter* formatter = [[[NSDateFormatter alloc] init] autorelease];
+      formatter.dateStyle = NSDateFormatterMediumStyle;
+      formatter.timeStyle = NSDateFormatterShortStyle;
+      built_at = [formatter stringFromDate:date];
+    }
+    [lines addObject:[NSString stringWithFormat:@"Built: %@", built_at]];
+  }
+  return [lines componentsJoinedByString:@"\n"];
+}
+
 // Works out Developer Mode (ios_developer_mode: auto, on or off) and stores it
 // for xe::IsDeveloperMode(). Called at startup, after the config is read, and
 // whenever the settings are saved.
@@ -755,6 +840,8 @@ enum class IOSConfigAction {
   kRestoreUIUpdateBackup,
   // Shows the achievement pop-up and plays its sound, unlocking nothing.
   kTestAchievement,
+  // Settings > About This Build: copies the build's details.
+  kCopyBuildInfo,
 };
 
 struct IOSConfigChoice {
@@ -4735,6 +4822,7 @@ bool IsDeveloperOnlySetting(const std::string& key) {
       "occlusion_query_enable",
       // Diagnostics.
       "metal_gpu_pass_timing", "log_guest_thread_hotspots",
+      "a64_count_physical_accesses",
       // All Options: the recompiler, kernel and Metal experiments and
       // logging added for XeniOS.
       "a64_lfs_exponent_test", "a64_lfs_quiet_unobserved", "a64_stfs_skip_quiet_test",
@@ -4748,7 +4836,7 @@ bool IsDeveloperOnlySetting(const std::string& key) {
       "metal_async_compile_wait_started_only", "metal_async_depth_only_pipelines",
       "metal_compile_threads_low_priority",
       "metal_log_shader_hashes", "metal_msl_pipeline_archive",
-      "metal_resolve_keep_command_buffer", "metal_resolve_single_encoder",
+      "metal_resolve_single_encoder",
       "metal_shader_compiler", "metal_shader_fast_math", "metal_share_argument_encoders",
       "metal_spirv2air_declaration_attributes", "metal_spirv2air_options",
       "metal_spirv2air_probe", "metal_spirv2air_self_test", "metal_texture_load_batching",
@@ -4766,7 +4854,15 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
   // ui.toml may have been edited in Files: its settings show as rows.
   XeniaSyncUIAssetSettings(true);
 
-  // First, so a capture is a tap away during the game.
+  // First, so it's clear which build (and which pull request) is installed.
+  IOSConfigSection about;
+  about.title = "About This Build";
+  about.footer = "Tap to copy these details, for example to note which build a test ran on.";
+  AddActionSetting(about.items, IOSConfigAction::kCopyBuildInfo,
+                   XeniaBuildInfoTitle().UTF8String, XeniaBuildInfoDetails().UTF8String);
+  sections.push_back(std::move(about));
+
+  // Then frame capture, so a capture is a tap away during the game.
   IOSConfigSection frame_capture;
   frame_capture.title = "Frame Capture";
   frame_capture.footer =
@@ -4932,6 +5028,23 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "parts of the screen flicker or show garbage after a clear. Applies "
                  "at once.",
                  true);
+  AddBoolSetting(performance.items, "metal_resolve_keep_command_buffer",
+                 "Keep GPU Batch Open After Copies",
+                 "Keeps the GPU's batch of work open after each copy out of "
+                 "render targets (GTA IV makes about 33 a frame) instead of "
+                 "sending it off, loading textures made from those copies "
+                 "between passes. Fewer batches, but the draw pass restarts at "
+                 "each such texture. Per game: Spider-Man: Edge of Time runs "
+                 "better with it; Assassin's Creed Revelations' menus flicker. "
+                 "Applies at once.",
+                 false);
+  AddBoolSetting(performance.items, "metal_texture_load_group_shared",
+                 "Share Texture Load Passes",
+                 "Textures a draw needs loaded right after a copy, or between "
+                 "render passes, share one GPU compute pass and one copy pass "
+                 "instead of two passes each. Turn off if textures show "
+                 "garbage or old contents. Applies at once.",
+                 true);
   AddBoolSetting(performance.items, "metal_transfer_in_draw_pass", "Copy Buffers in the Draw Pass",
                  "When the game reuses video memory as another buffer, the copy "
                  "into it is drawn at the start of the next draw's GPU pass "
@@ -4955,6 +5068,27 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "down. Turn off if sound crackles or stutters. Applies at "
                  "once.",
                  true);
+  AddBoolSetting(performance.items, "a64_title_stop_poll_loops_only",
+                 "Fewer Stop Checks in Game Code",
+                 "Game code checks whether you stopped the game only at loops "
+                 "and function starts instead of at every branch, which saves "
+                 "CPU time. Turn off if stopping a game ever hangs. Applies "
+                 "to code translated after the next launch.",
+                 true);
+  AddBoolSetting(performance.items, "metal_bulk_register_writes",
+                 "Batch Shader Constant Updates",
+                 "Stores runs of shader constants from the game's GPU commands "
+                 "in one go instead of one register at a time. Same result, "
+                 "less CPU on the GPU command thread. Turn off only to "
+                 "compare.",
+                 true);
+  AddBoolSetting(performance.items, "game_audio_thread_high_priority",
+                 "Prioritize the Game's Audio Thread",
+                 "Runs the game's sound mixing thread at the same top priority "
+                 "as its main threads, so sound keeps up instead of breaking "
+                 "up once iOS slows the fast cores down. Turn off if the "
+                 "picture gets slower. Applies at once.",
+                 true);
   AddBoolSetting(performance.items, "multi_wait_event_driven",
                  "Wake Waiting Threads at Once",
                  "When a game thread waits for one of several things, wakes it "
@@ -4962,6 +5096,26 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "millisecond. Makes GTA IV faster once iOS slows the fast "
                  "cores down. Turn off only to compare. Applies at once.",
                  true);
+  AddBoolSetting(performance.items, "multi_wait_single_waiters_first",
+                 "Single Waiters Take Signals First",
+                 "With Wake Waiting Threads at Once, a signal only one thread "
+                 "can take goes first to a thread waiting on that one thing "
+                 "alone, as before that setting. Batman: Arkham Asylum's music "
+                 "breaks without it. Turn off only to compare. Applies at once.",
+                 true);
+  AddBoolSetting(performance.items, "apu_worker_event_driven_wait",
+                 "Wake the Audio Worker at Once",
+                 "With Wake Waiting Threads at Once, also wakes the thread that "
+                 "runs the game's sound callbacks the moment the speaker takes "
+                 "a frame. Off: it checks every millisecond, as before. Batman: "
+                 "Arkham Asylum's music breaks with it on. Applies at once.",
+                 false);
+  AddBoolSetting(performance.items, "multi_wait_log",
+                 "Log Waits on Several Objects",
+                 "Writes, every 4 seconds, how each thread's waits on several "
+                 "things went, for diagnosing sound or timing problems. Off "
+                 "for normal play. Applies at once.",
+                 false);
   AddBoolSetting(performance.items, "strip_merge", "Merge Tiled Strips",
                  "Games that draw a frame too big for the Xbox 360's video memory "
                  "(GTA IV, Halo 3) draw it as two to four strips, running every "
@@ -4983,6 +5137,15 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "geometry goes wrong; applies to code compiled after the change, so "
                  "restart the game.",
                  true);
+  AddBoolSetting(performance.items, "context_drop_stores_across_memory_access",
+                 "Fewer Register Saves in Game Code",
+                 "Lets the recompiler skip saving a register that is saved again "
+                 "shortly after, even when the game reads or writes memory in "
+                 "between, as upstream Xenia does. Cuts CPU time in busy game "
+                 "threads such as audio mixing. On for GTA IV by default. Turn off "
+                 "if a game crashes or behaves wrongly; restart the game after "
+                 "changing it.",
+                 false);
   AddBoolSetting(performance.items, "metal_render_pass_area_from_scissor", "Limit Render Pass Area",
                  "Each draw and render target copy pass only loads and stores the part of "
                  "the render target it touches, instead of the whole 1280x2048 surface, "
@@ -5381,6 +5544,14 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "the busy ones spend their time (\"Guest thread hotspots\" lines). Adds "
                  "a ~20 ms pause each time.",
                  true);
+  AddBoolSetting(diagnostics.items, "a64_count_physical_accesses",
+                 "Count Physical Memory Accesses",
+                 "Counts which of the game's memory accesses reach the "
+                 "0xE0000000 range (which needs an extra address adjustment) "
+                 "and logs them with the Guest Thread Hotspots report. Takes "
+                 "effect for code translated after the next launch. A little "
+                 "slower while on; turn off after the test run.",
+                 false);
   AddActionSetting(diagnostics.items, IOSConfigAction::kTestAchievement, "Test Achievement…",
                    "Shows the achievement pop-up with a name and gamerscore of your choice "
                    "and plays its sound. Nothing is unlocked or saved to a profile.");
@@ -10560,6 +10731,13 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
         break;
       case IOSConfigAction::kChooseAchievementSound: {
         [self openAssetFolder:UIAssetFolder::kAchievementSounds];
+      } break;
+      case IOSConfigAction::kCopyBuildInfo: {
+        [UIPasteboard generalPasteboard].string =
+            [NSString stringWithFormat:@"%@\n%@", XeniaBuildInfoTitle(), XeniaBuildInfoDetails()];
+        xe_present_ok_alert(self, @"Build Details Copied",
+                            @"The build number, pull request, branch, commit and CI run are on "
+                            @"the clipboard.");
       } break;
       case IOSConfigAction::kTestAchievement: {
         __block XeniaConfigViewController* weak_self = self;

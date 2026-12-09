@@ -49,6 +49,11 @@ DEFINE_bool(game_main_threads_high_priority, true,
             "of the GPU command thread and above the title's audio threads, "
             "so they get a core first when the CPU is short of cores.",
             "Kernel");
+DEFINE_bool(game_audio_thread_high_priority, true,
+            "Run the title's audio mixing thread (the guest thread the audio "
+            "worker wakes) at the highest host priority too, so the sound "
+            "keeps up once iOS slows the CPU down instead of breaking up.",
+            "Kernel");
 DEFINE_bool(ignore_thread_affinities, true,
             "Ignores game-specified thread affinities.", "Kernel");
 #if XE_PLATFORM_IOS
@@ -926,17 +931,29 @@ int32_t XThread::HostPriorityFor(int32_t guest_priority) const {
   return GuestPriorityToHost(guest_priority);
 }
 
+std::atomic<uint32_t> XThread::audio_worker_thread_id_{0};
+
 void XThread::NoteFrameThread() {
   frame_thread_seen_ = true;
   UpdateHighPriority();
 }
 
-void XThread::UpdateHighPriority() {
-  // At every wait of every guest thread: cheap unless the option changed.
-  if (!main_thread_ && !frame_thread_seen_) {
+void XThread::NoteAudioThread() {
+  if (audio_thread_seen_ || main_thread_ || frame_thread_seen_) {
     return;
   }
-  const bool want = cvars::game_main_threads_high_priority;
+  audio_thread_seen_ = true;
+  UpdateHighPriority();
+}
+
+void XThread::UpdateHighPriority() {
+  // At every wait of every guest thread: cheap unless the option changed.
+  if (!main_thread_ && !frame_thread_seen_ && !audio_thread_seen_) {
+    return;
+  }
+  const bool want = (main_thread_ || frame_thread_seen_)
+                        ? cvars::game_main_threads_high_priority
+                        : cvars::game_audio_thread_high_priority;
   if (high_priority_.load(std::memory_order_relaxed) == want || !thread_) {
     return;
   }
@@ -948,10 +965,14 @@ void XThread::UpdateHighPriority() {
   } else {
     thread_->set_priority(xe::threading::ThreadPriority::kNormal);
   }
-  XELOGI("{} thread {:08X} ({}) {} (game_main_threads_high_priority)",
-         main_thread_ ? "Main" : "Frame", handle(), thread_name_,
+  XELOGI("{} thread {:08X} ({}) {} ({})",
+         main_thread_ ? "Main" : frame_thread_seen_ ? "Frame" : "Audio",
+         handle(), thread_name_,
          want ? "moved to the highest host priority"
-              : "back at its guest priority");
+              : "back at its guest priority",
+         (main_thread_ || frame_thread_seen_)
+             ? "game_main_threads_high_priority"
+             : "game_audio_thread_high_priority");
 }
 
 void XThread::SetPriority(int32_t increment) {

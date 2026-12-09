@@ -17,7 +17,11 @@
 #include <bit>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/backend_failure.h"
@@ -106,6 +110,22 @@ DEFINE_bool(a64_loop_header_fpcr, true,
             "loops) and set that mode on the back edge when the body ends in "
             "another, instead of starting every iteration with the mode "
             "unknown and reloading the FPCR at its first FP op.",
+            "a64");
+
+DEFINE_bool(a64_count_physical_accesses, false,
+            "Diagnostics: count, for each guest memory access in code "
+            "translated from now on, how often its address is 0xE0000000 or "
+            "above (the physical range that needs an address adjustment), "
+            "and list them in the guest hotspot report. Costs a little on "
+            "those accesses only.",
+            "a64");
+
+DEFINE_bool(a64_title_stop_poll_loops_only, true,
+            "iOS: check whether the game is being stopped only where a guest "
+            "function starts and where a loop begins, instead of at every "
+            "block, and read the flag with one load off the thread's backend "
+            "context. Any code that runs forever passes one of them, so "
+            "stopping a game still works.",
             "a64");
 
 DEFINE_bool(a64_stack_skip_mmio_check, true,
@@ -2547,6 +2567,82 @@ struct EstimateTables {
 };
 static const EstimateTables estimate_tables;
 
+namespace {
+struct PhysicalAccessSite {
+  uint32_t function;
+  uint32_t guest_address;
+  uint64_t hits;
+};
+constexpr uint32_t kMaxPhysicalAccessSites = 1 << 18;
+PhysicalAccessSite* physical_access_sites = nullptr;
+std::atomic<uint32_t> physical_access_site_count{0};
+std::mutex physical_access_sites_mutex;
+}  // namespace
+
+uint64_t* A64Emitter::NewPhysicalAccessSite() {
+  {
+    std::lock_guard<std::mutex> lock(physical_access_sites_mutex);
+    if (!physical_access_sites) {
+      physical_access_sites = new PhysicalAccessSite[kMaxPhysicalAccessSites]();
+    }
+  }
+  const uint32_t index =
+      physical_access_site_count.fetch_add(1, std::memory_order_relaxed);
+  if (index >= kMaxPhysicalAccessSites) {
+    physical_access_site_count.store(kMaxPhysicalAccessSites,
+                                     std::memory_order_relaxed);
+    return nullptr;
+  }
+  PhysicalAccessSite& site = physical_access_sites[index];
+  site.function = current_guest_function_;
+  site.guest_address = last_source_guest_address_;
+  site.hits = 0;
+  return &site.hits;
+}
+
+std::string A64Backend::PhysicalAccessReport() {
+  const uint32_t count = std::min(
+      physical_access_site_count.load(std::memory_order_relaxed),
+      kMaxPhysicalAccessSites);
+  if (!count || !physical_access_sites) {
+    return {};
+  }
+  // Plain reads of counters other threads bump without atomics: a count may
+  // be a little stale, never torn on ARM64.
+  std::vector<std::pair<uint64_t, uint32_t>> hit_sites;
+  std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> functions;
+  uint64_t total_hits = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint64_t hits =
+        reinterpret_cast<volatile uint64_t&>(physical_access_sites[i].hits);
+    auto& function = functions[physical_access_sites[i].function];
+    ++function.first;
+    if (hits) {
+      ++function.second;
+      hit_sites.emplace_back(hits, i);
+      total_hits += hits;
+    }
+  }
+  uint32_t functions_hit = 0;
+  for (const auto& function : functions) {
+    functions_hit += function.second.second ? 1 : 0;
+  }
+  std::sort(hit_sites.rbegin(), hit_sites.rend());
+  std::string text = fmt::format(
+      "Guest memory accesses at 0xE0000000 or above since launch: {} of {} "
+      "translated access sites{} in {} of {} functions reached that range, "
+      "{} times in all; most: ",
+      hit_sites.size(), count,
+      count >= kMaxPhysicalAccessSites ? " (table full)" : "", functions_hit,
+      functions.size(), total_hits);
+  for (size_t i = 0; i < std::min<size_t>(hit_sites.size(), 24); ++i) {
+    const PhysicalAccessSite& site = physical_access_sites[hit_sites[i].second];
+    text += fmt::format("{}{:08X} in {:08X} x{}", i ? ", " : "",
+                        site.guest_address, site.function, hit_sites[i].first);
+  }
+  return text;
+}
+
 void A64Backend::InitializeBackendContext(void* ctx) {
   auto* a64_ctx = BackendContextForGuestContext(ctx);
   std::memset(a64_ctx, 0, sizeof(A64BackendContext));
@@ -2581,6 +2677,11 @@ void A64Backend::InitializeBackendContext(void* ctx) {
       reinterpret_cast<uint64_t>(reserved_store_64_helper_);
   a64_ctx->preempt_yield_handler_address =
       reinterpret_cast<uint64_t>(&preempt_yield_handler);
+#if XE_PLATFORM_IOS && XE_ARCH_ARM64
+  a64_ctx->title_stop_word_address =
+      processor() ? uint64_t(processor()->title_stop_requested_address_ios())
+                  : 0;
+#endif  // XE_PLATFORM_IOS && XE_ARCH_ARM64
 
   a64_ctx->vexptefp_table_address =
       reinterpret_cast<uint64_t>(estimate_tables.pow2);

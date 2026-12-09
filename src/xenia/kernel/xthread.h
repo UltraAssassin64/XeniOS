@@ -300,7 +300,7 @@ struct X_KTHREAD {
   uint8_t wait_reason;                            // 0xA7
   TypedGuestPointer<X_KWAIT_BLOCK> wait_blocks;   // 0xA8
   uint8_t unk_AC[4];                              // 0xAC
-  int32_t apc_disable_count;                      // 0xB0
+  xe::be<int32_t> apc_disable_count;              // 0xB0
   xe::be<int32_t> quantum;                        // 0xB4
   uint8_t saturation_increment;                   // 0xB8
   uint8_t base_priority;                          // 0xB9
@@ -476,6 +476,16 @@ class XThread : public XObject, public cpu::Thread {
   // VdSwap and at each wait) applies a change of the option.
   void NoteFrameThread();
   void UpdateHighPriority();
+  // game_audio_thread_high_priority: a guest thread woken by the audio worker
+  // (the one that runs the title's audio callback) is the title's audio mixer;
+  // it is marked at that wait and raised like the main threads.
+  void NoteAudioThread();
+  static void set_audio_worker_thread_id(uint32_t id) {
+    audio_worker_thread_id_.store(id, std::memory_order_relaxed);
+  }
+  static uint32_t audio_worker_thread_id() {
+    return audio_worker_thread_id_.load(std::memory_order_relaxed);
+  }
   // KeQueryBasePriorityThread: the base priority as a signed increment relative
   // to the priority-class base, NOT the absolute priority.
   int32_t QueryBasePriority();
@@ -607,6 +617,8 @@ class XThread : public XObject, public cpu::Thread {
   // priority whatever the guest sets (see UpdateHighPriority). Written by the
   // thread itself, read by threads that change its priority.
   bool frame_thread_seen_ = false;
+  bool audio_thread_seen_ = false;
+  static std::atomic<uint32_t> audio_worker_thread_id_;
   std::atomic<bool> high_priority_{false};
   int32_t HostPriorityFor(int32_t guest_priority) const;
 
