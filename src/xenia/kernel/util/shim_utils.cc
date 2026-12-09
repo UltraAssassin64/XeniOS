@@ -969,6 +969,15 @@ void LogGuestThreadHotspots(xe::threading::Thread* report_thread) {
       !kernel_state()) {
     return;
   }
+  if (auto* processor = kernel_state()->processor()) {
+    if (auto* backend = processor->backend()) {
+      const std::string physical_access_report =
+          backend->PhysicalAccessReport();
+      if (!physical_access_report.empty()) {
+        XELOGI("{}", physical_access_report);
+      }
+    }
+  }
 #if XE_PLATFORM_APPLE && XE_ARCH_ARM64
   // The thread the reports are for (GPU Commands) is sampled apart: a helper
   // thread samples it every 10 ms, recording only the program counter while

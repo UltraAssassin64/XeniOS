@@ -4735,6 +4735,7 @@ bool IsDeveloperOnlySetting(const std::string& key) {
       "occlusion_query_enable",
       // Diagnostics.
       "metal_gpu_pass_timing", "log_guest_thread_hotspots",
+      "a64_count_physical_accesses",
       // All Options: the recompiler, kernel and Metal experiments and
       // logging added for XeniOS.
       "a64_lfs_exponent_test", "a64_lfs_quiet_unobserved", "a64_stfs_skip_quiet_test",
@@ -5389,6 +5390,14 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "the busy ones spend their time (\"Guest thread hotspots\" lines). Adds "
                  "a ~20 ms pause each time.",
                  true);
+  AddBoolSetting(diagnostics.items, "a64_count_physical_accesses",
+                 "Count Physical Memory Accesses",
+                 "Counts which of the game's memory accesses reach the "
+                 "0xE0000000 range (which needs an extra address adjustment) "
+                 "and logs them with the Guest Thread Hotspots report. Takes "
+                 "effect for code translated after the next launch. A little "
+                 "slower while on; turn off after the test run.",
+                 false);
   AddActionSetting(diagnostics.items, IOSConfigAction::kTestAchievement, "Test Achievement…",
                    "Shows the achievement pop-up with a name and gamerscore of your choice "
                    "and plays its sound. Nothing is unlocked or saved to a profile.");

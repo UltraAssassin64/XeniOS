@@ -224,6 +224,8 @@ static_assert([] {
 
 class A64Backend : public Backend {
  public:
+  // a64_count_physical_accesses' summary for the hotspot report.
+  std::string PhysicalAccessReport() override;
   static constexpr uint32_t kForceReturnAddress = 0x9FFF0000u;
 
   explicit A64Backend();
