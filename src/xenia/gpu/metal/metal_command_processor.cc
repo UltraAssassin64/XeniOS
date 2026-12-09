@@ -6310,7 +6310,9 @@ bool MetalCommandProcessor::IssueDrawMsl(
   auto rebuild_packed_float_constants =
       [&](std::array<uint8_t, kCbvSizeBytes>& dst, const Shader* shader,
           uint32_t regs_base) {
-        std::memset(dst.data(), 0, kCBVSize);
+        // Only the float_count * 16 bytes written below are ever uploaded
+        // (see float_constants_*_size), so the rest is not cleared: that was
+        // 4 KB of memset per stage per draw.
         if (!shader) {
           return;
         }
@@ -8182,9 +8184,15 @@ void MetalCommandProcessor::WriteRegisterRangeFromRing(xe::RingBuffer* ring,
     CommandProcessor::WriteRegisterRangeFromRing(ring, base, num_registers);
     return;
   }
+  // One ring read (it handles the wrap) and an in-place byte swap, instead
+  // of a ring read per register.
   uint32_t* XE_RESTRICT values = register_file_->values + base;
+  const size_t read = ring->Read(reinterpret_cast<uint8_t*>(values),
+                                 size_t(num_registers) * sizeof(uint32_t));
+  assert_true(read == size_t(num_registers) * sizeof(uint32_t));
+  (void)read;
   for (uint32_t i = 0; i < num_registers; ++i) {
-    values[i] = ring->ReadAndSwap<uint32_t>();
+    values[i] = xe::byte_swap(values[i]);
   }
   MarkConstantsWritten(block, base, num_registers);
 }
