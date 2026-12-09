@@ -39,6 +39,13 @@
 // and let the normal AudioSystem handling take it, to prevent duplicate
 // implementations. They can be found in xboxkrnl_audio_xma.cc
 
+DEFINE_bool(
+    apu_worker_event_driven_wait, false,
+    "With multi_wait_event_driven: the audio worker, which runs the game's "
+    "audio callbacks, also wakes at once when the audio device takes a frame. "
+    "Off: it checks every millisecond, as before multi_wait_event_driven. "
+    "Batman: Arkham Asylum's music stalls with it on.",
+    "APU");
 DEFINE_bool(apu_worker_interactive_qos, true,
             "Run the audio worker (which calls the game's audio callback) at "
             "user-interactive QoS on Apple platforms, so it keeps the "
@@ -116,7 +123,14 @@ void AudioSystem::WorkerThreadMain() {
   Initialize();
 
   // Main run loop.
+  bool polls = !cvars::apu_worker_event_driven_wait;
+  xe::threading::SetCurrentThreadMultiWaitPolls(polls);
+
   while (worker_running_) {
+    if (polls != !cvars::apu_worker_event_driven_wait) {
+      polls = !cvars::apu_worker_event_driven_wait;
+      xe::threading::SetCurrentThreadMultiWaitPolls(polls);
+    }
     // These handles signify the number of submitted samples. Once we reach
     // 64 samples, we wait until our audio backend releases a semaphore
     // (signaling a sample has finished playing)

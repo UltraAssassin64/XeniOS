@@ -101,6 +101,7 @@ std::vector<MultiWaitStats*>& MultiWaitStatsList() {
   return *list;
 }
 std::atomic<uint64_t> multi_wait_deferred_signals{0};
+thread_local bool multi_wait_thread_polls = false;
 MultiWaitStats* CurrentMultiWaitStats() {
   thread_local MultiWaitStats* stats = nullptr;
   if (!stats) {
@@ -376,6 +377,10 @@ uintptr_t GetTlsValue(TlsHandle handle) {
   return reinterpret_cast<uintptr_t>(pthread_getspecific(handle));
 }
 
+void SetCurrentThreadMultiWaitPolls(bool polls) {
+  multi_wait_thread_polls = polls;
+}
+
 bool SetTlsValue(TlsHandle handle, uintptr_t value) {
   return pthread_setspecific(handle, reinterpret_cast<void*>(value)) == 0;
 }
@@ -493,7 +498,8 @@ class PosixConditionBase {
     // after a check that found nothing sets woken, which the check cleared
     // before it began.
     MultiWaiter waiter;
-    const bool event_driven = cvars::multi_wait_event_driven;
+    const bool event_driven =
+        cvars::multi_wait_event_driven && !multi_wait_thread_polls;
     MultiWaitStats* stats =
         cvars::multi_wait_log ? CurrentMultiWaitStats() : nullptr;
     bool notified = false;

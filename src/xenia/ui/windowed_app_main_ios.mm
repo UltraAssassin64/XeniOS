@@ -4969,6 +4969,13 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "alone, as before that setting. Batman: Arkham Asylum's music "
                  "breaks without it. Turn off only to compare. Applies at once.",
                  true);
+  AddBoolSetting(performance.items, "apu_worker_event_driven_wait",
+                 "Wake the Audio Worker at Once",
+                 "With Wake Waiting Threads at Once, also wakes the thread that "
+                 "runs the game's sound callbacks the moment the speaker takes "
+                 "a frame. Off: it checks every millisecond, as before. Batman: "
+                 "Arkham Asylum's music breaks with it on. Applies at once.",
+                 false);
   AddBoolSetting(performance.items, "multi_wait_log",
                  "Log Waits on Several Objects",
                  "Writes, every 4 seconds, how each thread's waits on several "

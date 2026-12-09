@@ -257,6 +257,10 @@ WaitResult SignalAndWait(
     bool is_alertable,
     std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 
+// Makes the calling thread's waits on several objects check every millisecond
+// even with multi_wait_event_driven (no effect where waits are native).
+void SetCurrentThreadMultiWaitPolls(bool polls);
+
 std::pair<WaitResult, size_t> WaitMultiple(
     WaitHandle* wait_handles[], size_t wait_handle_count, bool wait_all,
     bool is_alertable,

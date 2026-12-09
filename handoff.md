@@ -5031,3 +5031,7 @@ Bisect builds 9816 (kernel timing + audio priority switches back on: music fine)
 ### Real fix attempt (diagnostic build)
 
 `multi_wait_single_waiters_first` (on, "Single Waiters Take Signals First"): with event-driven multi-waits, a signal only one waiter can take (auto-reset event, semaphore count, mutant release) is not offered to multi-waiters while a thread waits on that object alone (`single_waiters_` counts threads in PosixConditionBase::Wait), which is what the 1 ms polling did in practice. Multi-waiters keep their 1 ms fallback. `multi_wait_log` (off, "Log Waits on Several Objects") logs per-thread multi-wait counts every 4 s, including "took a signal a single waiter was waiting for". Asylum's built-in override is removed in this build to test the fix.
+
+### Second attempt: audio worker polls
+
+Build 9819: single waiters first held back 0 signals (theory wrong). Only two threads do multi-object waits in Asylum: the host Audio Worker (9 handles, ~375 callbacks/s per client in both modes, so that rate is not the cause) and one guest audio thread (3 objects). M: with event-driven off, stutters no longer trigger the effect. New `apu_worker_event_driven_wait` (off, "Wake the Audio Worker at Once"): the audio worker keeps the 1 ms polling multi-wait (`SetCurrentThreadMultiWaitPolls`), all other threads stay event-driven, so GTA IV keeps its main-thread gain.
