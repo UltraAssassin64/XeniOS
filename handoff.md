@@ -5023,3 +5023,9 @@ with `grep -a` rather than reading them whole. Log line prefixes: `i>` info,
 - The unnamed busy thread is the app's main (UI) thread: 18-45% of a core in game, rising after the throttle. Burst samples: private (redacted) framework code, CoreGraphics path drawing, bzero, vm_deallocate, stat; the rest idle in mach_msg2_trap. The Metal performance HUD is on in every one of M's runs (prime suspect: it draws text with CoreGraphics on the main thread); the touch controls overlay also redraws with CoreGraphics on every touch.
 - Metal present: 60 presents/s while the game runs at 30 fps, ~4 s of each 4 s spent waiting for a drawable.
 - Next build: unnamed threads sampled with callers (frame-pointer walk) on a helper thread, 64 samples over 2 s, logged as "Unnamed thread #ID ...: code < caller << nearest app caller".
+
+### GTA IV 9816 log (2026-12-08 19-50-17, uncooled, Metal HUD off, mission)
+- Settings back to spirv2air + strip merge; apu_max_queued_frames 8 (fresh config; was 16 before).
+- Frames: ~35 ms before throttle, 45-62 ms after (similar to 9761 with HUD on, so the HUD was not a big cost). E cores now drop to ~1.75 GHz late too.
+- Game audio thread F8000CD0 waits only 6-9% after the throttle and runs ~65-70% of an E core: barely keeps up, so short stalls empty the 8-frame (43 ms) output queue -> M hears stutter.
+- Change: apu_max_queued_frames default 16 (85 ms), with a config update from 8; SDL driver counts frames played as silence because the game was late, logged every 10 s ("Audio over ...").

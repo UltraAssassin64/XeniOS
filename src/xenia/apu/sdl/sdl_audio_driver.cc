@@ -9,6 +9,7 @@
 
 #include "xenia/apu/sdl/sdl_audio_driver.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "xenia/apu/apu_flags.h"
@@ -155,7 +156,21 @@ void SDLAudioDriver::SubmitFrame(float* frame) {
   {
     std::unique_lock<std::mutex> guard(frames_mutex_);
     frames_queued_.push(output_frame);
+    submitted_any_ = true;
   }
+}
+
+AudioDriver::PlaybackStats SDLAudioDriver::TakePlaybackStats() {
+  std::unique_lock<std::mutex> guard(frames_mutex_);
+  PlaybackStats stats;
+  stats.played = stats_played_;
+  stats.silent = stats_silent_;
+  stats.lowest_queued =
+      stats_lowest_queued_ == UINT32_MAX ? 0 : stats_lowest_queued_;
+  stats_played_ = 0;
+  stats_silent_ = 0;
+  stats_lowest_queued_ = UINT32_MAX;
+  return stats;
 }
 
 void SDLAudioDriver::Pause() { SDL_PauseAudioDevice(sdl_device_id_, 1); }
@@ -229,7 +244,15 @@ void SDLAudioDriver::RenderFrame(Uint8* stream, int len) {
   assert_true(len == sizeof(float) * channel_samples_ * sdl_device_channels_);
 
   std::unique_lock<std::mutex> guard(frames_mutex_);
+  if (submitted_any_) {
+    ++stats_played_;
+    stats_lowest_queued_ = std::min(
+        stats_lowest_queued_, static_cast<uint32_t>(frames_queued_.size()));
+  }
   if (frames_queued_.empty()) {
+    if (submitted_any_) {
+      ++stats_silent_;
+    }
     std::memset(stream, 0, len);
   } else {
     auto buffer = frames_queued_.front();
