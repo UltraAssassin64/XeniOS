@@ -366,6 +366,9 @@ constexpr BuiltInTitleSetting kBuiltInTitleSettings[] = {
     {0x5343080B, "a64_loop_header_fpcr", "false"},
     {0x5343080B, "a64_mmio_call_in_tail", "false"},
     {0x5343080B, "a64_stack_skip_mmio_check", "false"},
+    // GTA IV: its audio mixing thread runs out of CPU time once the iPhone
+    // throttles (silent gaps); fewer register stores in its code help.
+    {0x545407F2, "context_drop_stores_across_memory_access", "true"},
 };
 
 void ApplyBuiltInTitleSettings(uint32_t title_id) {

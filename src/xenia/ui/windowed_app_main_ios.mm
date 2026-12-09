@@ -5005,6 +5005,15 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "geometry goes wrong; applies to code compiled after the change, so "
                  "restart the game.",
                  true);
+  AddBoolSetting(performance.items, "context_drop_stores_across_memory_access",
+                 "Fewer Register Saves in Game Code",
+                 "Lets the recompiler skip saving a register that is saved again "
+                 "shortly after, even when the game reads or writes memory in "
+                 "between, as upstream Xenia does. Cuts CPU time in busy game "
+                 "threads such as audio mixing. On for GTA IV by default. Turn off "
+                 "if a game crashes or behaves wrongly; restart the game after "
+                 "changing it.",
+                 false);
   AddBoolSetting(performance.items, "metal_render_pass_area_from_scissor", "Limit Render Pass Area",
                  "Each draw and render target copy pass only loads and stores the part of "
                  "the render target it touches, instead of the whole 1280x2048 surface, "

@@ -5036,3 +5036,17 @@ with `grep -a` rather than reading them whole. Log line prefixes: `i>` info,
 - Physical-range counter (9818): 290 of 262144 access sites (table full), 35 of 12414 functions ever touched >= 0xE0000000, all in a few functions (829D7068, 8298EBAC, 829CFED0, 8216C968...). The remap can't be removed statically (no 16K-aligned host view at +0x1000); needs a per-site speculative scheme (e.g. fault/patch) if pursued.
 - 9818 GPU Commands busy-time leaders: Metal driver (redacted) ~30% of busy, WriteRegisterRangeFromRing 7% (now one ring Read + in-place swap), memset 6% (was a 4 KB clear of the packed float constants per stage per dirty draw; only float_count*16 bytes are uploaded, so the clear was dropped), memmove 5%.
 - GPU Commands caller profile (hotspot report, developer mode): the 10 ms sampler now walks the frame-pointer chain; new lines "Host thread time inside each of our functions (with what they call)" (inclusive, per report and since launch) and "Host thread time in system code ... by our nearest caller" (Metal driver/libc/wait leaf < first app frame). Use these to find which of our calls drive the ~30% Metal-driver time.
+
+### 2026-12-09: GTA IV audio thread register stores (PR 34)
+Long run 2026-12-08 22-07-26 (build 9821): after the throttle the game's audio
+mixer F8000CD0 never waits (75% of an E core at 1.7-1.8 GHz) and 5-15% of audio
+frames are silence, so priority can't help; it needs less CPU work. The GPU
+items considered (texture load upload blit, 1280x736 rt transfer) were dropped:
+their pass "total" times are spans overlapping other GPU work.
+New cvar context_drop_stores_across_memory_access (default off, on for GTA IV
+545407F2 through kBuiltInTitleSettings): ContextPromotionPass's dead store
+removal no longer keeps integer/float register stores in front of every guest
+memory access (upstream Xenia never kept them; XeniOS added it for guest
+exception handlers reading registers after a fault, which nothing here uses:
+MMIO and write-watch faults work on host registers). Settings > Performance >
+"Fewer Register Saves in Game Code".
