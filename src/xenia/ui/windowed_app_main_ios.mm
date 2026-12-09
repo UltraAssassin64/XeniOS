@@ -4749,7 +4749,7 @@ bool IsDeveloperOnlySetting(const std::string& key) {
       "metal_async_compile_wait_started_only", "metal_async_depth_only_pipelines",
       "metal_compile_threads_low_priority",
       "metal_log_shader_hashes", "metal_msl_pipeline_archive",
-      "metal_resolve_keep_command_buffer", "metal_resolve_single_encoder",
+      "metal_resolve_single_encoder",
       "metal_shader_compiler", "metal_shader_fast_math", "metal_share_argument_encoders",
       "metal_spirv2air_declaration_attributes", "metal_spirv2air_options",
       "metal_spirv2air_probe", "metal_spirv2air_self_test", "metal_texture_load_batching",
@@ -4932,6 +4932,23 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "into the GPU first, since the clear replaces them. Turn off if "
                  "parts of the screen flicker or show garbage after a clear. Applies "
                  "at once.",
+                 true);
+  AddBoolSetting(performance.items, "metal_resolve_keep_command_buffer",
+                 "Keep GPU Batch Open After Copies",
+                 "Keeps the GPU's batch of work open after each copy out of "
+                 "render targets (GTA IV makes about 33 a frame) instead of "
+                 "sending it off, loading textures made from those copies "
+                 "between passes. Fewer batches, but the draw pass restarts at "
+                 "each such texture. Per game: Spider-Man: Edge of Time runs "
+                 "better with it; Assassin's Creed Revelations' menus flicker. "
+                 "Applies at once.",
+                 false);
+  AddBoolSetting(performance.items, "metal_texture_load_group_shared",
+                 "Share Texture Load Passes",
+                 "Textures a draw needs loaded right after a copy, or between "
+                 "render passes, share one GPU compute pass and one copy pass "
+                 "instead of two passes each. Turn off if textures show "
+                 "garbage or old contents. Applies at once.",
                  true);
   AddBoolSetting(performance.items, "metal_transfer_in_draw_pass", "Copy Buffers in the Draw Pass",
                  "When the game reuses video memory as another buffer, the copy "

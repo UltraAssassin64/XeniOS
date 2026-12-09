@@ -715,6 +715,8 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   };
   mutable std::array<uint64_t, size_t(DrawPassRefusal::kCount)>
       draw_pass_refusals_ = {};
+  // Integer color format refusals by destination ColorRenderTargetFormat.
+  mutable std::array<uint64_t, 16> draw_pass_uint_format_refusals_ = {};
   // Counted for TakeDrawPassRefusals, and logged in frame detail.
   void CountDrawPassRefusal(DrawPassRefusal refusal) const;
   static const char* GetDrawPassRefusalName(DrawPassRefusal refusal);

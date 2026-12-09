@@ -5567,6 +5567,8 @@ bool MetalRenderTargetCache::CanDrawTransfersInDrawPass(
       MTL::PixelFormat transfer_format = GetColorOwnershipTransferPixelFormat(
           dest_key.GetColorFormat(), &dest_is_uint);
       if (dest_is_uint) {
+        ++draw_pass_uint_format_refusals_[size_t(dest_key.GetColorFormat()) &
+                                          15];
         CountDrawPassRefusal(DrawPassRefusal::kColorUintFormat);
         return false;
       }
@@ -5766,6 +5768,21 @@ std::string MetalRenderTargetCache::TakeDrawPassRefusals() {
     result += fmt::format("{} {}", GetDrawPassRefusalName(DrawPassRefusal(i)),
                           draw_pass_refusals_[i]);
     draw_pass_refusals_[i] = 0;
+  }
+  std::string uint_formats;
+  for (size_t i = 0; i < draw_pass_uint_format_refusals_.size(); ++i) {
+    if (!draw_pass_uint_format_refusals_[i]) {
+      continue;
+    }
+    uint_formats += fmt::format(
+        "{}{} {}", uint_formats.empty() ? "" : ", ",
+        xenos::GetColorRenderTargetFormatName(
+            xenos::ColorRenderTargetFormat(i)),
+        draw_pass_uint_format_refusals_[i]);
+    draw_pass_uint_format_refusals_[i] = 0;
+  }
+  if (!uint_formats.empty()) {
+    result += " (integer color formats: " + uint_formats + ")";
   }
   return result.empty() ? std::string("none") : result;
 }

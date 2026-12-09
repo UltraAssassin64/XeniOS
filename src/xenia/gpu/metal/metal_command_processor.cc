@@ -106,6 +106,8 @@ DECLARE_bool(clear_quad_skip_transfers);
 DECLARE_bool(clear_quad_constant_fills);
 DECLARE_bool(clear_quad_dontcare_loads);
 DECLARE_bool(metal_transfer_in_draw_pass);
+DECLARE_bool(metal_texture_load_batching);
+DECLARE_bool(metal_texture_load_group_shared);
 DECLARE_bool(metal_transfer_blit_msaa);
 DECLARE_bool(strip_merge_log);
 DECLARE_bool(metal_spirv2air_self_test);
@@ -3757,6 +3759,22 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             render_target_cache_->TakeBlitTransferCount(),
             cvars::metal_transfer_blit_msaa ? "on" : "off",
             render_target_cache_->TakeBlitTransferRefusals());
+      }
+      {
+        const uint64_t texture_loads = take(metal_perf_counters.texture_loads);
+        const uint64_t texture_loads_grouped =
+            take(metal_perf_counters.texture_loads_grouped);
+        const uint64_t texture_load_passes =
+            take(metal_perf_counters.texture_load_passes);
+        XELOGI(
+            "Metal texture loads over {} frames: {} loads, {} of them sharing "
+            "passes with others, in {} compute passes "
+            "(metal_texture_load_batching {}, metal_texture_load_group_shared "
+            "{})",
+            draw_stats_.frames, texture_loads, texture_loads_grouped,
+            texture_load_passes,
+            cvars::metal_texture_load_batching ? "on" : "off",
+            cvars::metal_texture_load_group_shared ? "on" : "off");
       }
       if (cvars::occlusion_query_enable) {
         XELOGI(

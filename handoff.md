@@ -5050,3 +5050,17 @@ memory access (upstream Xenia never kept them; XeniOS added it for guest
 exception handlers reading registers after a fault, which nothing here uses:
 MMIO and write-watch faults work on host registers). Settings > Performance >
 "Fewer Register Saves in Game Code".
+
+### 2026-12-09: GPU pass reductions (PR 34)
+- Settings > Performance "Keep GPU Batch Open After Copies" now shows
+  metal_resolve_keep_command_buffer (off; per-game).
+- metal_texture_load_group_shared (on, "Share Texture Load Passes"): load
+  groups also cover the upload batch and the current command buffer (group
+  doesn't own the CB there: EndTextureLoadGroup ends its passes without
+  committing). New log line "Metal texture loads over N frames" (loads,
+  grouped, compute passes).
+- Integer-format transfers kept out of the draw pass now log their
+  destination formats; folding them in needs a bit-cast float output
+  variant of the transfer shaders (16_16/16_16_16_16/32 formats are
+  copied through uint views). Host depth store folding needs it as a
+  render-pass shader. Both pending the log of which formats GTA hits.

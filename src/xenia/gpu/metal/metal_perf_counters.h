@@ -73,6 +73,12 @@ struct MetalPerfCounters {
   std::atomic<uint64_t> zpd_queries_corrected{0};
   std::atomic<uint64_t> zpd_queries_guessed{0};
   std::atomic<uint64_t> zpd_pass_restarts{0};
+  // GPU texture loads, and those sharing a compute and blit pass with others
+  // (metal_texture_load_batching, metal_texture_load_group_shared), and the
+  // compute passes the loads used.
+  std::atomic<uint64_t> texture_loads{0};
+  std::atomic<uint64_t> texture_loads_grouped{0};
+  std::atomic<uint64_t> texture_load_passes{0};
   // Guest memory copied into the GPU's shared memory buffer.
   std::atomic<uint64_t> upload_bytes{0};
   // metal_frame_detail_log: frames left to log in detail (counted down at
