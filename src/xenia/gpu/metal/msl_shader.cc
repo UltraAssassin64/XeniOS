@@ -285,6 +285,29 @@ spv::ExecutionModel GetSpirvExecutionModel(const uint32_t* words,
   return spv::ExecutionModelMax;
 }
 
+// The color attachments a fragment shader reads through framebuffer fetch:
+// the InputAttachmentIndex decorations in the module (the translator's
+// fixed16_fetch_blend_targets, input attachment index = target index). Part
+// of the module, so the cache keys already cover it.
+uint32_t GetSpirvFramebufferFetchMask(const uint32_t* words,
+                                      size_t word_count) {
+  uint32_t mask = 0;
+  for (size_t i = 5; i < word_count;) {
+    const uint32_t word_count_op = words[i] >> 16;
+    if (!word_count_op) {
+      break;
+    }
+    if ((words[i] & 0xFFFF) == uint32_t(spv::OpDecorate) &&
+        word_count_op >= 4 && i + 3 < word_count &&
+        words[i + 2] == uint32_t(spv::DecorationInputAttachmentIndex) &&
+        words[i + 3] < 8) {
+      mask |= UINT32_C(1) << words[i + 3];
+    }
+    i += word_count_op;
+  }
+  return mask;
+}
+
 // Compiles a shader's SPIR-V with spirv2air (GetSpirv2airOptions with the
 // metal_spirv2air_options bits in variant) and loads
 // the library and its function "main", recording in the spirv2air totals
@@ -319,8 +342,12 @@ bool CompileSpirv2air(MTL::Device* device, bool is_ios, uint32_t variant,
     }
   }
   if (!cached) {
-    result = spirv2air::translate(words, word_count,
-                                  GetSpirv2airOptions(is_ios, variant));
+    spirv2air::Options options = GetSpirv2airOptions(is_ios, variant);
+    if (!is_vertex) {
+      options.graphics.framebufferFetchMask =
+          GetSpirvFramebufferFetchMask(words, word_count);
+    }
+    result = spirv2air::translate(words, word_count, options);
   }
   const double translate_ms =
       to_ms(std::chrono::steady_clock::now() - translate_begin);
@@ -1737,6 +1764,9 @@ bool MslShader::MslTranslation::CompileToMsl(MTL::Device* device, bool is_ios) {
   // Keep native component counts for fragment outputs to preserve shader-
   // defined alpha semantics and avoid over-constraining RT writes.
   opts.pad_fragment_output_components = false;
+  // Input attachments (fixed16_fetch_blend_targets) are framebuffer fetch
+  // inputs, [[color(input attachment index)]].
+  opts.use_framebuffer_fetch_subpasses = true;
   const uint64_t msl_source_cache_key = GetMslSourceCacheKey(
       *this, is_ios, msl_major, msl_minor, ios_supports_base_vertex_instance,
       emulate_cube_array, ios_use_simdgroup_functions, uses_argument_buffers_,

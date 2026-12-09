@@ -110,6 +110,15 @@ DECLARE_bool(metal_transfer_blit_msaa);
 DECLARE_bool(strip_merge_log);
 DECLARE_bool(metal_spirv2air_self_test);
 DEFINE_bool(
+    metal_fixed16_shader_blend, true,
+    "Blend 16-bit fixed-point render targets (16_16, 16_16_16_16, held as "
+    "-1...1 for the console's -32...32) in the pixel shader through "
+    "framebuffer fetch, as the console does, where the host blender would "
+    "be off by 32 times: blend factors reading the destination, or a "
+    "destination factor reading the source (Splinter Cell: Conviction's "
+    "lights). Apple GPUs only.",
+    "Metal");
+DEFINE_bool(
     metal_gpu_ordered_fences, true,
     "With shared memory aliasing guest RAM: publish the game's shader-done "
     "fences only once the GPU has finished the work before them, so the game "
@@ -699,6 +708,68 @@ bool GetFixed16SourceFactorPremult(reg::RB_BLENDCONTROL blendcontrol,
          a_factor_out != xenos::BlendFactor::kOne;
 }
 
+// Whether host blending of a 16_16 / 16_16_16_16 target (held as the guest's
+// value / 32) gives the guest's result, with what render target 0's shader
+// pre-multiplies (the MIN/MAX pre-multiply and
+// GetFixed16SourceFactorPremult, chosen as
+// GetCurrentSpirvPixelShaderModification chooses them). Where it doesn't,
+// the shader blends the target (fixed16_fetch_blend_targets).
+bool IsFixed16BlendExactOnHost(reg::RB_BLENDCONTROL blendcontrol, bool rt0) {
+  if ((blendcontrol.value & 0x1FFF1FFF) == 0x00010001) {
+    return true;
+  }
+  using xenos::BlendFactor;
+  using xenos::BlendOp;
+  // Factors reading neither color: both terms are scaled by 1/32.
+  auto plain = [](BlendFactor factor) {
+    return factor == BlendFactor::kZero || factor == BlendFactor::kOne ||
+           factor == BlendFactor::kConstantColor ||
+           factor == BlendFactor::kOneMinusConstantColor ||
+           factor == BlendFactor::kConstantAlpha ||
+           factor == BlendFactor::kOneMinusConstantAlpha;
+  };
+  auto linear = [](BlendOp op) {
+    return op == BlendOp::kAdd || op == BlendOp::kSubtract ||
+           op == BlendOp::kRevSubtract;
+  };
+  // Without a pre-multiply: MIN/MAX ignore the host factors.
+  auto exact = [&](BlendOp op, BlendFactor src, BlendFactor dest) {
+    if (linear(op)) {
+      return plain(src) && plain(dest);
+    }
+    return src == BlendFactor::kOne && dest == BlendFactor::kOne;
+  };
+  BlendOp color_op = blendcontrol.color_comb_fcn;
+  BlendOp alpha_op = blendcontrol.alpha_comb_fcn;
+  BlendFactor color_src = blendcontrol.color_srcblend;
+  BlendFactor color_dest = blendcontrol.color_destblend;
+  BlendFactor alpha_src = blendcontrol.alpha_srcblend;
+  BlendFactor alpha_dest = blendcontrol.alpha_destblend;
+  if (rt0) {
+    bool minmax_rgb =
+        (color_op == BlendOp::kMin || color_op == BlendOp::kMax) &&
+        color_src == BlendFactor::kSrcAlpha && color_dest == BlendFactor::kOne;
+    bool minmax_a = (alpha_op == BlendOp::kMin || alpha_op == BlendOp::kMax) &&
+                    alpha_src == BlendFactor::kSrcAlpha &&
+                    alpha_dest == BlendFactor::kOne;
+    if (minmax_rgb || minmax_a) {
+      return (minmax_rgb || exact(color_op, color_src, color_dest)) &&
+             (minmax_a || exact(alpha_op, alpha_src, alpha_dest));
+    }
+    BlendFactor rgb_premult, a_premult;
+    if (GetFixed16SourceFactorPremult(blendcontrol, rgb_premult, a_premult)) {
+      auto premultiplied = [&](BlendFactor src, BlendFactor dest,
+                               BlendFactor premult) {
+        return plain(dest) && (plain(src) || src == premult);
+      };
+      return premultiplied(color_src, color_dest, rgb_premult) &&
+             premultiplied(alpha_src, alpha_dest, a_premult);
+    }
+  }
+  return exact(color_op, color_src, color_dest) &&
+         exact(alpha_op, alpha_src, alpha_dest);
+}
+
 // The host source factors of render target 0 for GetFixed16SourceFactorPremult
 // (16_16 and 16_16_16_16 targets are RG16Snorm and RGBA16Snorm).
 void ApplyFixed16SourceFactorPremult(MTL::PixelFormat format,
@@ -1049,6 +1120,10 @@ MetalCommandProcessor::~MetalCommandProcessor() {
     current_render_encoder_->release();
     current_render_encoder_ = nullptr;
     metal_gpu_pass_record_ = nullptr;
+  }
+  if (current_render_pass_descriptor_) {
+    current_render_pass_descriptor_->release();
+    current_render_pass_descriptor_ = nullptr;
   }
   if (current_command_buffer_) {
     current_command_buffer_->release();
@@ -1479,6 +1554,14 @@ MTL::RenderPipelineState* MetalCommandProcessor::CreateMslPipelineState(
     uint32_t rt_write_mask = (request.normalized_color_mask >> (i * 4)) & 0xF;
     color_attachment->setWriteMask(ToMetalColorWriteMask(rt_write_mask));
     if (!rt_write_mask) {
+      color_attachment->setBlendingEnabled(false);
+      continue;
+    }
+    // Blended by the pixel shader through framebuffer fetch.
+    if (request.fragment_function &&
+        (SpirvShaderTranslator::Modification(request.pixel_modification)
+             .pixel.fixed16_fetch_blend_targets &
+         (UINT32_C(1) << i))) {
       color_attachment->setBlendingEnabled(false);
       continue;
     }
@@ -2402,6 +2485,11 @@ bool MetalCommandProcessor::InitializeShaderTranslation() {
     // RTE rounding not guaranteed by Metal.
     spirv_features.rounding_mode_rte_float32 = false;
 
+    // Framebuffer fetch, for blending 16-bit fixed-point targets in the
+    // shader, is on every Apple GPU.
+    fixed16_shader_blend_supported_ =
+        device_->supportsFamily(MTL::GPUFamilyApple1);
+
     spirv_shader_translator_ = std::make_unique<SpirvShaderTranslator>(
         spirv_features,
         render_target_cache_->msaa_2x_supported(),  // native_2x_msaa_with_att
@@ -2622,6 +2710,10 @@ void MetalCommandProcessor::ShutdownContext() {
     current_render_encoder_->release();
     current_render_encoder_ = nullptr;
     metal_gpu_pass_record_ = nullptr;
+  }
+  if (current_render_pass_descriptor_) {
+    current_render_pass_descriptor_->release();
+    current_render_pass_descriptor_ = nullptr;
   }
   if (current_command_buffer_) {
     current_command_buffer_->release();
@@ -8975,7 +9067,10 @@ void MetalCommandProcessor::EndRenderEncoder() {
   metal_gpu_pass_record_ = nullptr;
   current_render_area_width_ = 0;
   current_render_area_height_ = 0;
-  current_render_pass_descriptor_ = nullptr;
+  if (current_render_pass_descriptor_) {
+    current_render_pass_descriptor_->release();
+    current_render_pass_descriptor_ = nullptr;
+  }
   ResetMslRenderEncoderStateCache();
 }
 
@@ -9305,6 +9400,15 @@ void MetalCommandProcessor::BeginCommandBuffer() {
     current_render_encoder_->setLabel(
         NS::String::string("XeniaRenderEncoder", NS::UTF8StringEncoding));
     ff_blend_factor_valid_ = false;
+    // Held while the encoder is open: the render target cache releases its
+    // descriptor when the targets change and makes a new one, which could
+    // otherwise get the freed one's address and pass as the open pass's
+    // (Spider-Man: Edge of Time drew a shadow map's clear and its transfers
+    // into the top-left of the HDR scene that way).
+    pass_descriptor->retain();
+    if (current_render_pass_descriptor_) {
+      current_render_pass_descriptor_->release();
+    }
     current_render_pass_descriptor_ = pass_descriptor;
     UseRenderEncoderAttachmentHeaps(pass_descriptor);
     if (metal_perf_counters.frame_detail_frames.load(
@@ -12759,6 +12863,14 @@ MetalCommandProcessor::GetOrCreateMslTessPipelineState(
       color_attachment->setBlendingEnabled(false);
       continue;
     }
+    // Blended by the pixel shader through framebuffer fetch.
+    if (pixel_translation &&
+        (SpirvShaderTranslator::Modification(pixel_translation->modification())
+             .pixel.fixed16_fetch_blend_targets &
+         (UINT32_C(1) << i))) {
+      color_attachment->setBlendingEnabled(false);
+      continue;
+    }
     auto blendcontrol = regs.Get<reg::RB_BLENDCONTROL>(
         reg::RB_BLENDCONTROL::rt_register_indices[i]);
     MTL::BlendFactor src_rgb =
@@ -12935,6 +13047,44 @@ MetalCommandProcessor::GetCurrentSpirvPixelShaderModification(
             rgb_premult, a_premult)) {
       modification.pixel.rt0_blend_rgb_factor_for_premult = rgb_premult;
       modification.pixel.rt0_blend_a_factor_for_premult = a_premult;
+    }
+  }
+  // 16_16 / 16_16_16_16 targets whose host blending is off by 32 times are
+  // blended in the shader through framebuffer fetch.
+  modification.pixel.fixed16_fetch_blend_targets = 0;
+  if (cvars::metal_fixed16_shader_blend && fixed16_shader_blend_supported_ &&
+      render_target_cache_ &&
+      render_target_cache_->GetPath() ==
+          RenderTargetCache::Path::kHostRenderTargets) {
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      if (!shader.writes_color_target(i) ||
+          !((normalized_color_mask >> (i * 4)) & 0xF)) {
+        continue;
+      }
+      xenos::ColorRenderTargetFormat format =
+          regs.Get<reg::RB_COLOR_INFO>(
+                  reg::RB_COLOR_INFO::rt_register_indices[i])
+              .color_format;
+      if (!((format == xenos::ColorRenderTargetFormat::k_16_16 &&
+             !render_target_cache_->IsFixedRG16TruncatedToMinus1To1()) ||
+            (format == xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
+             !render_target_cache_->IsFixedRGBA16TruncatedToMinus1To1()))) {
+        continue;
+      }
+      if (!IsFixed16BlendExactOnHost(
+              regs.Get<reg::RB_BLENDCONTROL>(
+                  reg::RB_BLENDCONTROL::rt_register_indices[i]),
+              i == 0)) {
+        modification.pixel.fixed16_fetch_blend_targets |= UINT32_C(1) << i;
+      }
+    }
+    if (modification.pixel.fixed16_fetch_blend_targets & 1) {
+      rt0_minmax_premult_rgb_expected = false;
+      rt0_minmax_premult_a_expected = false;
+      modification.pixel.rt0_blend_rgb_factor_for_premult =
+          xenos::BlendFactor::kOne;
+      modification.pixel.rt0_blend_a_factor_for_premult =
+          xenos::BlendFactor::kOne;
     }
   }
   if (rt0_minmax_premult_rgb_expected || rt0_minmax_premult_a_expected) {
@@ -13386,10 +13536,12 @@ void MetalCommandProcessor::UpdateSpirvSystemConstantValues(
                                          << swizzle_shift;
 
       // Integer textures (num_format): the width of their components in
-      // bytes, for the shader's integer scale, in the bits 24:27 (even) or
-      // 28:31 (odd) the swizzles leave free. Only formats with 8 or 16 bits in
-      // every component, and not with a constant 1 in the swizzle, which must
-      // stay 1.
+      // bytes, for the shader's integer scale, in the bits 24:25 (even) or
+      // 28:29 (odd) the swizzles leave free, and whether the fetch constant's
+      // mag and min filters are point in the bits 26 and 27 (even) or 30 and
+      // 31 (odd), for rounding. Only formats with 8 or 16 bits in every
+      // component. The shader leaves components that the swizzle makes a
+      // constant 0 or 1 unscaled.
       xenos::xe_gpu_texture_fetch_t texture_fetch = regs.GetTextureFetch(i);
       if (texture_fetch.num_format) {
         uint32_t texture_integer_bytes = 0;
@@ -13411,11 +13563,12 @@ void MetalCommandProcessor::UpdateSpirvSystemConstantValues(
           default:
             break;
         }
-        for (uint32_t swizzle_component = 0; swizzle_component < 4;
-             ++swizzle_component) {
-          if (((texture_fetch.swizzle >> (3 * swizzle_component)) & 7) ==
-              xenos::XE_GPU_TEXTURE_SWIZZLE_1) {
-            texture_integer_bytes = 0;
+        if (texture_integer_bytes) {
+          if (texture_fetch.mag_filter == xenos::TextureFilter::kPoint) {
+            texture_integer_bytes |= UINT32_C(1) << 2;
+          }
+          if (texture_fetch.min_filter == xenos::TextureFilter::kPoint) {
+            texture_integer_bytes |= UINT32_C(1) << 3;
           }
         }
         consts.texture_swizzles[i >> 1] |= texture_integer_bytes
@@ -13467,6 +13620,36 @@ void MetalCommandProcessor::UpdateSpirvSystemConstantValues(
         UINT32_C(0x3F800000) + (color_exp_bias << 23);
     consts.color_exp_bias[i] = color_exp_bias_scale;
   }
+
+  // Blending of the 16_16 / 16_16_16_16 targets the pixel shader may blend
+  // (fixed16_fetch_blend_targets), with bit 15 set for a two-component one,
+  // and the blend constant.
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    uint32_t blend_factors_ops = 0x00010001;
+    if (render_target_cache_ &&
+        render_target_cache_->GetPath() ==
+            RenderTargetCache::Path::kHostRenderTargets) {
+      xenos::ColorRenderTargetFormat format = color_infos[i].color_format;
+      bool fixed16_rg =
+          format == xenos::ColorRenderTargetFormat::k_16_16 &&
+          !render_target_cache_->IsFixedRG16TruncatedToMinus1To1();
+      if (fixed16_rg ||
+          (format == xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
+           !render_target_cache_->IsFixedRGBA16TruncatedToMinus1To1())) {
+        blend_factors_ops =
+            (regs.Get<reg::RB_BLENDCONTROL>(
+                     reg::RB_BLENDCONTROL::rt_register_indices[i])
+                 .value &
+             0x1FFF1FFF) |
+            (fixed16_rg ? (UINT32_C(1) << 15) : 0);
+      }
+    }
+    consts.edram_rt_blend_factors_ops[i] = blend_factors_ops;
+  }
+  consts.edram_blend_constant[0] = regs.Get<float>(XE_GPU_REG_RB_BLEND_RED);
+  consts.edram_blend_constant[1] = regs.Get<float>(XE_GPU_REG_RB_BLEND_GREEN);
+  consts.edram_blend_constant[2] = regs.Get<float>(XE_GPU_REG_RB_BLEND_BLUE);
+  consts.edram_blend_constant[3] = regs.Get<float>(XE_GPU_REG_RB_BLEND_ALPHA);
 
   // Clip plane constants (separate buffer for the SPIR-V translator).
   // The SPIR-V translator reads clip planes from a dedicated uniform buffer

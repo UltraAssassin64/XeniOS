@@ -43,7 +43,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // TODO(Triang3l): Change to 0xYYYYMMDD once it's out of the rapid
     // prototyping stage (easier to do small granular updates with an
     // incremental counter).
-    static constexpr uint32_t kVersion = 10;
+    static constexpr uint32_t kVersion = 11;
 
     enum class DepthStencilMode : uint32_t {
       kNoModifiers,
@@ -90,16 +90,25 @@ class SpirvShaderTranslator : public ShaderTranslator {
       // must not be set for other primitive types - enables the point sprite
       // coordinates input, and also effects the flag bits in PsParamGen.
       uint32_t param_gen_point : 1;
-      // For host render targets - depth / stencil output mode.
-      DepthStencilMode depth_stencil_mode : 3;
+      // For host render targets - depth / stencil output mode (only
+      // kNoModifiers and kEarlyHint exist, so one bit).
+      DepthStencilMode depth_stencil_mode : 1;
       // For host render targets with MIN/MAX blend op - the source blend factor
       // to pre-multiply the shader output by (since Vulkan/D3D12 MIN/MAX
       // ignores blend factors, but Xbox 360 applies them). kOne means no
       // pre-multiply. Only RT0 is supported for now. The Metal backend also
       // uses it for a source factor of a 16_16 / 16_16_16_16 target the host
       // divides by 32 (kSysFlag_Color0Fixed16Scaled), with a host factor of 1.
-      xenos::BlendFactor rt0_blend_rgb_factor_for_premult : 5;
-      xenos::BlendFactor rt0_blend_a_factor_for_premult : 5;
+      // Only factors up to kOneMinusSrcAlpha (7) are ever set here.
+      xenos::BlendFactor rt0_blend_rgb_factor_for_premult : 4;
+      xenos::BlendFactor rt0_blend_a_factor_for_premult : 4;
+      // For host render targets - the 16_16 / 16_16_16_16 targets (held as
+      // -1...1, the guest's value / 32) the shader blends itself, reading the
+      // destination through framebuffer fetch (an input attachment with the
+      // target's index), with edram_rt_blend_factors_ops and
+      // edram_blend_constant, as the console does in -32...32. The host
+      // pipeline doesn't blend these targets.
+      uint32_t fixed16_fetch_blend_targets : xenos::kMaxColorRenderTargets;
       // For host render targets - which color render targets are actually
       // bound.
       uint32_t color_targets_used : xenos::kMaxColorRenderTargets;
@@ -810,6 +819,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // If source_color_clamped, dest_color, constant_color_clamped are
   // spv::NoResult, will blend the alpha. Otherwise, will blend the color.
   // The result will be unclamped (color packing is supposed to clamp it).
+  // Blends a host render target's output (fixed16_fetch_blend_targets) with
+  // the destination read through framebuffer fetch, in the guest's -32...32.
+  spv::Id BlendFixed16WithFramebufferFetch(uint32_t color_target_index,
+                                           spv::Id color);
   spv::Id FSI_BlendColorOrAlphaWithUnclampedResult(
       spv::Id is_fixed_point, spv::Id clamp_min_value, spv::Id clamp_max_value,
       spv::Id source_color_clamped, spv::Id source_alpha_clamped,
@@ -1041,6 +1054,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // These are write-only and populated at the end of the shader from
   // output_or_var_fragment_data_.
   std::array<spv::Id, xenos::kMaxColorRenderTargets> output_fragment_data_;
+  // Input attachments of the fixed16_fetch_blend_targets.
+  std::array<spv::Id, xenos::kMaxColorRenderTargets> input_fragment_data_;
 
   // Guest oDepth, a variable in the main function (only created if the shader
   // writes depth). With fragment shader interlock, written to the EDRAM;

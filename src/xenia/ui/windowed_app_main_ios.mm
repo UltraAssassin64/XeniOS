@@ -5025,6 +5025,12 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "anti-aliasing: without it, characters show dark or unlit triangles and "
                  "shadows show the edges of their box. Applies at once.",
                  true);
+  AddBoolSetting(accuracy.items, "metal_fixed16_shader_blend", "Console HDR Light Blending",
+                 "Blends the 16-bit lighting buffers in the shader as the Xbox 360 does, "
+                 "where the iPhone's blender would make lights 32 times too weak (dark "
+                 "scenes, missing lights and objects in Splinter Cell: Conviction). "
+                 "Applies at once.",
+                 true);
   AddBoolSetting(accuracy.items, "metal_gpu_ordered_fences", "Wait for the GPU at Game Fences",
                  "Tells the game the GPU has finished its work only once it really has, "
                  "so the game doesn't overwrite geometry or textures the GPU is still "

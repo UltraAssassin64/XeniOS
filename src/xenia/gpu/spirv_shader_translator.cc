@@ -290,6 +290,8 @@ void SpirvShaderTranslator::Reset() {
   output_fragment_depth_ = spv::NoResult;
   std::fill(output_fragment_data_.begin(), output_fragment_data_.end(),
             spv::NoResult);
+  std::fill(input_fragment_data_.begin(), input_fragment_data_.end(),
+            spv::NoResult);
 
   main_switch_op_.reset();
   main_switch_next_pc_phi_operands_.clear();
@@ -3094,6 +3096,47 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
         builder_->addDecoration(output_fragment_data_rt,
                                 spv::DecorationInvariant);
         main_interface_.push_back(output_fragment_data_rt);
+      }
+      // The destination of the targets blended in the shader
+      // (fixed16_fetch_blend_targets): framebuffer fetch, input attachment
+      // index = target index. Not in an argument buffer set, so the Metal
+      // Shading Language path keeps it a [[color(n)]] input.
+      std::fill(input_fragment_data_.begin(), input_fragment_data_.end(),
+                spv::NoResult);
+      uint32_t fetch_blend_targets =
+          current_shader().writes_color_targets() &
+          shader_modification.pixel.color_targets_used &
+          shader_modification.pixel.fixed16_fetch_blend_targets;
+      if (fetch_blend_targets) {
+        builder_->addCapability(spv::Capability::InputAttachment);
+        spv::Id type_subpass_data =
+            builder_->makeImageType(type_float_, spv::Dim::SubpassData, false,
+                                    false, false, 2, spv::ImageFormatUnknown);
+        static const char* const kFragmentDataInputNames[] = {
+            "xe_in_fragment_data_0",
+            "xe_in_fragment_data_1",
+            "xe_in_fragment_data_2",
+            "xe_in_fragment_data_3",
+        };
+        while (xe::bit_scan_forward(fetch_blend_targets, &color_target_index)) {
+          fetch_blend_targets &= ~(UINT32_C(1) << color_target_index);
+          spv::Id input_fragment_data_rt = builder_->createVariable(
+              spv::NoPrecision, spv::StorageClassUniformConstant,
+              type_subpass_data, kFragmentDataInputNames[color_target_index]);
+          builder_->addDecoration(input_fragment_data_rt,
+                                  spv::DecorationDescriptorSet,
+                                  int(kDescriptorSetSharedMemoryAndEdram));
+          builder_->addDecoration(input_fragment_data_rt,
+                                  spv::DecorationBinding,
+                                  int(8 + color_target_index));
+          builder_->addDecoration(input_fragment_data_rt,
+                                  spv::DecorationInputAttachmentIndex,
+                                  int(color_target_index));
+          if (features_.spirv_version >= spv::Spv_1_4) {
+            main_interface_.push_back(input_fragment_data_rt);
+          }
+          input_fragment_data_[color_target_index] = input_fragment_data_rt;
+        }
       }
     }
   }
