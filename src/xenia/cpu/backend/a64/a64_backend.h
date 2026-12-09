@@ -163,6 +163,9 @@ struct A64BackendContext {
   // The address of the yield handler pointer, not the handler: the scheduler
   // installs the handler after guest threads exist and drops it on shutdown.
   uint64_t preempt_yield_handler_address;
+  // iOS: the process-wide word raised once the title is being stopped (0
+  // elsewhere), so the stop poll loads it with one ldr off this context.
+  uint64_t title_stop_word_address;
   A64BackendStackpoint* stackpoints;
   // allocated by the first dynamic call resolve on this thread
   A64DynamicCallCacheEntry* dynamic_call_cache;

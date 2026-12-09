@@ -109,6 +109,12 @@ DECLARE_bool(metal_transfer_in_draw_pass);
 DECLARE_bool(metal_transfer_blit_msaa);
 DECLARE_bool(strip_merge_log);
 DECLARE_bool(metal_spirv2air_self_test);
+DEFINE_bool(metal_bulk_register_writes, true,
+            "Store runs of shader constants (float, fetch, bool, loop) from "
+            "the command stream in one loop and mark them changed once, "
+            "instead of one call per register. Same result, less CPU on the "
+            "GPU command thread.",
+            "Metal");
 DEFINE_bool(
     metal_gpu_ordered_fences, true,
     "With shared memory aliasing guest RAM: publish the game's shader-done "
@@ -8084,6 +8090,103 @@ void MetalCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
           (index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 6);
     }
   }
+}
+
+MetalCommandProcessor::ConstantBlock MetalCommandProcessor::GetConstantBlock(
+    uint32_t first, uint32_t count) {
+  if (!count) {
+    return ConstantBlock::kNone;
+  }
+  const uint32_t last = first + count - 1;
+  if (first >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+      last <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+    return ConstantBlock::kFloat;
+  }
+  if (first >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
+      last <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
+    return ConstantBlock::kFetch;
+  }
+  if (first >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
+      last <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
+    return ConstantBlock::kBoolLoop;
+  }
+  return ConstantBlock::kNone;
+}
+
+void MetalCommandProcessor::MarkConstantsWritten(ConstantBlock block,
+                                                 uint32_t first,
+                                                 uint32_t count) {
+  const uint32_t last = first + count - 1;
+  switch (block) {
+    case ConstantBlock::kFloat: {
+      const uint32_t first_constant =
+          (first - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
+      const uint32_t last_constant =
+          (last - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
+      for (uint32_t float_constant_index = first_constant;
+           float_constant_index <= last_constant; ++float_constant_index) {
+        const uint32_t stage_constant_index = float_constant_index & 0xFF;
+        const uint32_t map_index = stage_constant_index >> 6;
+        const uint64_t map_bit = uint64_t(1) << (stage_constant_index & 63);
+        if (float_constant_index >= 256) {
+          if (msl_current_float_constant_map_pixel_[map_index] & map_bit) {
+            msl_float_constants_dirty_pixel_ = true;
+          }
+        } else {
+          if (msl_current_float_constant_map_vertex_[map_index] & map_bit) {
+            msl_float_constants_dirty_vertex_ = true;
+          }
+        }
+      }
+    } break;
+    case ConstantBlock::kFetch: {
+      msl_fetch_constants_dirty_ = true;
+      if (texture_cache_) {
+        const uint32_t first_fetch =
+            (first - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 6;
+        const uint32_t last_fetch =
+            (last - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 6;
+        for (uint32_t fetch = first_fetch; fetch <= last_fetch; ++fetch) {
+          texture_cache_->TextureFetchConstantWritten(fetch);
+        }
+      }
+    } break;
+    case ConstantBlock::kBoolLoop:
+      msl_bool_loop_constants_dirty_ = true;
+      break;
+    case ConstantBlock::kNone:
+      break;
+  }
+}
+
+void MetalCommandProcessor::WriteRegistersFromMem(uint32_t start_index,
+                                                  uint32_t* base,
+                                                  uint32_t num_registers) {
+  const ConstantBlock block = GetConstantBlock(start_index, num_registers);
+  if (!cvars::metal_bulk_register_writes || block == ConstantBlock::kNone) {
+    CommandProcessor::WriteRegistersFromMem(start_index, base, num_registers);
+    return;
+  }
+  uint32_t* XE_RESTRICT values = register_file_->values + start_index;
+  for (uint32_t i = 0; i < num_registers; ++i) {
+    values[i] = xe::load_and_swap<uint32_t>(base + i);
+  }
+  MarkConstantsWritten(block, start_index, num_registers);
+}
+
+void MetalCommandProcessor::WriteRegisterRangeFromRing(xe::RingBuffer* ring,
+                                                       uint32_t base,
+                                                       uint32_t num_registers) {
+  const ConstantBlock block = GetConstantBlock(base, num_registers);
+  if (!cvars::metal_bulk_register_writes || block == ConstantBlock::kNone) {
+    CommandProcessor::WriteRegisterRangeFromRing(ring, base, num_registers);
+    return;
+  }
+  uint32_t* XE_RESTRICT values = register_file_->values + base;
+  for (uint32_t i = 0; i < num_registers; ++i) {
+    values[i] = ring->ReadAndSwap<uint32_t>();
+  }
+  MarkConstantsWritten(block, base, num_registers);
 }
 
 MTL::CommandBuffer* MetalCommandProcessor::EnsureCommandBuffer() {

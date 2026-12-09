@@ -34,6 +34,7 @@
 DECLARE_int64(a64_max_stackpoints);
 DECLARE_bool(a64_enable_host_guest_stack_synchronization);
 DECLARE_bool(a64_loop_header_fpcr);
+DECLARE_bool(a64_title_stop_poll_loops_only);
 
 DECLARE_bool(log_safepoint_pc);
 
@@ -419,7 +420,12 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
     }
 
 #if XE_PLATFORM_IOS && XE_ARCH_ARM64
-    EmitTitleStopPollIOS();
+    // Every endless path goes through a function entry or a back edge, so
+    // with a64_title_stop_poll_loops_only the other blocks skip the poll.
+    if (!cvars::a64_title_stop_poll_loops_only ||
+        block == builder->first_block() || back_preds_.count(block)) {
+      EmitTitleStopPollIOS();
+    }
 #endif  // XE_PLATFORM_IOS && XE_ARCH_ARM64
 
     // Process each instruction in the block.
@@ -641,7 +647,15 @@ void A64Emitter::EmitTitleStopPollIOS() {
     e.blr(e.x9);
     e.b(epilog_target);
   });
-  mov(x17, static_cast<uint64_t>(stop_word));
+  if (cvars::a64_title_stop_poll_loops_only) {
+    static_assert(offsetof(A64BackendContext, title_stop_word_address) % 8 ==
+                      0 &&
+                  offsetof(A64BackendContext, title_stop_word_address) < 32768);
+    ldr(x17,
+        BackendCtxPtr(offsetof(A64BackendContext, title_stop_word_address)));
+  } else {
+    mov(x17, static_cast<uint64_t>(stop_word));
+  }
   ldr(w17, ptr(x17));
   cbnz(w17, stop);
 }

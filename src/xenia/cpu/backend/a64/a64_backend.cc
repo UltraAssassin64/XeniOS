@@ -108,6 +108,14 @@ DEFINE_bool(a64_loop_header_fpcr, true,
             "unknown and reloading the FPCR at its first FP op.",
             "a64");
 
+DEFINE_bool(a64_title_stop_poll_loops_only, true,
+            "iOS: check whether the game is being stopped only where a guest "
+            "function starts and where a loop begins, instead of at every "
+            "block, and read the flag with one load off the thread's backend "
+            "context. Any code that runs forever passes one of them, so "
+            "stopping a game still works.",
+            "a64");
+
 DEFINE_bool(a64_stack_skip_mmio_check, true,
             "32-bit loads and stores off the guest stack pointer (r1, or r1 "
             "plus a constant) skip the MMIO address test: a stack is never in "
@@ -2581,6 +2589,11 @@ void A64Backend::InitializeBackendContext(void* ctx) {
       reinterpret_cast<uint64_t>(reserved_store_64_helper_);
   a64_ctx->preempt_yield_handler_address =
       reinterpret_cast<uint64_t>(&preempt_yield_handler);
+#if XE_PLATFORM_IOS && XE_ARCH_ARM64
+  a64_ctx->title_stop_word_address =
+      processor() ? uint64_t(processor()->title_stop_requested_address_ios())
+                  : 0;
+#endif  // XE_PLATFORM_IOS && XE_ARCH_ARM64
 
   a64_ctx->vexptefp_table_address =
       reinterpret_cast<uint64_t>(estimate_tables.pow2);

@@ -4955,6 +4955,20 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "down. Turn off if sound crackles or stutters. Applies at "
                  "once.",
                  true);
+  AddBoolSetting(performance.items, "a64_title_stop_poll_loops_only",
+                 "Fewer Stop Checks in Game Code",
+                 "Game code checks whether you stopped the game only at loops "
+                 "and function starts instead of at every branch, which saves "
+                 "CPU time. Turn off if stopping a game ever hangs. Applies "
+                 "to code translated after the next launch.",
+                 true);
+  AddBoolSetting(performance.items, "metal_bulk_register_writes",
+                 "Batch Shader Constant Updates",
+                 "Stores runs of shader constants from the game's GPU commands "
+                 "in one go instead of one register at a time. Same result, "
+                 "less CPU on the GPU command thread. Turn off only to "
+                 "compare.",
+                 true);
   AddBoolSetting(performance.items, "multi_wait_event_driven",
                  "Wake Waiting Threads at Once",
                  "When a game thread waits for one of several things, wakes it "
