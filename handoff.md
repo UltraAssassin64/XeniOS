@@ -4820,6 +4820,51 @@ waits ended by objects nobody marked are logged as "an unmarked <type>".
 - Planned, not built: theme following the system appearance; the
   360-style sign-in screen after boot (Always / Until first sign-in / Never).
 
+## Xbox 360 avatars: research status (owner's request, 2026-12-02 to 2026-12-10)
+
+Research only, no app code yet. Plan doc: https://claude.ai/artifact/1inMFWeku2kTVy67kmaqhP
+(sections "Decisions" onward). Full write-up and Python reference decoders:
+PHASE4_REPORT.md in the owner's `Documents\XeniOS-avatar-research` (copied from the
+research scratch folder; section 11 is the C++ porting spec). Never commit those files
+here: the exports and extracted packages are Microsoft content.
+
+- Decisions (M): skip the .glb-import route; decode real console assets. Source = the
+  official 17559 system update the user downloads from Xbox Support ("Copy to a USB flash
+  drive"); the app finds `$SystemUpdate` in the picked zip or folder. We ship no Microsoft
+  files. Our own loader/renderer/sign-in; never run the console's dashboard code.
+  Sign-in screen setting: Always / Until first sign-in (default) / Never.
+- HOLD (M, 2026-12-10): don't start the C++ port until M dumps avatarcore.xex and
+  avatarsyscore.xex from the console (internal HDD `Content\0000000000000000` via Aurora
+  FTP). They are not in the system update, the old Aurora USB backup or the NAND dumps.
+- Where things are in `$SystemUpdate`: PIRS FFFE07DF00000002 = AvatarAssetPack.toc (+Legacy
+  V1, first 44 entries); FFFE07DF00000006 DashPack = sign-in sleepy clips (Sleep_Sheep_Loop
+  holds mesh+rig+clip); su20076000_00000000 = LZX flash images (xam, dash, signin,
+  bootanim). dash.xex links the avatar library and holds the skeletons.
+- Profile: avatar manifest is dashboard setting 0x63E80044 (1000 B); items =
+  `IIII TTTT c1c8f109a19cb2e0 MASK`. TOC item ID = record position + gender field
+  (1 male, 2 female, 3 both); a record's data pointer is in the NEXT record (off-by-one
+  trap). All 16 of M's items resolve.
+- Formats solved: STRB container; bitstream LSB-first from LE u32; animation channel
+  table (3,950 B at 0x70, 71 bones last-first, T/R/S tolerance+base+bit widths), fixed-size
+  frames, hex-lattice dequantisation (tolerance x (2, 2*sqrt6/3, sqrt3)), rotations as
+  quaternion logs; 5-field face track per clip; prop tracks in the same format. Meshes:
+  LZX chunks (32 KB window), 6 vertex formats (lattice position, 11:11:10 normal, 1-6 half
+  UV sets, 4 bones 0-70 with weights summing to 255, baked AO), bit-packed 10/11-bit
+  triangle lists. DXT1/DXT5 textures; face built from 6 layers; 9 head colour slots = the
+  profile's 9 colours, 3 tint slots per item. Face shapes / hiding templates = patches
+  (triangles to hide + replacement vertices tagged with the target vertex).
+- Skeleton: two 71-bone skeletons (parents + T-pose) in dash.xex; the newer matches the
+  meshes. No bone names exist anywhere; ours are descriptive.
+- Verified result: M's avatar exported as a textured GLB playing the real Wave (108 frames,
+  20 fps) with face, colours, chin/nose/ears and clothing hiding.
+- Open: profile colour slots 5-8 (needs a profile with makeup/facial hair), one
+  always-zero shader value, a near-constant 3-channel track (eye gaze?), prop attach
+  point (pelvis inferred), the sign-in walk clip (probably in avatarcore/avatarsyscore).
+- Tools on M's PC: Ghidra 12.2 + XEXLoaderWV in C:\Users\<user>\Tools (JDK 22 already
+  installed). The XEX loader failed on dash.xex; load the LZX-unpacked PE image instead.
+- Later ideas (M): import of owned avatar item packages into a local library; an
+  in-emulator avatar editor saving to the manifest.
+
 ## M's UI feedback round (2026-12-05)
 
 - Boot video fills the screen (aspect fill, edges cropped), comes up out of
