@@ -65,14 +65,17 @@ struct MetalPerfCounters {
   // ends.
   std::atomic<uint64_t> occlusion_query_events{0};
   std::atomic<uint64_t> occlusion_queries{0};
-  // occlusion_query_enable: query ends given a counted result, of which with
-  // no samples and replacing the guess written at the end, query ends left
-  // with the guess, and draw passes restarted to count in.
+  // occlusion_query (not fake): reports given a counted result, of which
+  // with no samples and replacing the guess written at once, reports left
+  // with a guess or a floor of one sample, draw passes restarted to count in,
+  // and strict waits for the GPU and their time.
   std::atomic<uint64_t> zpd_queries_measured{0};
   std::atomic<uint64_t> zpd_queries_hidden{0};
   std::atomic<uint64_t> zpd_queries_corrected{0};
   std::atomic<uint64_t> zpd_queries_guessed{0};
   std::atomic<uint64_t> zpd_pass_restarts{0};
+  std::atomic<uint64_t> zpd_strict_waits{0};
+  std::atomic<uint64_t> zpd_strict_wait_us{0};
   // GPU texture loads, and those sharing a compute and blit pass with others
   // (metal_texture_load_batching, metal_texture_load_group_shared), and the
   // compute passes the loads used.

@@ -4804,8 +4804,7 @@ xe::ui::ios::UISound UISoundForAction(IOSConfigAction action) {
 
 // Settings shown only in Developer Mode: the debugging and experimental
 // settings added for XeniOS, as opposed to Xenia's own and the few a game may
-// need changed. Real Occlusion Queries stays among them until it has a strict
-// mode and a per-game checklist, as upstream Xenia has.
+// need changed.
 bool IsDeveloperOnlySetting(const std::string& key) {
   static const std::set<std::string> kKeys = {
       // Frame Capture.
@@ -4819,7 +4818,7 @@ bool IsDeveloperOnlySetting(const std::string& key) {
       "metal_inline_shader_constants",
       // Accuracy.
       "metal_shader_preserve_invariance", "metal_spirvcross_strip_nocontract_optnone",
-      "occlusion_query_enable",
+      "occlusion_query_enable", "occlusion_query_log",
       // Diagnostics.
       "metal_gpu_pass_timing", "log_guest_thread_hotspots",
       "a64_count_physical_accesses",
@@ -5200,12 +5199,19 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "drawing with (exploding menus, rainbow-coloured scenery after a while "
                  "in the pause menu). Applies at once.",
                  true);
-  AddBoolSetting(accuracy.items, "occlusion_query_enable", "Real Occlusion Queries",
-                 "Experimental. Counts what the game's visibility tests really draw "
-                 "instead of reporting everything as visible, so hidden characters and "
-                 "objects can be skipped and glows fade as on console. Turn off if "
-                 "objects pop in and out or effects flicker.",
-                 false);
+  // Upstream XeniOS's modes. Unset, the older Real Occlusion Queries switch
+  // decides (fast when it was on), so that is what the row shows.
+  AddStringChoiceSetting(
+      accuracy.items, "occlusion_query", "Occlusion Queries",
+      "How the game's visibility tests (lens flares, glows, hiding objects "
+      "behind walls) are answered. Fake: everything is reported visible "
+      "(safe, fastest). Fast: the GPU counts, and the game gets a guess at "
+      "once that is corrected a moment later. Fast-Alt: as Fast, but it also "
+      "guesses \"hidden\" again, better for effects, worse for objects "
+      "popping. Strict: the game waits for the real count, as on console "
+      "(most accurate, slower). Applies from the next frame.",
+      GetConfigVarString("occlusion_query_enable", "false") == "true" ? "fast" : "fake",
+      {{"Fake", "fake"}, {"Fast", "fast"}, {"Fast-Alt", "fast-alt"}, {"Strict", "strict"}});
   if (!accuracy.items.empty()) {
     sections.push_back(std::move(accuracy));
   }
