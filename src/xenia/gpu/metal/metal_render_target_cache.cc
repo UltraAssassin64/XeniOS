@@ -81,6 +81,14 @@ DEFINE_bool(
     "still get their own pass.",
     "Metal");
 DEFINE_bool(
+    metal_transfer_in_draw_pass_float32, true,
+    "With metal_transfer_in_draw_pass, also draw copies into 32-bit float "
+    "render targets (k_32_FLOAT) in the draw's pass, writing the copied bits "
+    "as floats to the float attachment instead of through an integer view in "
+    "a pass of their own (GTA IV: 4 passes a frame). The bits are kept, "
+    "except that a NaN may come out as a different NaN.",
+    "Metal");
+DEFINE_bool(
     metal_transfer_blit_msaa, true,
     "Copy EDRAM contents between color render targets of the same format and "
     "MSAA with a blit (also for MSAA, and between render targets of different "
@@ -5512,6 +5520,13 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
   return false;
 }
 
+bool MetalRenderTargetCache::IsFloat32TransferInDrawPass(
+    xenos::ColorRenderTargetFormat format) const {
+  return ::cvars::metal_transfer_in_draw_pass_float32 &&
+         format == xenos::ColorRenderTargetFormat::k_32_FLOAT &&
+         GetColorDrawPixelFormat(format) == MTL::PixelFormatR32Float;
+}
+
 bool MetalRenderTargetCache::CanDrawTransfersInDrawPass(
     RenderTarget* const* render_targets, const std::vector<Transfer>* transfers,
     uint32_t& right_out, uint32_t& bottom_out) const {
@@ -5566,6 +5581,12 @@ bool MetalRenderTargetCache::CanDrawTransfersInDrawPass(
       bool dest_is_uint = false;
       MTL::PixelFormat transfer_format = GetColorOwnershipTransferPixelFormat(
           dest_key.GetColorFormat(), &dest_is_uint);
+      if (dest_is_uint &&
+          IsFloat32TransferInDrawPass(dest_key.GetColorFormat())) {
+        // Written as floats to the float attachment, the bits kept.
+        transfer_format = GetColorDrawPixelFormat(dest_key.GetColorFormat());
+        dest_is_uint = false;
+      }
       if (dest_is_uint) {
         ++draw_pass_uint_format_refusals_[size_t(dest_key.GetColorFormat()) &
                                           15];
@@ -6145,6 +6166,14 @@ void MetalRenderTargetCache::PerformTransfersAndResolveClears(
     MTL::Texture* dest_texture = dest_is_depth
                                      ? dest_metal_rt->texture()
                                      : dest_metal_rt->transfer_texture();
+    if (draw_pass && !dest_is_depth && dest_is_uint &&
+        IsFloat32TransferInDrawPass(dest_key.GetColorFormat())) {
+      // metal_transfer_in_draw_pass_float32: drawn to the pass's float
+      // attachment, the copied bits written as floats.
+      dest_is_uint = false;
+      dest_pixel_format = GetColorDrawPixelFormat(dest_key.GetColorFormat());
+      dest_texture = dest_metal_rt->draw_texture();
+    }
     if (!dest_texture) {
       XELOGW(
           "MetalRenderTargetCache::PerformTransfersAndResolveClears: "

@@ -5052,6 +5052,13 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "itself (GTA IV has about 36 of them a frame). Turn off if "
                  "parts of the screen show old or wrong contents. Applies at once.",
                  true);
+  AddBoolSetting(performance.items, "metal_transfer_in_draw_pass_float32",
+                 "Copy 32-bit Float Buffers in the Draw Pass",
+                 "With Copy Buffers in the Draw Pass, also copies into 32-bit "
+                 "float buffers (GTA IV: 4 a frame) are drawn in the draw's own "
+                 "pass instead of a GPU pass of their own. Turn off if shadows "
+                 "or depth effects look wrong. Applies at once.",
+                 true);
   AddBoolSetting(performance.items, "metal_transfer_blit_msaa",
                  "Copy Matching Render Targets With Blits",
                  "Copies between buffers of the same format that can't be drawn "
