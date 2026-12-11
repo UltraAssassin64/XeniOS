@@ -717,6 +717,9 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
       draw_pass_refusals_ = {};
   // Integer color format refusals by destination ColorRenderTargetFormat.
   mutable std::array<uint64_t, 16> draw_pass_uint_format_refusals_ = {};
+  // metal_transfer_in_draw_pass_float32: a copy into a render target of this
+  // format is drawn in the draw's pass as floats to its float attachment.
+  bool IsFloat32TransferInDrawPass(xenos::ColorRenderTargetFormat format) const;
   // Counted for TakeDrawPassRefusals, and logged in frame detail.
   void CountDrawPassRefusal(DrawPassRefusal refusal) const;
   static const char* GetDrawPassRefusalName(DrawPassRefusal refusal);

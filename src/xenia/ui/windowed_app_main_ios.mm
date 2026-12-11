@@ -69,6 +69,9 @@
 #include "xenia/ui/ui_assets_ios.h"
 #include "xenia/ui/ui_assets_page_ios.h"
 #include "xenia/ui/boot_video_ios.h"
+#import "xenia/ui/avatar/avatar_view_ios.h"
+#import "xenia/ui/avatar/signin_screen_ios.h"
+#import "xenia/ui/avatar/system_update_page_ios.h"
 #include "xenia/ui/ui_sounds_ios.h"
 #include "xenia/ui/shader_cache_paths_ios.h"
 #include "xenia/ui/surface_ios.h"
@@ -172,6 +175,12 @@ DEFINE_bool(ios_boot_animation, true,
             "Plays the boot animation when the app starts (the theme's: light or "
             "dark). A tap or a controller's A, B or Start skips it.",
             "UI");
+DEFINE_string(ios_signin_screen, "first",
+              "The Console theme's sign-in screen after the boot animation, with "
+              "the profiles' avatars (from an imported Xbox 360 system update): "
+              "always (every launch), first (until a profile has signed in on it "
+              "once) or never.",
+              "UI");
 DEFINE_string(ios_prompt_shift_button, "LT",
               "Controller button that shifts the console-style keyboard while "
               "held: LT, RT, L3 or R3.",
@@ -842,6 +851,8 @@ enum class IOSConfigAction {
   kTestAchievement,
   // Settings > About This Build: copies the build's details.
   kCopyBuildInfo,
+  // Settings > UI & Theme > Xbox 360 System Update (avatars).
+  kOpenSystemUpdate,
 };
 
 struct IOSConfigChoice {
@@ -4804,8 +4815,7 @@ xe::ui::ios::UISound UISoundForAction(IOSConfigAction action) {
 
 // Settings shown only in Developer Mode: the debugging and experimental
 // settings added for XeniOS, as opposed to Xenia's own and the few a game may
-// need changed. Real Occlusion Queries stays among them until it has a strict
-// mode and a per-game checklist, as upstream Xenia has.
+// need changed.
 bool IsDeveloperOnlySetting(const std::string& key) {
   static const std::set<std::string> kKeys = {
       // Frame Capture.
@@ -4819,7 +4829,7 @@ bool IsDeveloperOnlySetting(const std::string& key) {
       "metal_inline_shader_constants",
       // Accuracy.
       "metal_shader_preserve_invariance", "metal_spirvcross_strip_nocontract_optnone",
-      "occlusion_query_enable",
+      "occlusion_query_enable", "occlusion_query_log",
       // Diagnostics.
       "metal_gpu_pass_timing", "log_guest_thread_hotspots",
       "a64_count_physical_accesses",
@@ -5052,6 +5062,13 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "itself (GTA IV has about 36 of them a frame). Turn off if "
                  "parts of the screen show old or wrong contents. Applies at once.",
                  true);
+  AddBoolSetting(performance.items, "metal_transfer_in_draw_pass_float32",
+                 "Copy 32-bit Float Buffers in the Draw Pass",
+                 "With Copy Buffers in the Draw Pass, also copies into 32-bit "
+                 "float buffers (GTA IV: 4 a frame) are drawn in the draw's own "
+                 "pass instead of a GPU pass of their own. Turn off if shadows "
+                 "or depth effects look wrong. Applies at once.",
+                 true);
   AddBoolSetting(performance.items, "metal_transfer_blit_msaa",
                  "Copy Matching Render Targets With Blits",
                  "Copies between buffers of the same format that can't be drawn "
@@ -5200,12 +5217,19 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
                  "drawing with (exploding menus, rainbow-coloured scenery after a while "
                  "in the pause menu). Applies at once.",
                  true);
-  AddBoolSetting(accuracy.items, "occlusion_query_enable", "Real Occlusion Queries",
-                 "Experimental. Counts what the game's visibility tests really draw "
-                 "instead of reporting everything as visible, so hidden characters and "
-                 "objects can be skipped and glows fade as on console. Turn off if "
-                 "objects pop in and out or effects flicker.",
-                 false);
+  // Upstream XeniOS's modes. Unset, the older Real Occlusion Queries switch
+  // decides (fast when it was on), so that is what the row shows.
+  AddStringChoiceSetting(
+      accuracy.items, "occlusion_query", "Occlusion Queries",
+      "How the game's visibility tests (lens flares, glows, hiding objects "
+      "behind walls) are answered. Fake: everything is reported visible "
+      "(safe, fastest). Fast: the GPU counts, and the game gets a guess at "
+      "once that is corrected a moment later. Fast-Alt: as Fast, but it also "
+      "guesses \"hidden\" again, better for effects, worse for objects "
+      "popping. Strict: the game waits for the real count, as on console "
+      "(most accurate, slower). Applies from the next frame.",
+      GetConfigVarString("occlusion_query_enable", "false") == "true" ? "fast" : "fake",
+      {{"Fake", "fake"}, {"Fast", "fast"}, {"Fast-Alt", "fast-alt"}, {"Strict", "strict"}});
   if (!accuracy.items.empty()) {
     sections.push_back(std::move(accuracy));
   }
@@ -5351,6 +5375,19 @@ std::vector<IOSConfigSection> BuildIOSConfigSections() {
     AddActionSetting(launch.items, IOSConfigAction::kChooseBackground,
                      std::string(xe::ui::ios::UIAssetFolderTitle(folder)) + " Boot Animations…",
                      xe::ui::ios::DescribeUIAssets(folder), int(folder));
+  }
+  AddStringChoiceSetting(launch.items, "ios_signin_screen", "Sign-In Screen",
+                         "After the boot animation: pick who's playing, with their avatar, "
+                         "like the Xbox 360. Until First Sign-In stops showing it once a "
+                         "profile has signed in on it.",
+                         "first",
+                         {{"Always", "always"}, {"Until First Sign-In", "first"}, {"Never", "never"}});
+  {
+    NSString* update = [XeniaAvatarView systemUpdateDescription];
+    AddActionSetting(launch.items, IOSConfigAction::kOpenSystemUpdate, "Xbox 360 System Update…",
+                     update ? std::string(update.UTF8String)
+                            : "Not imported. The avatars come from your own copy of the "
+                              "Xbox 360 system update.");
   }
   AddSliderSetting(launch.items, "ios_game_art_delay_ms", "Game Art Delay",
                    "How long the game's art stays on screen at startup, when not using the "
@@ -10694,6 +10731,15 @@ static constexpr NSInteger kXeniaDiscussionPreviewCount = 3;
       case IOSConfigAction::kChooseBackground: {
         [self openAssetFolder:UIAssetFolder(item->action_arg)];
       } break;
+      case IOSConfigAction::kOpenSystemUpdate: {
+        XeniaSystemUpdateViewController* update =
+            [[[XeniaSystemUpdateViewController alloc] init] autorelease];
+        __block XeniaConfigViewController* weak_self = self;
+        update.onChange = ^{
+          [weak_self reloadSectionsAfterPack];
+        };
+        [self.navigationController pushViewController:update animated:YES];
+      } break;
       case IOSConfigAction::kOpenUIPacks: {
         XeniaUIPacksViewController* packs = [[[XeniaUIPacksViewController alloc] init] autorelease];
         __block XeniaConfigViewController* weak_self = self;
@@ -12139,6 +12185,8 @@ static BOOL XeniaDebugButtonIsXInput(NSDictionary* button) {
 @property(nonatomic, strong) UIStackView* topInfoStack;
 @property(nonatomic, assign) BOOL jitAcquired;
 - (void)refreshSignedInProfileUI;
+- (void)signInScreenProfilesReady;
+- (void)showSignInScreenIfWantedThen:(void (^)(void))then;
 - (void)presentSystemSigninPromptForUserIndex:(uint32_t)user_index
                                    usersNeeded:(uint32_t)users_needed
                                     completion:(void (^)(BOOL success))completion;
@@ -12434,6 +12482,10 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
   // kept while one of their pickers shows.
   XeniaConsoleScreenView* console_screen_view_;
   XeniaPickerRelay* picker_relay_;
+  // The sign-in screen after the boot animation (ios_signin_screen), and
+  // whether profile services were ready when it opened.
+  XeniaSignInScreenView* signin_screen_view_;
+  BOOL profile_services_ready_;
   // The Console theme's library over the launcher (while that theme is on).
   XeniaConsoleLibraryView* console_library_view_;
   NSUInteger console_library_background_generation_;
@@ -12581,12 +12633,15 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
 // The boot animation, once per launch, over everything the app shows.
 - (void)playBootAnimation {
   static BOOL played = NO;
-  if (played || !cvars::ios_boot_animation) {
+  if (played) {
     return;
   }
   played = YES;
-  NSURL* url = [self bootAnimationURL];
+  NSURL* url = cvars::ios_boot_animation ? [self bootAnimationURL] : nil;
   if (!url) {
+    // No boot animation: the sign-in screen (if it's on) over the library,
+    // which comes in as it is built.
+    [self showSignInScreenIfWantedThen:nil];
     return;
   }
   boot_video_active_ = YES;
@@ -12607,11 +12662,13 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
     }
     weak_self->boot_video_wait_release_ = YES;
     [weak_self showUIUpdateNoticeIfNeeded];
-    // The library comes in once the animation is done.
-    if (weak_self->console_library_view_) {
-      weak_self->console_library_view_.backgroundPaused = weak_self.launcherOverlay.hidden;
-      [weak_self->console_library_view_ playEntrance];
-    }
+    // The sign-in screen (if it's on), then the library comes in.
+    [weak_self showSignInScreenIfWantedThen:^{
+      if (weak_self->console_library_view_) {
+        weak_self->console_library_view_.backgroundPaused = weak_self.launcherOverlay.hidden;
+        [weak_self->console_library_view_ playEntrance];
+      }
+    }];
   });
 }
 
@@ -13462,6 +13519,7 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
     controller_navigation_mapper_.Reset();
     return;
   }
+  const BOOL signin_active = signin_screen_view_ != nil && signin_screen_view_.active;
   const BOOL prompt_active = [self consolePromptActive];
   const BOOL screen_active = [self consoleScreenActive];
   const BOOL library_active = [self consoleLibraryActive] && !self.presentedViewController;
@@ -13541,7 +13599,7 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
   // An Xbox-style prompt takes the controller, whether or not controller
   // navigation of the app's menus is on, then a Console theme screen (unless
   // a sheet, such as a picker, is over it).
-  if (prompt_active || (screen_active && !self.presentedViewController) ||
+  if (signin_active || prompt_active || (screen_active && !self.presentedViewController) ||
       (library_active && !screen_active)) {
     if (!controller_connected) {
       controller_navigation_mapper_.Reset();
@@ -13566,7 +13624,9 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
     }
     const xe::ui::apple::ControllerActionSet prompt_actions =
         controller_navigation_mapper_.Update(prompt_state, GetNowMs());
-    if (prompt_active) {
+    if (signin_active && !prompt_active) {
+      [signin_screen_view_ handleControllerState:prompt_state actions:prompt_actions];
+    } else if (prompt_active) {
       [console_prompt_view_ handleControllerState:prompt_state actions:prompt_actions];
     } else if (screen_active) {
       [console_screen_view_ handleControllerState:prompt_state actions:prompt_actions];
@@ -14337,6 +14397,9 @@ static UIImage* XeniaGamerPicture(uint64_t xuid, const std::vector<uint8_t>& pic
 - (BOOL)gestureRecognizer:(UIGestureRecognizer*)gestureRecognizer
        shouldReceiveTouch:(UITouch*)touch {
   if (console_screen_view_ && [touch.view isDescendantOfView:console_screen_view_]) {
+    return NO;
+  }
+  if (signin_screen_view_ && [touch.view isDescendantOfView:signin_screen_view_]) {
     return NO;
   }
   return touch.view != self.touchPadView && touch.view != self.debugButtonsView;
@@ -15649,6 +15712,95 @@ static NSString* XeniaByteCountString(uint64_t bytes) {
 
 - (BOOL)consoleScreenActive {
   return console_screen_view_ != nil && console_screen_view_.active;
+}
+
+// ---- The sign-in screen (ios_signin_screen): after the boot animation, in
+// the Console theme, before the library comes in.
+
+static NSString* const kXeniaSignInScreenDoneKey = @"XeniaSignInScreenDone";
+
+- (BOOL)signInScreenWanted {
+  const std::string mode = ToLowerAsciiCopy(cvars::ios_signin_screen);
+  if (mode == "never" || ToLowerAsciiCopy(cvars::ios_app_theme) != "console" ||
+      self.gameRunning || !self.appContext) {
+    return NO;
+  }
+  if (mode == "always") {
+    return YES;
+  }
+  return ![[NSUserDefaults standardUserDefaults] boolForKey:kXeniaSignInScreenDoneKey];
+}
+
+- (NSArray<XeniaSignInProfile*>*)signInScreenProfiles {
+  if (!self.appContext || !profile_services_ready_) {
+    return nil;
+  }
+  xe::ui::IOSProfileService* service = [self profileService];
+  NSMutableArray<XeniaSignInProfile*>* list = [NSMutableArray array];
+  for (const auto& summary : self.appContext->ListProfiles()) {
+    XeniaSignInProfile* p = [[[XeniaSignInProfile alloc] init] autorelease];
+    p.xuid = summary.xuid;
+    NSString* gamertag = [NSString stringWithUTF8String:summary.gamertag.c_str()] ?: @"";
+    p.gamertag = gamertag;
+    p.signedIn = summary.signed_in;
+    p.initials = XeniaProfileInitials(gamertag);
+    p.tileRGB = XeniaProfileTileRGB(summary.xuid);
+    xe::ui::IOSProfileSummary full;
+    if (service && service->GetProfile(summary.xuid, &full)) {
+      p.picture = XeniaGamerPicture(summary.xuid, full.picture);
+    }
+    if (service) {
+      const std::vector<uint8_t> manifest = service->GetAvatarManifest(summary.xuid);
+      if (!manifest.empty()) {
+        p.avatarManifest = [NSData dataWithBytes:manifest.data() length:manifest.size()];
+      }
+    }
+    [list addObject:p];
+  }
+  return list;
+}
+
+- (void)showSignInScreenIfWantedThen:(void (^)(void))then {
+  if (![self signInScreenWanted]) {
+    if (then) {
+      then();
+    }
+    return;
+  }
+  if (!signin_screen_view_) {
+    signin_screen_view_ = [[XeniaSignInScreenView alloc] initWithFrame:self.view.bounds];
+    signin_screen_view_.soundHandler = ^(XeniaPromptSound sound) {
+      XeniaPlayPromptSound(sound);
+    };
+    [self.view addSubview:signin_screen_view_];
+  }
+  if (cvars::ios_prompt_sounds) {
+    xe::ui::ios::ReloadUISounds();
+  }
+  __block XeniaViewController* weak_self = self;
+  signin_screen_view_.theme = XeniaPromptThemeSetting();
+  signin_screen_view_.signIn = ^BOOL(uint64_t xuid) {
+    return weak_self.appContext && weak_self.appContext->SignInProfile(xuid);
+  };
+  void (^after)(void) = [[then copy] autorelease];
+  signin_screen_view_.closeHandler = ^(uint64_t xuid) {
+    if (xuid) {
+      [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kXeniaSignInScreenDoneKey];
+    }
+    [weak_self refreshSignedInProfileUI];
+    if (after) {
+      after();
+    }
+  };
+  [signin_screen_view_ showWithProfiles:[self signInScreenProfiles]];
+}
+
+// Profile services came up: the screen gets its profiles.
+- (void)signInScreenProfilesReady {
+  profile_services_ready_ = YES;
+  if (signin_screen_view_.active) {
+    [signin_screen_view_ setProfiles:[self signInScreenProfiles]];
+  }
 }
 
 - (xe::ui::IOSProfileService*)profileService {
@@ -19238,6 +19390,7 @@ static XeniaConsoleLibraryLayout XeniaLibraryLayoutSetting() {
   app_context_->set_profile_services_ready_callback([vc]() {
     dispatch_async(dispatch_get_main_queue(), ^{
       [vc refreshSignedInProfileUI];
+      [vc signInScreenProfilesReady];
       if ([vc.statusLabel.text isEqualToString:@"Initializing profile services..."]) {
         vc.statusLabel.text = @"";
       }

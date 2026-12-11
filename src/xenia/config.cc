@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <string_view>
 #include <system_error>
 
 #include "third_party/fmt/include/fmt/format.h"
@@ -62,12 +63,18 @@ struct BuiltinGameDefault {
   const char* category;
   const char* name;
   bool value;
+  // Written instead of value when set.
+  const char* string_value = nullptr;
 };
 constexpr BuiltinGameDefault kBuiltinGameDefaults[] = {
-    // Real occlusion queries (the owner's "strict" queries).
+    // Real occlusion queries. occlusion_query_enable was the switch before
+    // upstream's modes; occlusion_query now picks strict, which wins over it.
     {0x55530879, "GPU", "occlusion_query_enable", true},  // AC Revelations
     {0x5343080B, "GPU", "occlusion_query_enable", true},  // Arkham Asylum
     {0x57520802, "GPU", "occlusion_query_enable", true},  // Arkham City
+    {0x55530879, "GPU", "occlusion_query", false, "strict"},
+    {0x5343080B, "GPU", "occlusion_query", false, "strict"},
+    {0x57520802, "GPU", "occlusion_query", false, "strict"},
     // GTA IV: its audio mixing thread runs out of CPU time once the iPhone
     // throttles (silent gaps); fewer register stores in its code help. Seeded
     // into the game's settings so the toggle there shows it and can turn it
@@ -81,13 +88,17 @@ void SeedBuiltinGameDefaults(uint32_t title_id) {
   for (const BuiltinGameDefault& entry : kBuiltinGameDefaults) {
     has_defaults |= entry.title_id == title_id;
   }
-  if (!has_defaults || config_folder.empty()) {
+  if (config_folder.empty()) {
     return;
   }
   const auto game_config_path =
       GetGameConfigPath(fmt::format("{:08X}", title_id));
+  const bool config_exists = std::filesystem::exists(game_config_path);
+  if (!has_defaults && !config_exists) {
+    return;
+  }
   toml::table config_table;
-  if (std::filesystem::exists(game_config_path)) {
+  if (config_exists) {
     try {
       config_table = toml::parse_file(xe::path_to_utf8(game_config_path));
     } catch (const std::exception& e) {
@@ -111,10 +122,22 @@ void SeedBuiltinGameDefaults(uint32_t title_id) {
       config_table.insert_or_assign(entry.category, toml::table{});
       category = config_table[entry.category].as_table();
     }
-    if (!category->contains(entry.name)) {
-      category->insert_or_assign(entry.name, entry.value);
-      XELOGI("Game {:08X}: {} defaults to {} for this game", title_id,
-             entry.name, entry.value);
+    // A game whose real occlusion queries were turned off before the modes
+    // keeps them off.
+    const bool queries_turned_off =
+        std::string_view(entry.name) == "occlusion_query" &&
+        (*category)["occlusion_query_enable"].value_or(true) == false;
+    if (!category->contains(entry.name) && !queries_turned_off) {
+      if (entry.string_value) {
+        category->insert_or_assign(entry.name,
+                                   std::string(entry.string_value));
+        XELOGI("Game {:08X}: {} defaults to {} for this game", title_id,
+               entry.name, entry.string_value);
+      } else {
+        category->insert_or_assign(entry.name, entry.value);
+        XELOGI("Game {:08X}: {} defaults to {} for this game", title_id,
+               entry.name, entry.value);
+      }
     }
     if (!seeded) {
       config_table.insert_or_assign(kBuiltinGameDefaultsTable, toml::table{});
@@ -122,6 +145,18 @@ void SeedBuiltinGameDefaults(uint32_t title_id) {
     }
     seeded->insert_or_assign(entry.name, true);
     changed = true;
+  }
+  // A game whose Real Occlusion Queries switch (occlusion_query_enable) was
+  // turned on before upstream's modes keeps what it did: fast.
+  if (toml::table* gpu = config_table["GPU"].as_table()) {
+    if ((*gpu)["occlusion_query_enable"].value_or(false) &&
+        !gpu->contains("occlusion_query")) {
+      gpu->insert_or_assign("occlusion_query", std::string("fast"));
+      XELOGI("Game {:08X}: real occlusion queries were on: occlusion_query "
+             "is fast",
+             title_id);
+      changed = true;
+    }
   }
   if (changed) {
     try {

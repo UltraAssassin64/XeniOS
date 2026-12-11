@@ -45,10 +45,21 @@ DECLARE_bool(metal_texture_upload_via_blit);
 DECLARE_bool(metal_use_spirvcross);
 
 DECLARE_bool(occlusion_query_enable);
+DECLARE_string(occlusion_query);
+DECLARE_bool(occlusion_query_log);
 
 DECLARE_bool(xenos_sample_positions);
 
 void SetOcclusionQueryEnable(bool value);
+
+namespace xe {
+namespace gpu {
+enum class OcclusionQueryMode { kFake, kFast, kFastAlt, kStrict };
+}  // namespace gpu
+}  // namespace xe
+// The mode occlusion_query names (occlusion_query_enable when it's empty).
+xe::gpu::OcclusionQueryMode GetOcclusionQueryMode();
+const char* GetOcclusionQueryModeName(xe::gpu::OcclusionQueryMode mode);
 
 // Returns the guest vblank rate in Hz (50 for PAL, 60 for NTSC).
 // Based on use_50Hz_mode cvar.

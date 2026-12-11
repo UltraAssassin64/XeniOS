@@ -1364,6 +1364,40 @@ MetalCommandProcessor::GetMslShaderCompileStatus(
                                  : MslShaderCompileStatus::kNotQueued;
 }
 
+bool MetalCommandProcessor::WaitForMslCompileDone(
+    MslShader::MslTranslation* shader, uint64_t pipeline_key) {
+  // occlusion_query strict, as upstream: a draw an occlusion query counts
+  // waits for its own shaders instead of being skipped (which would count
+  // too few samples). Wakes on every finished compile, so the caller checks
+  // its own again; bounded so a stuck compile can't hang the game.
+  const auto wait_begin = std::chrono::steady_clock::now();
+  bool progressed;
+  {
+    std::unique_lock<std::mutex> lock(msl_shader_compile_mutex_);
+    if (msl_shader_compile_shutdown_) {
+      return false;
+    }
+    const uint64_t completions = msl_compile_completions_;
+    progressed = msl_compile_done_cv_.wait_for(
+        lock, std::chrono::seconds(2), [&]() {
+          return msl_compile_completions_ != completions ||
+                 msl_shader_compile_shutdown_;
+        });
+    progressed &= !msl_shader_compile_shutdown_;
+  }
+  const uint64_t waited_us = MetalPerfMicrosecondsSince(wait_begin);
+  metal_perf_counters.compile_waits.fetch_add(1, std::memory_order_relaxed);
+  metal_perf_counters.compile_wait_us.fetch_add(waited_us,
+                                                std::memory_order_relaxed);
+  if (!progressed) {
+    XELOGW(
+        "Metal: an occlusion-counted draw waited 2 s for shader {:016X} / "
+        "pipeline {:016X} without a compile finishing; skipping it",
+        shader ? shader->shader().ucode_data_hash() : 0, pipeline_key);
+  }
+  return progressed;
+}
+
 bool MetalCommandProcessor::WaitForMslCompileProgress(
     MslShader::MslTranslation* shader, uint64_t pipeline_key) {
   const int32_t wait_ms = cvars::metal_async_compile_wait_ms;
@@ -2561,6 +2595,9 @@ void MetalCommandProcessor::PrepareForWait() {
   // which serialized the CPU and the GPU dozens of times per frame and, in
   // the background, where iOS refuses GPU work, never returned.
   EndCommandBuffer();
+  // occlusion_query strict: the guest may be waiting for a report; it gets
+  // the real count once the GPU has it.
+  AwaitZPDReports();
 
   CommandProcessor::PrepareForWait();
 }
@@ -2728,10 +2765,15 @@ void MetalCommandProcessor::ShutdownContext() {
     current_command_buffer_ = nullptr;
   }
   DrainCommandBufferAutoreleasePool();
-  zpd_query_active_ = false;
+  zpd_measuring_ = false;
   zpd_segment_open_ = false;
   render_encoder_has_zpd_visibility_ = false;
-  zpd_queries_in_flight_.clear();
+  zpd_current_ = {};
+  zpd_reports_.clear();
+  zpd_queued_by_address_.clear();
+  zpd_awaited_reports_ = 0;
+  zpd_mode_known_ = false;
+  zpd_force_fake_ = false;
   zpd_visibility_pool_.Shutdown();
 
 #if METAL_SHADER_CONVERTER_AVAILABLE
@@ -3583,7 +3625,12 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   }
   frame_detail_passes_ = 0;
   frame_detail_draws_ = 0;
-  zpd_frame_query_ends_ = 0;
+  // occlusion_query: a report counts draws only up to the end of the frame,
+  // as upstream; a changed mode applies from the next frame.
+  CloseZPDSegment();
+  zpd_measuring_ = false;
+  zpd_frame_reports_ = 0;
+  UpdateZPDMode();
   // metal_gpu_trace_frames: count the recorded frames down, then the start of
   // a recording when the setting changed. The trace opens at the next primary
   // buffer.
@@ -3806,7 +3853,9 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                                 : 0,
           double(take(metal_perf_counters.occlusion_queries)) /
               draw_stats_.frames,
-          cvars::occlusion_query_enable ? "counted" : "faked as visible",
+          zpd_mode_ == OcclusionQueryMode::kFake
+              ? "faked as visible"
+              : GetOcclusionQueryModeName(zpd_mode_),
           take(metal_perf_counters.occlusion_query_events));
       if (render_target_cache_) {
         uint64_t unchanged_transfers, skipped_transfers;
@@ -3868,18 +3917,21 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             cvars::metal_texture_load_batching ? "on" : "off",
             cvars::metal_texture_load_group_shared ? "on" : "off");
       }
-      if (cvars::occlusion_query_enable) {
+      if (zpd_mode_ != OcclusionQueryMode::kFake) {
         XELOGI(
-            "Metal occlusion queries over {} frames: {} counted ({} with no "
-            "samples), {} guesses corrected, {} left as guesses (draws "
-            "skipped for compiles, or no free slot), {} draw passes restarted "
-            "to count, {} in flight; guessing by {} (score {})",
-            draw_stats_.frames, take(metal_perf_counters.zpd_queries_measured),
+            "Metal occlusion queries ({}) over {} frames: {} reports counted "
+            "({} with no samples), {} guesses corrected, {} left as a guess "
+            "or one sample (draws skipped for compiles, no free slot, or the "
+            "GPU too slow), {} draw passes restarted to count, {} strict "
+            "waits for the GPU ({} us), {} queued; guessing by {} (score {})",
+            GetOcclusionQueryModeName(zpd_mode_), draw_stats_.frames,
+            take(metal_perf_counters.zpd_queries_measured),
             take(metal_perf_counters.zpd_queries_hidden),
             take(metal_perf_counters.zpd_queries_corrected),
             take(metal_perf_counters.zpd_queries_guessed),
             take(metal_perf_counters.zpd_pass_restarts),
-            zpd_queries_in_flight_.size(),
+            take(metal_perf_counters.zpd_strict_waits),
+            take(metal_perf_counters.zpd_strict_wait_us), zpd_reports_.size(),
             zpd_ordinal_score_ > 0 ? "place in the frame" : "address",
             zpd_ordinal_score_);
       }
@@ -4325,11 +4377,11 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     // of the tiles instead of being drawn.
     render_target_cache_->SetDepthClearRetargetCandidate(
         is_rasterization_done && !pixel_shader && !memexport_used &&
-        !use_tessellation_emulation && !zpd_query_active_ &&
+        !use_tessellation_emulation && !IsZPDCounting() &&
         regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type ==
             xenos::PrimitiveType::kRectangleList);
     render_target_cache_->SetDrawPassTransfersAllowed(UseSpirvCrossPath() &&
-                                                      !zpd_query_active_);
+                                                      !IsZPDCounting());
     if (!render_target_cache_->Update(is_rasterization_done,
                                       normalized_depth_control,
                                       normalized_color_mask, *vertex_shader)) {
@@ -5852,7 +5904,9 @@ bool MetalCommandProcessor::IssueDrawMsl(
   MslShaderCompileStatus vertex_compile_status =
       ensure_msl_translation_ready(vertex_translation, 1);
   while (vertex_compile_status == MslShaderCompileStatus::kPending &&
-         WaitForMslCompileProgress(vertex_translation, 0)) {
+         (ZPDNeedsExactShaders()
+              ? WaitForMslCompileDone(vertex_translation, 0)
+              : WaitForMslCompileProgress(vertex_translation, 0))) {
     vertex_compile_status = GetMslShaderCompileStatus(vertex_translation);
   }
   if (vertex_compile_status == MslShaderCompileStatus::kPending) {
@@ -5860,7 +5914,7 @@ bool MetalCommandProcessor::IssueDrawMsl(
     metal_compile_stall_tracker.Skipped(
         {1, vertex_translation->shader().ucode_data_hash(),
          vertex_translation->modification(), 0, 0});
-    ++draw_stats_.compile_pending;
+    NoteDrawSkippedForCompile();
     return true;
   }
   if (vertex_compile_status == MslShaderCompileStatus::kFailed) {
@@ -5883,7 +5937,9 @@ bool MetalCommandProcessor::IssueDrawMsl(
     MslShaderCompileStatus pixel_compile_status =
         ensure_msl_translation_ready(pixel_translation, 2);
     while (pixel_compile_status == MslShaderCompileStatus::kPending &&
-           WaitForMslCompileProgress(pixel_translation, 0)) {
+           (ZPDNeedsExactShaders()
+                ? WaitForMslCompileDone(pixel_translation, 0)
+                : WaitForMslCompileProgress(pixel_translation, 0))) {
       pixel_compile_status = GetMslShaderCompileStatus(pixel_translation);
     }
     if (pixel_compile_status == MslShaderCompileStatus::kPending) {
@@ -5891,7 +5947,7 @@ bool MetalCommandProcessor::IssueDrawMsl(
       metal_compile_stall_tracker.Skipped(
           {2, pixel_translation->shader().ucode_data_hash(),
            pixel_translation->modification(), 0, 0});
-      ++draw_stats_.compile_pending;
+      NoteDrawSkippedForCompile();
       return true;
     }
     if (pixel_compile_status == MslShaderCompileStatus::kFailed) {
@@ -5955,7 +6011,10 @@ bool MetalCommandProcessor::IssueDrawMsl(
       while (
           !pipeline &&
           pipeline_compile_status == MslPipelineCompileStatus::kPending &&
-          WaitForMslCompileProgress(nullptr, msl_last_pending_pipeline_key_)) {
+          (ZPDNeedsExactShaders()
+               ? WaitForMslCompileDone(nullptr, msl_last_pending_pipeline_key_)
+               : WaitForMslCompileProgress(nullptr,
+                                           msl_last_pending_pipeline_key_))) {
         pipeline = GetOrCreateMslPipelineState(
             vertex_translation, pixel_translation, regs, use_spirv2air,
             &pipeline_compile_status);
@@ -5993,7 +6052,7 @@ bool MetalCommandProcessor::IssueDrawMsl(
            pixel_translation ? pixel_translation->shader().ucode_data_hash()
                              : 0,
            pixel_translation ? pixel_translation->modification() : 0});
-      ++draw_stats_.compile_pending;
+      NoteDrawSkippedForCompile();
       return true;
     }
     XELOGE("SPIRV-Cross: Failed to create pipeline state");
@@ -7304,7 +7363,7 @@ bool MetalCommandProcessor::IssueDrawMsl(
         regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZSCALE),
         regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET),
         regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET),
-        regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZOFFSET), zpd_query_active_,
+        regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZOFFSET), IsZPDCounting(),
         frame_detail_textures);
     // Small draws (clears, full-screen rectangles): the vertex data of their
     // vertex shader's first binding, as floats.
@@ -7371,9 +7430,9 @@ bool MetalCommandProcessor::IssueDrawMsl(
     }
   }
 
-  // occlusion_query_enable: count the draw's samples for the guest's query,
-  // in a slot of its own for each render pass.
-  if (zpd_query_active_ && !zpd_segment_open_ && !zpd_query_.inexact) {
+  // occlusion_query: count the draw's samples for the current report, in a
+  // slot of its own for each render pass.
+  if (IsZPDCounting() && !zpd_segment_open_) {
     uint32_t slot_index = 0;
     uint32_t slot_generation = 0;
     size_t slot_offset = 0;
@@ -7382,10 +7441,10 @@ bool MetalCommandProcessor::IssueDrawMsl(
                                      slot_offset)) {
       current_render_encoder_->setVisibilityResultMode(
           MTL::VisibilityResultModeCounting, NS::UInteger(slot_offset));
-      zpd_query_.slots.emplace_back(slot_index, slot_generation);
+      zpd_current_.slots.emplace_back(slot_index, slot_generation);
       zpd_segment_open_ = true;
     } else {
-      zpd_query_.inexact = true;
+      zpd_current_.inexact = true;
     }
   }
 
@@ -8880,143 +8939,210 @@ void MetalCommandProcessor::LogColorResolveProbe(
 
 bool MetalCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(uint32_t packet,
                                                                uint32_t count) {
-  // D3D sets both ZPass lanes (ZFail in older versions, 4D5307D5) to
-  // 0xFFFFFEED before the event that ends a query, and waits for them to
-  // change. The report is little-endian.
-  const uint32_t kQueryFinished = xe::byte_swap(0xFFFFFEEDu);
-  const uint32_t sample_count_addr =
-      register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR];
-  auto* sample_counts =
-      memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(
-          sample_count_addr);
-  const bool is_end =
-      sample_counts && ((sample_counts->ZPass_A == kQueryFinished &&
-                         sample_counts->ZPass_B == kQueryFinished) ||
-                        (sample_counts->ZFail_A == kQueryFinished &&
-                         sample_counts->ZFail_B == kQueryFinished));
-  metal_perf_counters.occlusion_query_events.fetch_add(
-      1, std::memory_order_relaxed);
-  if (is_end) {
-    metal_perf_counters.occlusion_queries.fetch_add(1,
-                                                    std::memory_order_relaxed);
-  }
-
-  if (zpd_segment_open_) {
-    // Disabled at the segment's own offset: the offset given is still written
-    // by the pass, so 0 would clear slot 0.
-    current_render_encoder_->setVisibilityResultMode(
-        MTL::VisibilityResultModeDisabled,
-        NS::UInteger(zpd_query_.slots.back().first) * sizeof(uint64_t));
-    zpd_segment_open_ = false;
-  }
-  const bool real_queries =
-      cvars::occlusion_query_enable && UseSpirvCrossPath() && sample_counts &&
-      zpd_visibility_pool_.EnsureInitialized(device_, 4096);
-  if (zpd_query_active_ && (!real_queries || !is_end)) {
-    // Abandoned (switched off, or begun again): its slots are only released.
-    zpd_query_active_ = false;
-    zpd_query_.address = 0;
-    zpd_query_.submission = submission_current_;
-    if (!zpd_query_.slots.empty()) {
-      zpd_queries_in_flight_.push_back(std::move(zpd_query_));
-    }
-  }
-  if (!real_queries) {
-    if (metal_perf_counters.frame_detail_frames.load(
-            std::memory_order_relaxed)) {
-      XELOGI("Frame detail query {} at {:08X} after draw {} (faked)",
-             is_end ? "end" : "begin", sample_count_addr, frame_detail_draws_);
-    }
-    return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(packet, count);
-  }
-
   assert_true(count == 1);
   const uint32_t initiator = reader_.ReadAndSwap<uint32_t>();
   WriteEventInitiator(initiator & 0x3F);
+  const uint32_t address =
+      register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR];
+  auto* sample_counts =
+      address ? memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(
+                    address)
+              : nullptr;
+  if (!sample_counts) {
+    return true;
+  }
+  // D3D puts 0xFFFFFEED (big-endian, in a little-endian report) in the ZPass
+  // lanes (ZFail in older versions, 4D5307D5) before the event that ends a
+  // query, and waits for it to change. Upstream checks lane A only, as some
+  // versions keep the B lanes zero.
+  const uint32_t kPending = xe::byte_swap(0xFFFFFEEDu);
+  const bool pending = sample_counts->ZPass_A == kPending ||
+                       sample_counts->ZFail_A == kPending;
+  metal_perf_counters.occlusion_query_events.fetch_add(
+      1, std::memory_order_relaxed);
+  if (pending) {
+    metal_perf_counters.occlusion_queries.fetch_add(1,
+                                                    std::memory_order_relaxed);
+  }
+  if (cvars::occlusion_query_log) {
+    XELOGI(
+        "ZPD: report at {:08X}{} after draw {}, Total ({:08X} {:08X}) ZPass "
+        "({:08X} {:08X}) ZFail ({:08X} {:08X})",
+        address, pending ? " (query end)" : "", frame_detail_draws_,
+        uint32_t(sample_counts->Total_A), uint32_t(sample_counts->Total_B),
+        uint32_t(sample_counts->ZPass_A), uint32_t(sample_counts->ZPass_B),
+        uint32_t(sample_counts->ZFail_A), uint32_t(sample_counts->ZFail_B));
+  }
+
+  if (!zpd_mode_known_) {
+    UpdateZPDMode();
+  }
+  CloseZPDSegment();
   ProcessCompletedZPDQueries();
-  if (!is_end) {
-    // D3D subtracts the begin report from the end report.
-    std::memset(sample_counts, 0, sizeof(*sample_counts));
-    zpd_query_ = {};
-    zpd_query_active_ = true;
-    zpd_compile_pending_at_begin_ = draw_stats_.compile_pending;
-    if (metal_perf_counters.frame_detail_frames.load(
-            std::memory_order_relaxed)) {
-      XELOGI("Frame detail query begin at {:08X} after draw {}",
-             sample_count_addr, frame_detail_draws_);
+  const bool frame_detail =
+      metal_perf_counters.frame_detail_frames.load(std::memory_order_relaxed) !=
+      0;
+
+  if (zpd_mode_ != OcclusionQueryMode::kFake &&
+      (!UseSpirvCrossPath() ||
+       !zpd_visibility_pool_.EnsureInitialized(device_, 4096))) {
+    // No visibility results: fake for the rest of the session.
+    XELOGW("Metal: occlusion queries can't be counted here, faking them");
+    FlushZPDReports();
+    zpd_force_fake_ = true;
+    zpd_mode_ = OcclusionQueryMode::kFake;
+  }
+
+  if (zpd_mode_ == OcclusionQueryMode::kFake) {
+    // As upstream: the running counter grows by a made-up visible count that
+    // walks down from the upper to the lower threshold.
+    if (cvars::query_occlusion_sample_lower_threshold < 0) {
+      return true;
+    }
+    zpd_fake_samples_ =
+        zpd_fake_samples_ <= uint32_t(std::max<int32_t>(
+                                 cvars::query_occlusion_sample_lower_threshold,
+                                 0))
+            ? uint32_t(std::max<int32_t>(
+                  cvars::query_occlusion_sample_upper_threshold, 0))
+            : zpd_fake_samples_ - 1;
+    zpd_sample_counter_ += zpd_fake_samples_;
+    zpd_speculative_counter_ = zpd_sample_counter_;
+    WriteZPDReport(address, zpd_sample_counter_);
+    if (frame_detail) {
+      XELOGI("Frame detail query report at {:08X} after draw {} (faked)",
+             address, frame_detail_draws_);
     }
     return true;
   }
 
-  MetalZPDQuery query;
-  if (zpd_query_active_) {
-    query = std::move(zpd_query_);
-    zpd_query_active_ = false;
-    if (draw_stats_.compile_pending != zpd_compile_pending_at_begin_) {
-      query.inexact = true;
-    }
+  // The report counts the draws since the previous one (up to the end of the
+  // frame that one was in).
+  MetalZPDReport report = std::move(zpd_current_);
+  zpd_current_ = {};
+  report.address = address;
+  report.submission = submission_current_;
+  report.ordinal = zpd_frame_reports_++;
+  if (report.slots.empty()) {
+    // Nothing counted: no samples (or, inexact, unknown), known now.
+    report.resolved = true;
+  }
+  if (zpd_mode_ == OcclusionQueryMode::kStrict) {
+    report.awaited = pending;
   } else {
-    query.inexact = true;
-  }
-  if (zpd_results_by_address_.size() >= 4096 &&
-      !zpd_results_by_address_.count(sample_count_addr)) {
-    zpd_results_by_address_.clear();
-  }
-  std::pair<uint32_t, uint64_t>& address_result =
-      zpd_results_by_address_[sample_count_addr];
-  query.address = sample_count_addr;
-  query.ticket = ++zpd_query_ends_;
-  address_result.second = query.ticket;
-  query.ordinal = zpd_frame_query_ends_++;
-  if (query.ordinal >= zpd_results_by_ordinal_.size() && query.ordinal < 4096) {
-    zpd_results_by_ordinal_.resize(query.ordinal + 1, UINT32_MAX);
-  }
-  uint32_t samples = 0;
-  if (query.slots.empty() && !query.inexact) {
-    // Nothing was drawn: no samples, known now.
-    address_result.first = 0;
-    if (query.ordinal < zpd_results_by_ordinal_.size()) {
-      zpd_results_by_ordinal_[query.ordinal] = 0;
+    // A guess now, corrected when the GPU is done: the last delta at this
+    // address, or at this place in the frame if that has been closer, else
+    // visible. Fast doesn't guess a last delta of zero again (stale zeroes
+    // make culled objects pop), fast-alt does (better for effects that need
+    // exact visibility).
+    auto address_it = zpd_deltas_by_address_.find(address);
+    if (address_it != zpd_deltas_by_address_.end()) {
+      report.address_guess = address_it->second;
     }
-    metal_perf_counters.zpd_queries_measured.fetch_add(
-        1, std::memory_order_relaxed);
-    metal_perf_counters.zpd_queries_hidden.fetch_add(1,
-                                                     std::memory_order_relaxed);
-  } else {
-    // Unknown until the GPU is done: guess the last count at this address,
-    // or at this place in the frame if that has been closer, or visible.
-    query.address_guess = std::max<uint32_t>(address_result.first, 1);
-    if (query.ordinal < zpd_results_by_ordinal_.size()) {
-      query.ordinal_guess = zpd_results_by_ordinal_[query.ordinal];
+    if (report.ordinal < zpd_deltas_by_ordinal_.size()) {
+      report.ordinal_guess = zpd_deltas_by_ordinal_[report.ordinal];
     }
-    samples = zpd_ordinal_score_ > 0 && query.ordinal_guess != UINT32_MAX
-                  ? std::max<uint32_t>(query.ordinal_guess, 1)
-                  : query.address_guess;
-    query.guess = samples;
-    query.submission = submission_current_;
-    zpd_queries_in_flight_.push_back(std::move(query));
+    auto usable = [this](uint64_t guess) {
+      return guess != UINT64_MAX &&
+             (guess || zpd_mode_ == OcclusionQueryMode::kFastAlt);
+    };
+    uint64_t guess = 1;
+    if (report.resolved && !report.inexact) {
+      guess = 0;
+    } else if (zpd_ordinal_score_ > 0 && usable(report.ordinal_guess)) {
+      guess = report.ordinal_guess;
+    } else if (usable(report.address_guess)) {
+      guess = report.address_guess;
+    }
+    report.speculative = true;
+    report.speculative_delta = guess;
+    zpd_speculative_counter_ += guess;
+    report.speculative_value = zpd_speculative_counter_;
+    WriteZPDReport(address, report.speculative_value);
   }
-  sample_counts->Total_A = samples;
-  sample_counts->Total_B = 0;
-  sample_counts->ZFail_A = 0;
-  sample_counts->ZFail_B = 0;
-  sample_counts->StencilFail_A = 0;
-  sample_counts->StencilFail_B = 0;
-  sample_counts->ZPass_B = 0;
-  // The lane D3D waits on, last.
-  std::atomic_thread_fence(std::memory_order_release);
-  sample_counts->ZPass_A = samples;
-  if (metal_perf_counters.frame_detail_frames.load(std::memory_order_relaxed)) {
+  if (frame_detail) {
     XELOGI(
-        "Frame detail query end at {:08X} after draw {}: wrote {} (0 if "
-        "nothing was drawn, else a guess)",
-        sample_count_addr, frame_detail_draws_, samples);
+        "Frame detail query report at {:08X} after draw {}{}: {} slots, {}",
+        address, frame_detail_draws_, pending ? " (query end)" : "",
+        report.slots.size(),
+        report.speculative
+            ? fmt::format("guessed {} more samples",
+                          report.speculative_delta)
+            : std::string("written once counted"));
   }
+  zpd_awaited_reports_ += report.awaited;
+  ++zpd_queued_by_address_[address];
+  zpd_reports_.push_back(std::move(report));
+  zpd_measuring_ = true;
+  if (zpd_reports_.size() > 8192) {
+    // Something keeps the GPU from finishing (in the background): don't grow.
+    FlushZPDReports();
+    zpd_measuring_ = true;
+  }
+  RetireZPDReports();
   return true;
 }
 
-void MetalCommandProcessor::ProcessCompletedZPDQueries() {
-  if (zpd_queries_in_flight_.empty()) {
+void MetalCommandProcessor::UpdateZPDMode() {
+  const OcclusionQueryMode mode =
+      zpd_force_fake_ ? OcclusionQueryMode::kFake : GetOcclusionQueryMode();
+  if (zpd_mode_known_ && mode == zpd_mode_) {
+    return;
+  }
+  if (zpd_mode_known_) {
+    // Queued reports retire with what's known under the old mode.
+    XELOGI("Metal: occlusion queries switched from {} to {}",
+           GetOcclusionQueryModeName(zpd_mode_),
+           GetOcclusionQueryModeName(mode));
+    FlushZPDReports();
+  } else {
+    XELOGI("Metal: occlusion queries: {}", GetOcclusionQueryModeName(mode));
+  }
+  zpd_mode_ = mode;
+  zpd_mode_known_ = true;
+}
+
+void MetalCommandProcessor::CloseZPDSegment() {
+  if (!zpd_segment_open_) {
+    return;
+  }
+  zpd_segment_open_ = false;
+  if (current_render_encoder_ && !zpd_current_.slots.empty()) {
+    // Disabled at the slot's own offset: the offset given is still written by
+    // the pass, so 0 would clear slot 0.
+    current_render_encoder_->setVisibilityResultMode(
+        MTL::VisibilityResultModeDisabled,
+        NS::UInteger(zpd_current_.slots.back().first) * sizeof(uint64_t));
+  }
+}
+
+void MetalCommandProcessor::WriteZPDReport(uint32_t address, uint64_t value) {
+  auto* guest =
+      memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(address);
+  if (!guest) {
+    return;
+  }
+  // As upstream: split evenly across the A and B lanes, which D3D sums (one
+  // game masks each to 24 bits first, 425307EC), low 32 bits only. Only ZPass
+  // is counted, so Total is ZPass. GetData waits on the ZPass lanes and
+  // QueryBatch on ZPass_A or StencilFail_B, so those go last.
+  const uint32_t lane_b = uint32_t(value) >> 1;
+  const uint32_t lane_a = uint32_t(value) - lane_b;
+  guest->Total_A = lane_a;
+  guest->Total_B = lane_b;
+  guest->ZFail_A = 0;
+  guest->ZFail_B = 0;
+  xenos::xe_gpu_depth_sample_counts values = {};
+  values.ZPass_A = lane_a;
+  values.ZPass_B = lane_b;
+  std::atomic_thread_fence(std::memory_order_release);
+  std::memcpy(
+      &guest->ZPass_A, &values.ZPass_A,
+      sizeof(values) - offsetof(xenos::xe_gpu_depth_sample_counts, ZPass_A));
+}
+
+void MetalCommandProcessor::ResolveZPDReports() {
+  if (zpd_reports_.empty()) {
     return;
   }
   const uint64_t completed = GetCompletedSubmission();
@@ -9026,84 +9152,265 @@ void MetalCommandProcessor::ProcessCompletedZPDQueries() {
       texture_cache_ ? uint64_t(texture_cache_->draw_resolution_scale_x()) *
                            texture_cache_->draw_resolution_scale_y()
                      : 1;
-  while (!zpd_queries_in_flight_.empty() &&
-         zpd_queries_in_flight_.front().submission <= completed) {
-    const MetalZPDQuery& query = zpd_queries_in_flight_.front();
+  for (MetalZPDReport& report : zpd_reports_) {
+    if (report.resolved) {
+      continue;
+    }
+    if (report.submission > completed) {
+      // Later reports are in the same or later command buffers.
+      break;
+    }
     uint64_t samples = 0;
-    bool counted = !query.inexact;
-    for (const auto& [slot_index, slot_generation] : query.slots) {
+    for (const auto& [slot_index, slot_generation] : report.slots) {
       uint64_t slot_samples = 0;
       if (zpd_visibility_pool_.IsGenerationCurrent(slot_index,
                                                    slot_generation) &&
           zpd_visibility_pool_.Read(slot_index, slot_samples)) {
         samples += slot_samples;
       } else {
-        counted = false;
+        report.inexact = true;
       }
       zpd_visibility_pool_.Release(slot_index, slot_generation);
     }
-    if (query.address && !counted) {
+    report.slots.clear();
+    if (scale_area > 1 && samples) {
+      samples = std::max<uint64_t>(1, (samples + scale_area / 2) / scale_area);
+    }
+    report.delta = samples;
+    report.resolved = true;
+  }
+}
+
+void MetalCommandProcessor::RetireZPDReports() {
+  bool rebase = false;
+  // The guest still has the value written last, not a new query's sentinel.
+  auto guest_holds = [this](uint32_t address, uint64_t value) {
+    const auto* guest =
+        memory_->TranslatePhysical<const xenos::xe_gpu_depth_sample_counts*>(
+            address);
+    const uint32_t lane_b = uint32_t(value) >> 1;
+    return guest && guest->ZPass_A == uint32_t(value) - lane_b &&
+           guest->ZPass_B == lane_b;
+  };
+  while (!zpd_reports_.empty() && zpd_reports_.front().resolved) {
+    MetalZPDReport& report = zpd_reports_.front();
+    uint64_t delta = report.delta;
+    if (report.inexact) {
+      // A draw it counts was skipped or found no slot, or the GPU didn't
+      // finish in time: the guess the guest has is the better answer, or at
+      // least one visible sample so culling doesn't flash hidden.
+      delta = report.speculative ? report.speculative_delta
+                                 : std::max<uint64_t>(delta, 1);
       metal_perf_counters.zpd_queries_guessed.fetch_add(
           1, std::memory_order_relaxed);
-    } else if (query.address) {
-      if (scale_area > 1 && samples) {
-        samples =
-            std::max<uint64_t>(1, (samples + scale_area / 2) / scale_area);
-      }
-      const uint32_t count = uint32_t(std::min<uint64_t>(samples, UINT32_MAX));
+    } else {
       metal_perf_counters.zpd_queries_measured.fetch_add(
           1, std::memory_order_relaxed);
-      if (!count) {
+      if (!delta) {
         metal_perf_counters.zpd_queries_hidden.fetch_add(
             1, std::memory_order_relaxed);
       }
-      if (query.ordinal_guess != UINT32_MAX) {
+      if (report.speculative && report.ordinal_guess != UINT64_MAX &&
+          report.address_guess != UINT64_MAX) {
         // Score the two guesses against the count, within -8...8.
-        auto miss = [count](uint32_t guess) {
-          return guess > count ? guess - count : count - guess;
+        auto miss = [delta](uint64_t guess) {
+          return guess > delta ? guess - delta : delta - guess;
         };
-        const uint32_t ordinal_miss =
-            miss(std::max<uint32_t>(query.ordinal_guess, 1));
-        const uint32_t address_miss = miss(query.address_guess);
+        const uint64_t ordinal_miss = miss(report.ordinal_guess);
+        const uint64_t address_miss = miss(report.address_guess);
         if (ordinal_miss < address_miss) {
           zpd_ordinal_score_ = std::min(zpd_ordinal_score_ + 1, 8);
         } else if (address_miss < ordinal_miss) {
           zpd_ordinal_score_ = std::max(zpd_ordinal_score_ - 1, -8);
         }
       }
-      if (query.ordinal < zpd_results_by_ordinal_.size()) {
-        zpd_results_by_ordinal_[query.ordinal] = count;
+      if (zpd_deltas_by_address_.size() >= 4096 &&
+          !zpd_deltas_by_address_.count(report.address)) {
+        zpd_deltas_by_address_.clear();
       }
-      auto address_result = zpd_results_by_address_.find(query.address);
-      if (address_result != zpd_results_by_address_.end()) {
-        address_result->second.first = count;
-        // Only over the guess of the address's latest query, if the guest
-        // has not written the address since (to begin another query).
-        auto* sample_counts =
-            memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(
-                query.address);
-        if (address_result->second.second == query.ticket &&
-            count != query.guess && sample_counts->ZPass_A == query.guess &&
-            sample_counts->Total_A == query.guess) {
-          sample_counts->Total_A = count;
-          std::atomic_thread_fence(std::memory_order_release);
-          sample_counts->ZPass_A = count;
-          metal_perf_counters.zpd_queries_corrected.fetch_add(
-              1, std::memory_order_relaxed);
+      zpd_deltas_by_address_[report.address] = delta;
+      if (report.ordinal < 4096) {
+        if (report.ordinal >= zpd_deltas_by_ordinal_.size()) {
+          zpd_deltas_by_ordinal_.resize(report.ordinal + 1, UINT64_MAX);
         }
-        if (metal_perf_counters.frame_detail_frames.load(
-                std::memory_order_relaxed)) {
-          XELOGI(
-              "Frame detail query at {:08X} counted {} (guessed {}; query {} "
-              "of the frame, by address {}, by place {}, score {})",
-              query.address, count, query.guess, query.ordinal,
-              query.address_guess, int64_t(int32_t(query.ordinal_guess)),
-              zpd_ordinal_score_);
-        }
+        zpd_deltas_by_ordinal_[report.ordinal] = delta;
       }
     }
-    zpd_queries_in_flight_.pop_front();
+    zpd_sample_counter_ += delta;
+    // A later queued report at the same address writes it after this one.
+    auto queued_it = zpd_queued_by_address_.find(report.address);
+    const bool written_later =
+        queued_it != zpd_queued_by_address_.end() && queued_it->second > 1;
+    if (!report.speculative) {
+      if (!written_later) {
+        WriteZPDReport(report.address, zpd_sample_counter_);
+      }
+    } else if (report.speculative_value != zpd_sample_counter_) {
+      rebase = true;
+      if (!written_later &&
+          guest_holds(report.address, report.speculative_value)) {
+        WriteZPDReport(report.address, zpd_sample_counter_);
+        metal_perf_counters.zpd_queries_corrected.fetch_add(
+            1, std::memory_order_relaxed);
+      }
+    }
+    if (cvars::occlusion_query_log ||
+        metal_perf_counters.frame_detail_frames.load(
+            std::memory_order_relaxed)) {
+      XELOGI(
+          "Frame detail query report at {:08X} counted {}{} (guessed {}; "
+          "report {} of the frame, by address {}, by place {}, score {}), "
+          "counter {}",
+          report.address, report.delta, report.inexact ? " inexactly" : "",
+          report.speculative ? int64_t(report.speculative_delta) : -1,
+          report.ordinal, int64_t(report.address_guess),
+          int64_t(report.ordinal_guess), zpd_ordinal_score_,
+          zpd_sample_counter_);
+    }
+    if (queued_it != zpd_queued_by_address_.end() && !--queued_it->second) {
+      zpd_queued_by_address_.erase(queued_it);
+    }
+    if (report.awaited) {
+      assert_not_zero(zpd_awaited_reports_);
+      --zpd_awaited_reports_;
+    }
+    zpd_reports_.pop_front();
   }
+  if (rebase) {
+    // Later guesses build on the corrected counter.
+    uint64_t running = zpd_sample_counter_;
+    for (MetalZPDReport& report : zpd_reports_) {
+      running += report.speculative_delta;
+      if (report.speculative_value != running) {
+        auto queued_it = zpd_queued_by_address_.find(report.address);
+        // Only the last queued report at an address is written here; the
+        // earlier ones are overwritten by it already.
+        bool last_at_address = true;
+        if (queued_it != zpd_queued_by_address_.end() &&
+            queued_it->second > 1) {
+          last_at_address = false;
+          for (auto it = zpd_reports_.rbegin(); it != zpd_reports_.rend();
+               ++it) {
+            if (it->address == report.address) {
+              last_at_address = &*it == &report;
+              break;
+            }
+          }
+        }
+        if (last_at_address &&
+            guest_holds(report.address, report.speculative_value)) {
+          WriteZPDReport(report.address, running);
+        }
+        report.speculative_value = running;
+      }
+    }
+    zpd_speculative_counter_ = running;
+  } else if (zpd_reports_.empty()) {
+    zpd_speculative_counter_ = zpd_sample_counter_;
+  }
+}
+
+void MetalCommandProcessor::AwaitZPDReports() {
+  if (zpd_mode_ != OcclusionQueryMode::kStrict || !zpd_awaited_reports_) {
+    return;
+  }
+  ProcessCompletedZPDQueries();
+  // The first report the guest waits on, and every one before it, which
+  // must be written first.
+  size_t awaited_index = SIZE_MAX;
+  for (size_t i = 0; i < zpd_reports_.size(); ++i) {
+    if (zpd_reports_[i].awaited) {
+      awaited_index = i;
+      break;
+    }
+  }
+  if (awaited_index == SIZE_MAX) {
+    return;
+  }
+  const uint64_t target = zpd_reports_[awaited_index].submission;
+  if (target > GetCompletedSubmission()) {
+    if (current_command_buffer_ && target >= submission_current_) {
+      EndCommandBuffer();
+    }
+    // Bounded, so a GPU iOS has stopped (in the background) can't hold the
+    // game up: past it, the reports get at least one visible sample.
+    constexpr auto kMaxWait = std::chrono::milliseconds(100);
+    const auto wait_start = std::chrono::steady_clock::now();
+    uint32_t spins = 0;
+    while (GetCompletedSubmission() < target) {
+      if (std::chrono::steady_clock::now() - wait_start >= kMaxWait) {
+        break;
+      }
+      if (++spins < 64) {
+        std::this_thread::yield();
+      } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+    }
+    const uint64_t waited_us = MetalPerfMicrosecondsSince(wait_start);
+    metal_perf_counters.zpd_strict_waits.fetch_add(1,
+                                                   std::memory_order_relaxed);
+    metal_perf_counters.zpd_strict_wait_us.fetch_add(
+        waited_us, std::memory_order_relaxed);
+    if (cvars::occlusion_query_log) {
+      XELOGI("ZPD: strict wait for command buffer {} took {} us", target,
+             waited_us);
+    }
+    ProcessCompletedSubmissions();
+  }
+  ResolveZPDReports();
+  if (GetCompletedSubmission() < target) {
+    static bool timeout_logged = false;
+    if (!timeout_logged) {
+      timeout_logged = true;
+      XELOGW(
+          "Metal: the GPU didn't count an occlusion query in 100 ms; "
+          "reporting it visible");
+    }
+    for (size_t i = 0; i <= awaited_index && i < zpd_reports_.size(); ++i) {
+      MetalZPDReport& report = zpd_reports_[i];
+      if (!report.resolved) {
+        for (const auto& [slot_index, slot_generation] : report.slots) {
+          zpd_visibility_pool_.Release(slot_index, slot_generation);
+        }
+        report.slots.clear();
+        report.resolved = true;
+        report.inexact = true;
+      }
+    }
+  }
+  RetireZPDReports();
+}
+
+void MetalCommandProcessor::FlushZPDReports() {
+  CloseZPDSegment();
+  ResolveZPDReports();
+  for (MetalZPDReport& report : zpd_reports_) {
+    if (!report.resolved) {
+      for (const auto& [slot_index, slot_generation] : report.slots) {
+        zpd_visibility_pool_.Release(slot_index, slot_generation);
+      }
+      report.slots.clear();
+      report.resolved = true;
+      report.inexact = true;
+    }
+  }
+  RetireZPDReports();
+  for (const auto& [slot_index, slot_generation] : zpd_current_.slots) {
+    zpd_visibility_pool_.Release(slot_index, slot_generation);
+  }
+  zpd_current_ = {};
+  zpd_measuring_ = false;
+  zpd_queued_by_address_.clear();
+  zpd_awaited_reports_ = 0;
+}
+
+void MetalCommandProcessor::ProcessCompletedZPDQueries() {
+  if (zpd_reports_.empty()) {
+    return;
+  }
+  ResolveZPDReports();
+  RetireZPDReports();
 }
 
 void MetalCommandProcessor::EnsureCommandBufferAutoreleasePool() {
@@ -9315,11 +9622,10 @@ void MetalCommandProcessor::BeginCommandBuffer() {
       current_render_pass_descriptor_ != pass_descriptor) {
     EndRenderEncoder();
   }
-  // occlusion_query_enable: a query counts only in a render encoder created
-  // with the visibility buffer, so one created before the query began is
-  // restarted.
-  const bool zpd_pass = zpd_query_active_ && !zpd_query_.inexact &&
-                        zpd_visibility_pool_.is_initialized();
+  // occlusion_query: a report counts only in a render encoder created with
+  // the visibility buffer, so one created before the report is restarted.
+  const bool zpd_pass =
+      IsZPDCounting() && zpd_visibility_pool_.is_initialized();
   if (current_render_encoder_ && zpd_pass &&
       !render_encoder_has_zpd_visibility_) {
     EndRenderEncoder();

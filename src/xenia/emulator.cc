@@ -118,6 +118,7 @@ DECLARE_bool(force_mount_devkit);
 // Logged at launch: settings the owner's test runs compare.
 DECLARE_bool(context_promote_vec128);
 DECLARE_bool(occlusion_query_enable);
+DECLARE_string(occlusion_query);
 DECLARE_bool(native_stencil_value_output);
 DECLARE_bool(skip_unchanged_render_target_transfers);
 DECLARE_bool(clear_quad_skip_transfers);
@@ -2276,12 +2277,13 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   // The config dump at startup shows the config file as it was then; these
   // are the values the title starts with, after any change in the app.
   XELOGI(
-      "Settings at launch: context_promote_vec128 {}, occlusion_query_enable "
-      "{}, native_stencil_value_output {}, "
+      "Settings at launch: context_promote_vec128 {}, occlusion_query \"{}\" "
+      "(occlusion_query_enable {}), native_stencil_value_output {}, "
       "skip_unchanged_render_target_transfers {}, msaa_samples_as_pixels {}, "
       "clear_quad_skip_transfers {}, clear_quad_constant_fills {}, "
       "clear_quad_dontcare_loads {}, strip_merge {}, strip_merge_log {}",
-      cvars::context_promote_vec128, cvars::occlusion_query_enable,
+      cvars::context_promote_vec128, cvars::occlusion_query,
+      cvars::occlusion_query_enable,
       cvars::native_stencil_value_output,
       cvars::skip_unchanged_render_target_transfers,
       cvars::msaa_samples_as_pixels, cvars::clear_quad_skip_transfers,
