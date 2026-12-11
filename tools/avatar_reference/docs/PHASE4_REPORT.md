@@ -553,3 +553,39 @@ So xam is the system-side avatar runtime that games reach through xam's XAvatar*
 - an HLE implementation of those ordinals built on the decoders in this folder, which match xam's library.
 
 Next step: map xam's XAvatar export ordinals (`dash_import_ordinals.txt` method, or Xenia's xam export table) to these functions in Ghidra.
+
+## 13. Boot animation (bootanim.xex): can users pick it?
+
+**Where it is:** in the update package `$SystemUpdate\su20076000_00000000` (STFS), file `$flash_bootanim.xex` (397 KB, LZX). The console's flash has the same module as `System\bootanim.xex`. Unpacked image: `pe\bootanim.pe` (639 KB, base 0x98000000).
+
+**What it is:**
+- A small stand-alone DLL: `bootanim.dll`, module flags 0x9 (title + DLL).
+  - It has no entry point (PE entry RVA 0, no XEX entry header) and no exports.
+  - The kernel starts it at boot by its own mechanism. A 12-byte `.XBMOVIE` section (0, 0x1800, 0x1800) is the likely hook descriptor.
+- **Imports xboxkrnl only:** 109 ordinals, no xam.
+- **Statically linked:** D3D9, XAUD (XAudio), XAPILIB and LIBCMT, all 17559.
+
+**Size:**
+
+| Part | Size |
+|---|---|
+| `.text` | 304 KB, 661 functions (.pdata), most of it the D3D9 runtime |
+| `.rdata` | 46 KB, holding 17 embedded Xenos shader microcode blobs |
+| `.data` | 131 KB, with only ~3,000 plausible floats (~12 KB of tables) |
+
+**Scene data:**
+- No meshes or textures in any container format: no STRB, XPR, DDS, PNG or XUI. Texture names (`GlwTex1..6`, `ScrTex`, `TextureMapSampler0/1`) and light constants (`dirLights`, `spotLights`, `vLightDir`, `mLightProj`) show that glow textures, geometry and motion are built in code from small float tables.
+- The scene does **not** reuse the avatar STRB format.
+
+**Audio:** one XEX resource `audio`: RIFF/WAVE, format 0x165 (XMA), 48 kHz, 137 KB `data` with a `seek` chunk.
+
+**Two routes for XeniOS, with effort estimates:**
+
+| | (a) Run bootanim itself in the emulator before the launcher | (b) Decode and redraw natively |
+|---|---|---|
+| Work | Load the user's `$flash_bootanim.xex` from the imported `$SystemUpdate`; reproduce how xboxkrnl starts it (find its start routine: `.XBMOVIE` and the thread it creates); make sure Xenia's kernel HLE covers its 109 ordinals (mostly memory/threading, Vd* graphics, XMA/XAudio, which Xenia already implements for games); run it for its duration, then hand over to the launcher UI. | Reverse the app code (~100–200 non-D3D functions) in Ghidra; translate the 17 Xenos shaders offline with Xenia's shader translator to MSL; extract the float tables; re-implement the timeline in Metal; decode the XMA audio (Xenia's XMA decoder / ffmpeg) to PCM at import time. |
+| Effort | **~3–6 days**, mostly the start/stop hook and any missing ordinals. Low art-fidelity risk, since it is the real code. | **~3–5 weeks**, with fidelity risk (timing, glow and post-process passes). |
+| Runtime cost | needs the JIT/interpreter and GPU emulation up before the UI. Fine on TrollStore JIT builds, slow without JIT. | none at boot |
+| Version choice | any `$SystemUpdate` the user imports supplies its own bootanim.xex, so "pick the boot animation" means "pick which imported update to run it from" | needs a separate decode per dashboard version, if the scene ever changed |
+
+**Recommendation:** route (a). Add a setting "Boot animation: Off / From imported system update". Fall back to Off when there is no JIT. Keep route (b) only as a fallback for non-JIT devices, perhaps as pre-recorded video plus decoded audio captured from route (a).
