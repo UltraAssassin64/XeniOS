@@ -4839,8 +4839,7 @@ here: the exports and extracted packages are Microsoft content.
   adds 36 named clips (Run_On_Turn_*, Turn/Run_Off, idle waves, purchase, closet,
   creator pick-me) and a "Controller" prop; its palettes solve the colour slots
   (5 eye shadow, 6 facial hair, 7/8 facial-feature colours). The C++ port no longer waits
-  on dumps; next step is M's go. AvatarEditor.xex is NOT in the system update download,
-  so those 36 clips are console-dump-only extras.
+  on dumps; next step is M's go. AvatarEditor.xex is also in the 17559 update download.
 - Where things are in `$SystemUpdate`: PIRS FFFE07DF00000002 = AvatarAssetPack.toc (+Legacy
   V1, first 44 entries); FFFE07DF00000006 DashPack = sign-in sleepy clips (Sleep_Sheep_Loop
   holds mesh+rig+clip); su20076000_00000000 = LZX flash images (xam, dash, signin,
