@@ -78,6 +78,12 @@ project("xenia-app")
       "../ui/boot_video_ios.mm",
       "../ui/ui_sounds_ios.mm",
       "../ui/windowed_app_main_ios.mm",
+      "../ui/avatar/avatar_compose.cc",
+      "../ui/avatar/avatar_data.cc",
+      "../ui/avatar/avatar_view_ios.mm",
+      "../ui/avatar/signin_screen_ios.mm",
+      "../ui/avatar/system_update.cc",
+      "../ui/avatar/system_update_page_ios.mm",
       "xenia_main_ios.mm",
     })
     -- iOS uses native UIKit, not the Qt-based desktop emulator window.
@@ -259,6 +265,7 @@ project("xenia-app")
       "MetalKit.framework",
       "PhotosUI.framework",
       "QuartzCore.framework",
+      "SceneKit.framework",
       "UIKit.framework",
       "UniformTypeIdentifiers.framework",
       -- SDL audio (CoreAudio backend).

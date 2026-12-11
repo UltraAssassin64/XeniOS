@@ -191,6 +191,11 @@ class IOSProfileService {
                                                 const std::string& cpu_key,
                                                 std::string* message) = 0;
   virtual bool RemoveConsoleKey() = 0;
+
+  // ---- Avatars (avatar/avatar_compose.h).
+  // The profile's avatar manifest (dashboard setting 0x63E80044,
+  // XPROFILE_GAMERCARD_AVATAR_INFO_1); empty when it has no avatar.
+  virtual std::vector<uint8_t> GetAvatarManifest(uint64_t xuid) = 0;
 };
 
 // A storage device offered by a game's device selector.

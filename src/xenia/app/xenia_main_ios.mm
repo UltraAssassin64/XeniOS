@@ -197,6 +197,7 @@ class EmulatorAppIOS final : public xe::ui::WindowedApp {
     ui::IOSConsoleKeyResult InstallConsoleKey(const std::string& path, const std::string& cpu_key,
                                               std::string* message) override;
     bool RemoveConsoleKey() override;
+    std::vector<uint8_t> GetAvatarManifest(uint64_t xuid) override;
 
    private:
     kernel::xam::ProfileManager* manager() const;
@@ -362,6 +363,17 @@ bool EmulatorAppIOS::ProfileService::WithProfile(
   }
   profiles->DismountProfile(xuid);
   return true;
+}
+
+std::vector<uint8_t> EmulatorAppIOS::ProfileService::GetAvatarManifest(uint64_t xuid) {
+  std::vector<uint8_t> manifest;
+  WithProfile(xuid, [&manifest](kernel::xam::UserProfile& profile) {
+    // XPROFILE_GAMERCARD_AVATAR_INFO_1.
+    auto& gpd = const_cast<kernel::xam::GpdInfoProfile&>(profile.dashboard_gpd());
+    const auto data = gpd.GetSettingData(0x63E80044);
+    manifest.assign(data.begin(), data.end());
+  });
+  return manifest;
 }
 
 bool EmulatorAppIOS::ProfileService::GetProfile(uint64_t xuid,

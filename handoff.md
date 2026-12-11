@@ -4820,6 +4820,92 @@ waits ended by objects nobody marked are logged as "an unmarked <type>".
 - Planned, not built: theme following the system appearance; the
   360-style sign-in screen after boot (Always / Until first sign-in / Never).
 
+## Xbox 360 avatars: research status (owner's request, 2026-12-02 to 2026-12-10)
+
+Research only, no app code yet. Plan doc: https://claude.ai/artifact/1inMFWeku2kTVy67kmaqhP
+(sections "Decisions" onward). Full write-up and Python reference decoders:
+PHASE4_REPORT.md in the owner's `Documents\XeniOS-avatar-research` (copied from the
+research scratch folder; section 11 is the C++ porting spec). Never commit those files
+here: the exports and extracted packages are Microsoft content.
+
+- Decisions (M): skip the .glb-import route; decode real console assets. Source = the
+  official 17559 system update the user downloads from Xbox Support ("Copy to a USB flash
+  drive"); the app finds `$SystemUpdate` in the picked zip or folder. We ship no Microsoft
+  files. Our own loader/renderer/sign-in; never run the console's dashboard code.
+  Sign-in screen setting: Always / Until first sign-in (default) / Never.
+- Console dump (M, 2026-12-10, dashboard 2.0.17511): avatarcore.xex and avatarsyscore.xex
+  do not exist on M's console; xam only lists them as optional modules. The avatar code is
+  linked into dash.xex and AvatarEditor.xex, so nothing more needs dumping. AvatarEditor
+  adds 36 named clips (Run_On_Turn_*, Turn/Run_Off, idle waves, purchase, closet,
+  creator pick-me) and a "Controller" prop; its palettes solve the colour slots
+  (5 eye shadow, 6 facial hair, 7/8 facial-feature colours). The C++ port no longer waits
+  on dumps; next step is M's go. AvatarEditor.xex is also in the 17559 update download.
+- Where things are in `$SystemUpdate`: PIRS FFFE07DF00000002 = AvatarAssetPack.toc (+Legacy
+  V1, first 44 entries); FFFE07DF00000006 DashPack = sign-in sleepy clips (Sleep_Sheep_Loop
+  holds mesh+rig+clip); su20076000_00000000 = LZX flash images (xam, dash, signin,
+  bootanim). dash.xex links the avatar library and holds the skeletons.
+- Profile: avatar manifest is dashboard setting 0x63E80044 (1000 B); items =
+  `IIII TTTT c1c8f109a19cb2e0 MASK`. TOC item ID = record position + gender field
+  (1 male, 2 female, 3 both); a record's data pointer is in the NEXT record (off-by-one
+  trap). All 16 of M's items resolve.
+- Formats solved: STRB container; bitstream LSB-first from LE u32; animation channel
+  table (3,950 B at 0x70, 71 bones last-first, T/R/S tolerance+base+bit widths), fixed-size
+  frames, hex-lattice dequantisation (tolerance x (2, 2*sqrt6/3, sqrt3)), rotations as
+  quaternion logs; 5-field face track per clip; prop tracks in the same format. Meshes:
+  LZX chunks (32 KB window), 6 vertex formats (lattice position, 11:11:10 normal, 1-6 half
+  UV sets, 4 bones 0-70 with weights summing to 255, baked AO), bit-packed 10/11-bit
+  triangle lists. DXT1/DXT5 textures; face built from 6 layers; 9 head colour slots = the
+  profile's 9 colours, 3 tint slots per item. Face shapes / hiding templates = patches
+  (triangles to hide + replacement vertices tagged with the target vertex).
+- Skeleton: two 71-bone skeletons (parents + T-pose) in dash.xex; the newer matches the
+  meshes. No bone names exist anywhere; ours are descriptive.
+- Verified result: M's avatar exported as a textured GLB playing the real Wave (108 frames,
+  20 fps) with face, colours, chin/nose/ears and clothing hiding.
+- Open: one always-zero shader value (27), a near-constant 3-channel track (eye gaze?),
+  prop attach point (pelvis inferred; check with the Controller prop), left/right head
+  halves, shader order. The sign-in walk clip exists in no file; use Run_On/Turn clips.
+- Tools on M's PC: Ghidra 12.2 + XEXLoaderWV in C:\Users\<user>\Tools (JDK 22 already
+  installed). The XEX loader failed on dash.xex; load the LZX-unpacked PE image instead.
+- Later ideas (M): import of owned avatar item packages into a local library; an
+  in-emulator avatar editor saving to the manifest.
+
+## Xbox 360 avatars: C++ port and sign-in screen (2026-12-11)
+
+M chose "port + sign-in screen". Code in `src/xenia/ui/avatar/` (portable C++17 except
+the `_ios.mm` files):
+
+- `avatar_data.{h,cc}`: TOC (blob of record i is at record i+1), STRB walk, chunked LZX
+  (`LzxDecompress` is defined by the app in `avatar_view_ios.mm` on Xenia's
+  `lzx_decompress`, and by `tools/avatar_test/lzx_shim.cc`), meshes, DXT1/3/5 textures,
+  skeleton (+ `FindSkeletonInImage`, dash 17559 at image offset 0xF97A8), clips with face
+  tracks and prop tracks, patches, manifest.
+- `system_update.{h,cc}`: STFS reader, XEX unpack (none/basic/LZX), and the import:
+  `FFFE07DF00000002` -> `AvatarAssetPack.toc`, `dash.xex` (or `$flash_dash.xex`) ->
+  `skeleton.bin`, `FFFE07DF00000006` -> `dashpack/`, `su20076000_00000000` ->
+  `bootanim.xex` (kept for the boot-animation idea), `info.txt`. Stored in Application
+  Support/XeniOS/system_update (never in the repo or the app bundle).
+- `avatar_compose.{h,cc}`: manifest -> parts. The manifest lists worn items, then
+  defaults (Jeans, Power Tee...): an item whose component bits (mask & 0x3FFFFF) a worn
+  item already covers is dropped. Body/hair tinted from manifest colours by the tint mask;
+  head halves baked per (mouth, brow, eye) in UV0 space; vertex patches by target buffer
+  size; hiding templates "<name> Hiding Template" (also without "Male "/"Female ") hide
+  body triangles.
+- `avatar_view_ios.mm` (SceneKit, SCNSkinner on 71 bone nodes, inverse bind =
+  translate(-bind position), idle clip "Generic Idle"/"Generic Stand", "Animation Generic
+  Wave" on sign-in, face texture swapped per expression frame), `signin_screen_ios.mm`
+  (after the boot animation, Console theme only; cvar `ios_signin_screen`
+  always/first/never, default first; NSUserDefaults `XeniaSignInScreenDone`),
+  `system_update_page_ios.mm` (Settings > UI & Theme > Game Launch > Xbox 360 System
+  Update...).
+- `IOSProfileService::GetAvatarManifest` reads dashboard setting 0x63E80044.
+- Verified 2026-12-11 on M's PC with `tools/avatar_test` against the 17559 update and M's
+  manifest: every number equals the Python reference (branch `claude/avatar-reference`);
+  588 meshes, 187 face textures, 267 patches, 60 clips, 13 DashPack clips decode with 0
+  failures. Not yet seen on a device.
+- Open: clothing colour choice (first item colour, provisional), eye shadow and facial-hair
+  layers (0x10000/0x40000) not drawn, props in idle clips ignored, female body/head
+  fallback names guessed ("FemaleBody", "FemaleHead") for manifests without them.
+
 ## M's UI feedback round (2026-12-05)
 
 - Boot video fills the screen (aspect fill, edges cropped), comes up out of
