@@ -32,6 +32,7 @@
 #include "xenia/base/string_buffer.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/draw_util.h"
+#include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/metal/metal_primitive_processor.h"
 #include "xenia/gpu/metal/metal_render_target_cache.h"
 #include "xenia/gpu/metal/metal_shared_memory.h"
@@ -251,8 +252,8 @@ class MetalCommandProcessor : public CommandProcessor,
   bool CanEndSubmissionImmediately();
   void WaitForPendingCompletionHandlers();
   void ProcessCompletedSubmissions();
-  // occlusion_query_enable: writes the sample counts of guest occlusion
-  // queries whose command buffers completed.
+  // occlusion_query: resolves and writes the reports whose command buffers
+  // completed.
   void ProcessCompletedZPDQueries();
   // metal_frame_detail_log: logs the sampled values of resolve_probes_ whose
   // command buffers completed.
@@ -543,52 +544,108 @@ class MetalCommandProcessor : public CommandProcessor,
   // Keyed by the textures of color attachments 0-3, depth and stencil.
   std::map<std::array<MTL::Texture*, 6>, std::array<uint32_t, 4>>
       render_area_by_attachments_;
-  // occlusion_query_enable (SPIRV-Cross path): guest occlusion queries
-  // (EVENT_WRITE_ZPD) counted with Metal visibility results. A query counts
-  // in one pool slot per render pass it spans; at its end the guest gets a
-  // guess at once (the last count at the same address, or 1), corrected when
-  // its command buffer completes unless the guest re-armed the address.
-  struct MetalZPDQuery {
-    // Guest report the count goes to, 0 for none.
+  // occlusion_query (SPIRV-Cross path), as upstream XeniOS: every
+  // EVENT_WRITE_ZPD is a report of a running sample counter (D3D subtracts
+  // the report at a query's begin from the one at its end, and QueryBatch
+  // subtracts adjacent reports). A report counts the draws since the previous
+  // one, until the frame ends, in one visibility pool slot per render pass,
+  // and reports retire in order. Fake walks a made-up count; fast and
+  // fast-alt write a guess at once and correct it when the GPU is done;
+  // strict writes only real counts, and the command processor waits for one
+  // the guest is waiting on.
+  struct MetalZPDReport {
+    // Guest report address.
     uint32_t address = 0;
-    // The command buffer of its last segment.
+    // The command buffer of its last slot.
     uint64_t submission = 0;
-    // zpd_query_ends_ at its end, to correct only an address's latest query.
-    uint64_t ticket = 0;
-    // The count written at its end.
-    uint32_t guess = 0;
-    // Its place among the frame's query ends, and what the last count at its
-    // address and at its place predicted (UINT32_MAX: no count at that place
-    // yet), to keep whichever has been closer (zpd_ordinal_score_).
-    uint32_t ordinal = 0;
-    uint32_t address_guess = 0;
-    uint32_t ordinal_guess = UINT32_MAX;
-    // A draw was skipped for a pending compile or found no slot: keep guess.
+    // Samples counted, once resolved.
+    uint64_t delta = 0;
+    bool resolved = false;
+    // A draw it counts was skipped for a pending compile or found no slot.
     bool inexact = false;
+    // Strict: the guest put D3D's pending sentinel in the report.
+    bool awaited = false;
+    // Fast modes: the guess written at once.
+    bool speculative = false;
+    uint64_t speculative_delta = 0;
+    uint64_t speculative_value = 0;
+    // Its place among the frame's reports, and what the last count at its
+    // address and at its place predicted (UINT64_MAX: none yet), to keep
+    // whichever has been closer (zpd_ordinal_score_).
+    uint32_t ordinal = 0;
+    uint64_t address_guess = UINT64_MAX;
+    uint64_t ordinal_guess = UINT64_MAX;
     // {index, generation} of each slot.
     std::vector<std::pair<uint32_t, uint32_t>> slots;
   };
+  // Re-reads occlusion_query at a frame boundary (and the first report);
+  // a change retires every queued report under the old mode.
+  void UpdateZPDMode();
+  // The current report counts the draw being issued.
+  bool IsZPDCounting() const {
+    return zpd_mode_ != OcclusionQueryMode::kFake && zpd_measuring_ &&
+           !zpd_current_.inexact;
+  }
+  // A draw was skipped while its shaders compile: counts it, and the current
+  // report can't be counted exactly.
+  void NoteDrawSkippedForCompile() {
+    ++draw_stats_.compile_pending;
+    if (IsZPDCounting()) {
+      zpd_current_.inexact = true;
+    }
+  }
+  // Strict: a counted draw waits for its shaders to compile.
+  bool ZPDNeedsExactShaders() const {
+    return zpd_mode_ == OcclusionQueryMode::kStrict && IsZPDCounting();
+  }
+  // Waits for a shader or pipeline compile to finish (up to 2 s), for
+  // ZPDNeedsExactShaders.
+  bool WaitForMslCompileDone(MslShader::MslTranslation* shader,
+                             uint64_t pipeline_key);
+  // Closes the open slot of the current report, if any.
+  void CloseZPDSegment();
+  // Reads the slots of the queued reports whose command buffers completed.
+  void ResolveZPDReports();
+  // Writes the queued reports that can be written, in order.
+  void RetireZPDReports();
+  // Strict: waits for the GPU to count a report the guest is waiting on.
+  void AwaitZPDReports();
+  // Drops every slot and report, writing what is known (at least one visible
+  // sample) for those not counted yet.
+  void FlushZPDReports();
+  void WriteZPDReport(uint32_t address, uint64_t value);
   MetalZPDVisibilityPool zpd_visibility_pool_;
   // The current render encoder was created with the pool's buffer.
   bool render_encoder_has_zpd_visibility_ = false;
-  // A query began and has not ended; a slot is counting in this encoder.
-  bool zpd_query_active_ = false;
+  OcclusionQueryMode zpd_mode_ = OcclusionQueryMode::kFake;
+  bool zpd_mode_known_ = false;
+  // Visibility results aren't available: fake for the session.
+  bool zpd_force_fake_ = false;
+  // Between a report and the end of the frame: draws are counted.
+  bool zpd_measuring_ = false;
+  // A slot is counting in the current render encoder.
   bool zpd_segment_open_ = false;
-  MetalZPDQuery zpd_query_;
-  uint32_t zpd_compile_pending_at_begin_ = 0;
-  uint64_t zpd_query_ends_ = 0;
-  std::deque<MetalZPDQuery> zpd_queries_in_flight_;
-  // Per guest report address: {last count, ticket of its latest query}.
-  std::unordered_map<uint32_t, std::pair<uint32_t, uint64_t>>
-      zpd_results_by_address_;
+  MetalZPDReport zpd_current_;
+  std::deque<MetalZPDReport> zpd_reports_;
+  // Queued reports the guest is waiting on (strict).
+  uint32_t zpd_awaited_reports_ = 0;
+  // The counter after the last retired report, and after the last guess.
+  uint64_t zpd_sample_counter_ = 0;
+  uint64_t zpd_speculative_counter_ = 0;
+  // Fake mode's made-up count per report.
+  uint32_t zpd_fake_samples_ = 0;
+  // Queued reports per guest address, to write only the last one's value.
+  std::unordered_map<uint32_t, uint32_t> zpd_queued_by_address_;
+  // Per guest report address: the last counted delta.
+  std::unordered_map<uint32_t, uint64_t> zpd_deltas_by_address_;
   // Games that take their queries' reports from a rotating pool (Assassin's
   // Creed Revelations) put a different object's query at an address each
   // frame, so the address's last count is the wrong guess; the query's place
-  // in the frame is then the steady key. Query ends since the last swap, the
-  // last count per place (UINT32_MAX: none), and which guess has been closer
+  // in the frame is then the steady key. Reports since the last swap, the
+  // last delta per place (UINT64_MAX: none), and which guess has been closer
   // lately (above 0: by place).
-  uint32_t zpd_frame_query_ends_ = 0;
-  std::vector<uint32_t> zpd_results_by_ordinal_;
+  uint32_t zpd_frame_reports_ = 0;
+  std::vector<uint64_t> zpd_deltas_by_ordinal_;
   int32_t zpd_ordinal_score_ = 0;
   NS::AutoreleasePool* command_buffer_autorelease_pool_ = nullptr;
 

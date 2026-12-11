@@ -156,6 +156,59 @@ DEFINE_bool(occlusion_query_enable, false,
             "accurate but causes GPU stalls and performance issues.",
             "GPU");
 
+// Upstream XeniOS's occlusion query modes. Empty (the default) follows the
+// older occlusion_query_enable switch, so settings saved before the modes
+// keep working: fast when it's on, fake when it's off.
+DEFINE_string(
+    occlusion_query, "",
+    "How the game's occlusion queries (EVENT_WRITE_ZPD) are answered, as in "
+    "upstream XeniOS. Used for lens flares, glows, object culling and "
+    "auto-exposure.\n"
+    " fake: write a made-up visible count without asking the GPU. Safe for "
+    "most games.\n"
+    " fast: ask the GPU but don't wait; write a guess at once (the last count "
+    "for the same query, else visible) and correct it when the GPU is done.\n"
+    " fast-alt: fast, but a last count of zero is guessed again too. Better "
+    "for effects that need exact visibility, worse for culling (popping).\n"
+    " strict: ask the GPU and make the game wait for the real count. Most "
+    "accurate, slower. Draws counted by a query wait for their own shaders.\n"
+    "Empty: fast if occlusion_query_enable is on, else fake.",
+    "GPU");
+DEFINE_bool(occlusion_query_log, false,
+            "Log occlusion query reports, waits and corrections.", "GPU");
+
+xe::gpu::OcclusionQueryMode GetOcclusionQueryMode() {
+  using xe::gpu::OcclusionQueryMode;
+  const std::string& mode = cvars::occlusion_query;
+  if (mode == "strict") {
+    return OcclusionQueryMode::kStrict;
+  }
+  if (mode == "fast") {
+    return OcclusionQueryMode::kFast;
+  }
+  if (mode == "fast-alt") {
+    return OcclusionQueryMode::kFastAlt;
+  }
+  if (mode.empty() && cvars::occlusion_query_enable) {
+    return OcclusionQueryMode::kFast;
+  }
+  return OcclusionQueryMode::kFake;
+}
+
+const char* GetOcclusionQueryModeName(xe::gpu::OcclusionQueryMode mode) {
+  using xe::gpu::OcclusionQueryMode;
+  switch (mode) {
+    case OcclusionQueryMode::kFast:
+      return "fast";
+    case OcclusionQueryMode::kFastAlt:
+      return "fast-alt";
+    case OcclusionQueryMode::kStrict:
+      return "strict";
+    default:
+      return "fake";
+  }
+}
+
 void SetOcclusionQueryEnable(bool value) {
   OVERRIDE_bool(occlusion_query_enable, value);
 }
