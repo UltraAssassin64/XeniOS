@@ -345,7 +345,7 @@ const uint32_t kAccent = 0x5DC21E;  // Xbox green.
                   }];
 }
 
-- (void)move:(NSInteger)delta {
+- (void)moveFocusBy:(NSInteger)delta {
   NSInteger n = NSInteger(rows_.count);
   if (!n) {
     return;
@@ -455,9 +455,9 @@ const uint32_t kAccent = 0x5DC21E;  // Xbox green.
     return;
   }
   if (actions.navigate_up) {
-    [self move:-1];
+    [self moveFocusBy:-1];
   } else if (actions.navigate_down) {
-    [self move:1];
+    [self moveFocusBy:1];
   } else if (actions.accept) {
     [self select];
   } else if (actions.back) {
