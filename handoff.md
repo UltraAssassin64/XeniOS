@@ -4833,9 +4833,14 @@ here: the exports and extracted packages are Microsoft content.
   drive"); the app finds `$SystemUpdate` in the picked zip or folder. We ship no Microsoft
   files. Our own loader/renderer/sign-in; never run the console's dashboard code.
   Sign-in screen setting: Always / Until first sign-in (default) / Never.
-- HOLD (M, 2026-12-10): don't start the C++ port until M dumps avatarcore.xex and
-  avatarsyscore.xex from the console (internal HDD `Content\0000000000000000` via Aurora
-  FTP). They are not in the system update, the old Aurora USB backup or the NAND dumps.
+- Console dump (M, 2026-12-10, dashboard 2.0.17511): avatarcore.xex and avatarsyscore.xex
+  do not exist on M's console; xam only lists them as optional modules. The avatar code is
+  linked into dash.xex and AvatarEditor.xex, so nothing more needs dumping. AvatarEditor
+  adds 36 named clips (Run_On_Turn_*, Turn/Run_Off, idle waves, purchase, closet,
+  creator pick-me) and a "Controller" prop; its palettes solve the colour slots
+  (5 eye shadow, 6 facial hair, 7/8 facial-feature colours). The C++ port no longer waits
+  on dumps; next step is M's go. AvatarEditor.xex is NOT in the system update download,
+  so those 36 clips are console-dump-only extras.
 - Where things are in `$SystemUpdate`: PIRS FFFE07DF00000002 = AvatarAssetPack.toc (+Legacy
   V1, first 44 entries); FFFE07DF00000006 DashPack = sign-in sleepy clips (Sleep_Sheep_Loop
   holds mesh+rig+clip); su20076000_00000000 = LZX flash images (xam, dash, signin,
@@ -4857,9 +4862,9 @@ here: the exports and extracted packages are Microsoft content.
   meshes. No bone names exist anywhere; ours are descriptive.
 - Verified result: M's avatar exported as a textured GLB playing the real Wave (108 frames,
   20 fps) with face, colours, chin/nose/ears and clothing hiding.
-- Open: profile colour slots 5-8 (needs a profile with makeup/facial hair), one
-  always-zero shader value, a near-constant 3-channel track (eye gaze?), prop attach
-  point (pelvis inferred), the sign-in walk clip (probably in avatarcore/avatarsyscore).
+- Open: one always-zero shader value (27), a near-constant 3-channel track (eye gaze?),
+  prop attach point (pelvis inferred; check with the Controller prop), left/right head
+  halves, shader order. The sign-in walk clip exists in no file; use Run_On/Turn clips.
 - Tools on M's PC: Ghidra 12.2 + XEXLoaderWV in C:\Users\<user>\Tools (JDK 22 already
   installed). The XEX loader failed on dash.xex; load the LZX-unpacked PE image instead.
 - Later ideas (M): import of owned avatar item packages into a local library; an
