@@ -48,9 +48,6 @@ bool StartsWith(const std::string& s, const char* prefix) {
   return s.compare(0, std::strlen(prefix), prefix) == 0;
 }
 
-// The four bytes of a packed u8x4.
-uint8_t Byte(uint32_t v, int k) { return uint8_t((v >> (8 * k)) & 0xFF); }
-
 void SolidImage(const Rgb& c, Image* image) {
   image->width = image->height = 4;
   image->rgba.resize(64);
@@ -123,7 +120,9 @@ bool AssetLibrary::LoadClip(const std::string& name, Clip* clip) const {
   const uint8_t* data;
   size_t size;
   if (index < 0 || !toc_.Blob(size_t(index), &data, &size)) return false;
-  return ClipFromBlob(data, size, false, clip);
+  // Plain clips are read in place; composite assets (clip plus props) hold
+  // the clip as a block.
+  return ClipFromBlob(data, size, false, clip) || ClipFromBlob(data, size, true, clip);
 }
 
 bool AssetLibrary::LoadDashPackClip(const std::string& file, Clip* clip) const {
@@ -167,11 +166,18 @@ bool Avatar::Build(const AssetLibrary& library, const Manifest& manifest,
   std::vector<Item> items;
   std::set<size_t> seen;
   bool female = false, has_body = false, has_head = false;
+  uint32_t covered = 0;
   for (const ManifestItem& m : manifest.items) {
     if (m.index >= records.size() || records[m.index].data_only) continue;
     if (!seen.insert(m.index).second) continue;
     uint32_t mask = records[m.index].mask;
     if (mask & kMaskAnimation) continue;
+    // The manifest lists the worn items, then defaults (jeans, a tee...):
+    // an item whose component a worn one already covers (a suit covers
+    // shirt and trousers) is left off.
+    const uint32_t components = mask & 0x3FFFFF;
+    if (components & covered) continue;
+    covered |= components;
     if (m.gender == 2) female = true;
     has_body |= (mask & kMaskBody) != 0;
     has_head |= (mask & kMaskHead) != 0;
