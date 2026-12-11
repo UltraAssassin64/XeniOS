@@ -1,0 +1,17 @@
+﻿[stfs] FFFE07DF00000002 files: ['AvatarAssetPack.toc', 'AvatarAssetPackLegacyV1.toc']
+[toc] size 14662168 sha1 425856323f37decb1b889afd19fa6ba91b045719
+[toc] version 2 records 1282 languages 18 named items 1103 data-only 179 blobs 1102
+[clip Wave] frames 108 fps 20.0625 bones 71 bits/frame 1356 end byte 0x5760
+[clip Wave] frame0 sum(qx,qy,qz,qw) = (-0.121779, 0.109138, 0.210013, 70.193110)  sum(T) = (0.024144, -0.013643, 0.000004)
+[clip Wave] max |q|-1 over all frames: 1.11e-16
+[mesh MaleBody] blocks [8, 3] payload 49014 sha1 9476a71240ca667c
+   submesh 0: fmt 3 stride 0x28 verts 1137 tris 2264 indices 6792 weight sums [255] pos-sum (0.0012, 901.0097, -15.5473)
+   textures: [(32, 32, 'fmt 0x1A200054', 'slices 1', 'data'), (32, 32, 'fmt 0x1A200052', 'slices 1', 'data'), (32, 32, 'fmt 0x1A200054', 'slices 1', 'data')]
+[mesh Head] blocks [8, 3] payload 28581 sha1 9a25ca3da3475d94
+   submesh 0: fmt 6 stride 0x34 verts 324 tris 423 indices 1269 weight sums [255] pos-sum (17.8085, 408.2551, 18.9065)
+   submesh 1: fmt 6 stride 0x34 verts 324 tris 423 indices 1269 weight sums [255] pos-sum (-17.8085, 408.2551, 18.9065)
+   textures: [(128, 128, 'fmt 0x1A200154', 'slices 1', 'empty'), (128, 64, 'fmt 0x1A200054', 'slices 1', 'empty'), (64, 64, 'fmt 0x1A200054', 'slices 5', 'empty'), (64, 64, 'fmt 0x1A200054', 'slices 14', 'empty'), (64, 64, 'fmt 0x1A200054', 'slices 14', 'empty'), (128, 64, 'fmt 0x1A200054', 'slices 1', 'empty')]
+[mesh Male Suit and Tie] blocks [8, 3] payload 83740 sha1 b931fc06793900f9
+   submesh 0: fmt 3 stride 0x28 verts 979 tris 1052 indices 3156 weight sums [255] pos-sum (0.1630, 948.7911, -1.3678)
+   submesh 1: fmt 3 stride 0x28 verts 740 tris 854 indices 2562 weight sums [255] pos-sum (-0.0089, 364.0602, 2.3680)
+   textures: [(128, 128, 'fmt 0x1A200152', 'slices 1', 'data'), (32, 32, 'fmt 0x1A200054', 'slices 1', 'data'), (128, 128, 'fmt 0x1A200152', 'slices 1', 'data')]
